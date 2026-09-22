@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 3
+VERSION = 4
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -58,5 +58,20 @@ def migrate(conn, path, version):
                 'CREATE INDEX versions_slot ON image_versions(slot_id)',
             ]:
                 conn.execute(sql)
+        if version < 4:
+            conn.execute('''CREATE TABLE copy_drafts (draft_id TEXT PRIMARY KEY REFERENCES drafts(id),
+                revision INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, topics TEXT NOT NULL,
+                sources TEXT NOT NULL, updated TEXT NOT NULL)''')
+            conn.execute('''CREATE TABLE copy_history (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                revision INTEGER NOT NULL, snapshot TEXT NOT NULL, reason TEXT NOT NULL, created TEXT NOT NULL,
+                UNIQUE(draft_id,revision))''')
+            conn.execute('''CREATE TABLE copy_jobs (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                input TEXT NOT NULL, result TEXT NOT NULL, state TEXT NOT NULL, error TEXT NOT NULL,
+                created TEXT NOT NULL, updated TEXT NOT NULL)''')
+            conn.execute('CREATE INDEX copy_jobs_draft ON copy_jobs(draft_id)')
+            conn.execute('CREATE TABLE copy_preferences (track_id TEXT PRIMARY KEY REFERENCES tracks(id), value TEXT NOT NULL)')
+            from .copywriting import seed_copy
+            for (key,) in conn.execute('SELECT id FROM drafts').fetchall():
+                seed_copy(conn, key)
         conn.execute('PRAGMA application_id=1481134913')
-        conn.execute('PRAGMA user_version=3')
+        conn.execute('PRAGMA user_version=4')

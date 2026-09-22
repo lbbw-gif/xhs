@@ -143,6 +143,7 @@ class Runtime:
             self.logger.setLevel(logging.INFO)
             self.logger.propagate = False
             self.db = Database(self.root / "xhs.sqlite3")
+            self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET state='interrupted',error='上次运行中断；未自动重试，请核对后手动重新发起。' WHERE state='running'")).result()
             self.db.set("launch_count", str(int(self.db.get("launch_count", "0")) + 1))
             self.logger.info("Application started")
         except BaseException:

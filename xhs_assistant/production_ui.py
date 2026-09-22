@@ -128,8 +128,9 @@ class ProductionWidget(QWidget):
         top = QHBoxLayout(); layout.addLayout(top)
         top.addWidget(QLabel('商品')); self.products = QComboBox(); self.products.setMinimumWidth(230); top.addWidget(self.products, 1)
         button('历史发布数', self.baseline, top); button('新建制作计划', self.new_plan, top)
+        button('图文编排', self.open_workbench, top)
         self.summary = QLabel(); self.summary.setWordWrap(True); layout.addWidget(self.summary)
-        hint = QLabel('已安排、可用成稿仅统计本应用；2A 尚未开放安排和审核。导入成品仍计入制作中。')
+        hint = QLabel('选择任务后点击“图文编排”。当前尚未开放安排和审核，图片与文案完成后仍计入制作中。')
         hint.setWordWrap(True); layout.addWidget(hint)
         split = QSplitter(); layout.addWidget(split, 1)
         self.tasks = QListWidget(); split.addWidget(self.tasks)
@@ -156,6 +157,14 @@ class ProductionWidget(QWidget):
         self.saved = QLabel(); self.saved.setWordWrap(True); rv.addWidget(self.saved)
         self.products.currentIndexChanged.connect(self.filter_product)
         self.tasks.currentRowChanged.connect(self.show_task); self.gallery.currentRowChanged.connect(self.show_versions)
+        self.tasks.itemDoubleClicked.connect(self.open_workbench)
+
+    def open_workbench(self, *args):
+        if not self.detail or self.host.future is not None: return
+        from .copy_ui import CopyWorkbench
+        keys = [self.tasks.item(i).data(Qt.UserRole)['id'] for i in range(self.tasks.count())]
+        dialog = CopyWorkbench(self, self.host.service, self.host.current_track(), keys, self.detail['draft']['id'])
+        dialog.exec()
 
     @property
     def service(self): return Production(self.host.service)

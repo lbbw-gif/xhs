@@ -8,7 +8,7 @@ from PIL import Image
 from xhs_assistant.importers import Candidate, ImageInput
 from xhs_assistant.library import Library, sha
 from xhs_assistant.production import Production
-from xhs_assistant.storage import Runtime
+from xhs_assistant.storage import Runtime, SCHEMA_VERSION
 
 
 @pytest.fixture
@@ -141,7 +141,7 @@ def test_m1_backup_restore_and_upgrade_preserve_original(setup, tmp_path):
     with ZipFile(archive) as z: content = {n: z.read(n) for n in z.namelist()}
     dbpath = tmp_path/'old.sqlite3'; dbpath.write_bytes(content['xhs.sqlite3'])
     c = sqlite3.connect(dbpath)
-    for table in ['draft_revisions','image_versions','image_slots','drafts','plan_items','production_plans','publication_baselines']:
+    for table in ['copy_jobs','copy_history','copy_drafts','copy_preferences','draft_revisions','image_versions','image_slots','drafts','plan_items','production_plans','publication_baselines']:
         c.execute('DROP TABLE '+table)
     c.execute('PRAGMA user_version=2'); c.commit(); c.close()
     content['xhs.sqlite3'] = dbpath.read_bytes()
@@ -153,8 +153,8 @@ def test_m1_backup_restore_and_upgrade_preserve_original(setup, tmp_path):
     original = old.read_bytes(); target = tmp_path/'upgraded'
     Library.restore(old, target); r = Runtime(target)
     try:
-        assert r.db.health().result()['schema_version'] == 3
+        assert r.db.health().result()['schema_version'] == SCHEMA_VERSION
         assert Library(r).list_products(track)[0]['id'] == product
-        assert len(list((target/'backups').glob('before-v3-*.sqlite3'))) == 1
+        assert len(list((target/'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'))) == 1
     finally: r.close()
     assert old.read_bytes() == original

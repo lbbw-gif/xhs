@@ -132,7 +132,7 @@ class LibraryWidget(QWidget):
         self.note_text=QPlainTextEdit();self.note_text.setReadOnly(True);ndv.addWidget(self.note_text)
         self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'参考笔记库')
         from .production_ui import ProductionWidget
-        self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作计划与图片')
+        self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作与图文编排')
         self.search.textChanged.connect(self.production.filter_product)
         settings=QWidget();sv=QVBoxLayout(settings);self.path_label=QLabel();self.path_label.setWordWrap(True);sv.addWidget(self.path_label)
         sv.addWidget(QLabel('完整备份包含商品、笔记、图片及关联关系。恢复到新目录后可以切换使用。'))

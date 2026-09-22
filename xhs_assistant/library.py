@@ -267,6 +267,15 @@ class Library:
                                         JOIN plan_items i ON i.id=d.item_id JOIN production_plans pl ON pl.id=i.plan_id
                                         WHERE d.track_id!=p.track_id OR d.product_id!=i.product_id OR d.track_id!=pl.track_id LIMIT 1''').fetchone():
                             raise ValueError('备份制作任务的商品或赛道关联不符。')
+                    if manifest['schema'] >= 4:
+                        for draft_id, raw in c.execute('SELECT draft_id,sources FROM copy_drafts'):
+                            sources=json.loads(raw)
+                            if not isinstance(sources,dict) or set(sources)!={'title','body','topics'}:
+                                raise ValueError('备份文案来源记录格式不符。')
+                            for version in sources.values():
+                                if version is not None and not c.execute('''SELECT 1 FROM note_versions v JOIN notes n ON n.id=v.note_id
+                                    JOIN drafts d ON d.track_id=n.track_id WHERE d.id=? AND v.id=?''',(draft_id,version)).fetchone():
+                                    raise ValueError('备份文案来源与任务赛道不符。')
                 finally: c.close()
             except Exception:
                 # Keep diagnostic output; do not open a partially restored directory.

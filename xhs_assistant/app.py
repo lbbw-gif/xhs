@@ -17,7 +17,7 @@ class MainWindow(QMainWindow):
     def __init__(self, runtime):
         super().__init__()
         from .library_ui import LibraryWidget
-        self.setWindowTitle(f"小红书助手 · 制作计划版 {__version__}")
+        self.setWindowTitle(f"小红书助手 · 图文编排版 {__version__}")
         self.resize(1180, 800)
         self.setMinimumSize(940, 650)
         self.library = LibraryWidget(runtime)

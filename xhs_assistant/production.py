@@ -107,6 +107,8 @@ class Production:
                     for pos, asset in enumerate(entry['images']):
                         c.execute('INSERT INTO image_slots VALUES (?,?,?,?,?,?)', (uuid4().hex, key, asset, pos, 1, None))
                     self._snapshot(c, key, '创建制作任务')
+                    from .copywriting import seed_copy
+                    seed_copy(c, key)
                     keys.append(key)
                 return keys
             return self.db.submit(save).result()
