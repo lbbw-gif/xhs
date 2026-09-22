@@ -1,0 +1,315 @@
+"""Small, complete M1 library UI; long operations stay off the Qt thread."""
+import json
+import sys
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
+    QLineEdit,QPlainTextEdit,QListWidget,QListWidgetItem,QTabWidget,QSplitter,QDialog,
+    QDialogButtonBox,QFormLayout,QFileDialog,QMessageBox,QInputDialog,QTableWidget,
+    QTableWidgetItem,QAbstractItemView,QHeaderView,QScrollArea)
+from .library import Library
+from .importers import ImageInput
+from .storage import Runtime
+
+
+def button(text, slot, layout):
+    b=QPushButton(text); b.clicked.connect(slot); layout.addWidget(b); return b
+
+class Gallery(QListWidget):
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListWidget.IconMode); self.setIconSize(QSize(120,120))
+        self.setResizeMode(QListWidget.Adjust); self.setSpacing(8)
+        self.setMinimumHeight(160)
+        self.itemDoubleClicked.connect(self.enlarge)
+    def set_images(self, paths):
+        self.clear()
+        for n,path in enumerate(paths,1):
+            pix=QPixmap(str(path))
+            item=QListWidgetItem(QIcon(pix.scaled(180,180,Qt.KeepAspectRatio,Qt.SmoothTransformation)) if not pix.isNull() else QIcon(),str(n))
+            item.setData(Qt.UserRole,str(path)); item.setToolTip(str(path)); self.addItem(item)
+    def enlarge(self,item):
+        dialog=QDialog(self); dialog.setWindowTitle('图片预览'); dialog.resize(850,850)
+        layout=QVBoxLayout(dialog); label=QLabel(); label.setAlignment(Qt.AlignCenter)
+        label.setPixmap(QPixmap(item.data(Qt.UserRole)).scaled(800,780,Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        layout.addWidget(label); dialog.exec()
+
+class ProductEditor(QDialog):
+    def __init__(self,parent,record=None,paths=()):
+        super().__init__(parent); self.setWindowTitle('编辑商品' if record else '新增商品'); self.resize(680,650)
+        self.on_save=None
+        self.record=record or {}; self.images=json.loads(self.record.get('images','[]'))
+        self.paths=list(paths); self.payload=None
+        layout=QVBoxLayout(self); form=QFormLayout(); layout.addLayout(form)
+        self.identifier=QLineEdit(self.record.get('external_id','')); self.name=QLineEdit(self.record.get('name',''))
+        self.features=QPlainTextEdit(self.record.get('features','')); self.features.setMaximumHeight(80)
+        self.specs=QLineEdit(self.record.get('specs',''))
+        form.addRow('商品 ID（必填）',self.identifier); form.addRow('名称',self.name)
+        form.addRow('特征 / 卖点',self.features); form.addRow('规格',self.specs)
+        layout.addWidget(QLabel('图片可逐步补充。第一张作为列表主图；双击可放大。'))
+        self.gallery=Gallery(); layout.addWidget(self.gallery); self.refresh()
+        tools=QHBoxLayout(); layout.addLayout(tools)
+        button('添加图片',self.add,tools); button('移除选中',self.remove,tools)
+        button('前移',lambda:self.move(-1),tools); button('后移',lambda:self.move(1),tools)
+        self.error=QLabel(); self.error.setWordWrap(True); layout.addWidget(self.error)
+        self.box=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel)
+        self.box.button(QDialogButtonBox.Save).setText('保存商品'); self.box.button(QDialogButtonBox.Cancel).setText('取消')
+        self.box.accepted.connect(self.submit); self.box.rejected.connect(self.reject); layout.addWidget(self.box)
+    def refresh(self): self.gallery.set_images(self.paths)
+    def add(self):
+        paths,_=QFileDialog.getOpenFileNames(self,'选择商品图片','','图片 (*.png *.jpg *.jpeg *.webp *.bmp)')
+        for p in paths: self.images.append(ImageInput(p)); self.paths.append(Path(p))
+        self.refresh()
+    def remove(self):
+        i=self.gallery.currentRow()
+        if i>=0: self.images.pop(i); self.paths.pop(i); self.refresh()
+    def move(self,step):
+        i=self.gallery.currentRow(); j=i+step
+        if i>=0 and 0<=j<len(self.images):
+            self.images[i],self.images[j]=self.images[j],self.images[i]
+            self.paths[i],self.paths[j]=self.paths[j],self.paths[i]; self.refresh(); self.gallery.setCurrentRow(j)
+    def submit(self):
+        if not self.identifier.text().strip(): self.error.setText('请输入商品 ID。'); return
+        self.payload={'external_id':self.identifier.text(),'name':self.name.text(),
+                      'features':self.features.toPlainText(),'specs':self.specs.text(),
+                      'images':self.images,'product_id':self.record.get('id')}
+        if self.on_save:self.on_save(self.payload)
+        else:self.accept()
+
+class ImportPreview(QDialog):
+    def __init__(self,parent,items,track_name):
+        super().__init__(parent); self.setWindowTitle('确认导入到：'+track_name); self.resize(1050,600)
+        self.items=items; layout=QVBoxLayout(self)
+        layout.addWidget(QLabel('勾选需要导入的记录。商品 ID 可双击修改；缺失项会保留提示。原文件不移动。'))
+        self.table=QTableWidget(len(items),6); self.table.setHorizontalHeaderLabels(['导入','ID','标题 / 名称','图片数','处理方式','需要核对'])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(5,QHeaderView.Stretch)
+        for r,item in enumerate(items):
+            check=QTableWidgetItem(); check.setFlags(Qt.ItemIsEnabled|Qt.ItemIsUserCheckable)
+            check.setCheckState(Qt.Checked if item.selected else Qt.Unchecked); self.table.setItem(r,0,check)
+            for col,text in enumerate([item.external_id,item.title,str(len(item.images)),item.status,'；'.join(item.warnings)],1):
+                cell=QTableWidgetItem(text)
+                if not (item.kind=='product' and col in (1,2)): cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
+                self.table.setItem(r,col,cell)
+        layout.addWidget(self.table)
+        layout.addWidget(QLabel(f'共 {len(items)} 条；相同笔记自动跳过，变化内容保留新来源版本。已有商品不自动覆盖。'))
+        box=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel)
+        box.button(QDialogButtonBox.Ok).setText('确认导入'); box.button(QDialogButtonBox.Cancel).setText('取消')
+        box.accepted.connect(self.accept);box.rejected.connect(self.reject);layout.addWidget(box)
+    def selected_items(self):
+        for r,item in enumerate(self.items):
+            item.selected=self.table.item(r,0).checkState()==Qt.Checked
+            if item.kind=='product': item.external_id=self.table.item(r,1).text().strip(); item.title=self.table.item(r,2).text()
+        return self.items
+
+class LibraryWidget(QWidget):
+    def __init__(self,runtime):
+        super().__init__(); self.runtime=runtime; self.service=Library(runtime)
+        self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='library-io'); self.future=None; self.callback=None
+        self.timer=QTimer(self); self.timer.setInterval(40); self.timer.timeout.connect(self.poll)
+        self.products=[];self.notes=[];self.product_paths={};self.versions=[];self.version_paths=[]
+        layout=QVBoxLayout(self);layout.setContentsMargins(24,20,24,20);layout.setSpacing(12)
+        top=QHBoxLayout();layout.addLayout(top)
+        title=QLabel('小红书助手 · 资料库');title.setStyleSheet('font-size:24px;font-weight:600');top.addWidget(title);top.addStretch()
+        self.shop=QLabel();top.addWidget(self.shop);button('修改店铺名称',self.rename_shop,top)
+        bar=QHBoxLayout();layout.addLayout(bar);bar.addWidget(QLabel('当前赛道'))
+        self.tracks=QComboBox();self.tracks.setMinimumWidth(190);bar.addWidget(self.tracks)
+        button('新建赛道',self.add_track,bar);button('重命名赛道',self.rename_track,bar)
+        bar.addStretch();self.search=QLineEdit();self.search.setPlaceholderText('搜索当前赛道的名称、ID 或正文');bar.addWidget(self.search)
+        self.tabs=QTabWidget();layout.addWidget(self.tabs)
+        product=QWidget();pv=QVBoxLayout(product);pt=QHBoxLayout();pv.addLayout(pt)
+        button('新增商品',self.new_product,pt);button('编辑选中商品',self.edit_product,pt);button('导入商品 ID 文件夹',self.import_products,pt);pt.addStretch()
+        split=QSplitter();pv.addWidget(split,1);self.product_list=QListWidget();self.product_list.setIconSize(QSize(80,80));split.addWidget(self.product_list)
+        detail=QWidget();dv=QVBoxLayout(detail);self.product_detail=QLabel('先创建赛道，再添加商品。');self.product_detail.setWordWrap(True);self.product_detail.setTextFormat(Qt.PlainText);dv.addWidget(self.product_detail)
+        self.product_gallery=Gallery();dv.addWidget(self.product_gallery);split.addWidget(detail);split.setSizes([470,570]);self.tabs.addTab(product,'商品库')
+        note=QWidget();nv=QVBoxLayout(note);nt=QHBoxLayout();nv.addLayout(nt)
+        button('导入飞书表格与附件',self.import_notes,nt);nt.addStretch();nv.addWidget(QLabel('参考笔记长期保留，可重复使用。这里只显示当前赛道的资料。'))
+        ns=QSplitter();nv.addWidget(ns,1);self.note_list=QListWidget();ns.addWidget(self.note_list)
+        nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
+        self.note_text=QPlainTextEdit();self.note_text.setReadOnly(True);ndv.addWidget(self.note_text)
+        self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'参考笔记库')
+        settings=QWidget();sv=QVBoxLayout(settings);self.path_label=QLabel();self.path_label.setWordWrap(True);sv.addWidget(self.path_label)
+        sv.addWidget(QLabel('完整备份包含商品、笔记、图片及关联关系。恢复到新目录后可以切换使用。'))
+        button('创建完整备份',self.backup,sv);button('从备份恢复到新目录',self.restore,sv);button('切换数据目录',self.switch_directory,sv);button('检查素材完整性',self.audit,sv);sv.addStretch();self.tabs.addTab(settings,'数据与备份')
+        self.status=QLabel('正在读取资料…');self.status.setWordWrap(True);layout.addWidget(self.status)
+        self.tracks.currentIndexChanged.connect(self.refresh);self.search.textChanged.connect(self.render_lists)
+        self.product_list.currentRowChanged.connect(self.show_product);self.product_list.itemDoubleClicked.connect(self.edit_product)
+        self.note_list.currentRowChanged.connect(self.show_note);self.version.currentIndexChanged.connect(self.show_version)
+        self.refresh_all()
+
+    def busy(self,work,callback=None,on_error=None):
+        if self.future is not None: return
+        self.tabs.setEnabled(False);self.tracks.setEnabled(False)
+        self.status.setText('正在处理，请稍候…');self.callback=callback;self.error_callback=on_error
+        self.future=self.pool.submit(work);self.timer.start()
+    def poll(self):
+        if self.future is None or not self.future.done(): return
+        future=self.future; callback=self.callback;error_callback=self.error_callback;self.future=None;self.callback=None;self.timer.stop()
+        self.tabs.setEnabled(True);self.tracks.setEnabled(True)
+        try:
+            value=future.result(); self.status.setText('已完成')
+            if callback: callback(value)
+        except Exception as exc:
+            self.status.setText('操作失败：'+str(exc))
+            if error_callback:error_callback(exc)
+            else:QMessageBox.warning(self,'操作未完成',str(exc))
+    def current_track(self): return self.tracks.currentData()
+    def require_track(self):
+        track=self.current_track()
+        if not track: QMessageBox.information(self,'选择赛道','请先新建并选择一个赛道。')
+        return track
+    def refresh_all(self,selected=None):
+        def finish(data):
+            old=selected or self.current_track();self.shop.setText(data['shop']['name'])
+            self.tracks.blockSignals(True);self.tracks.clear()
+            for track in data['tracks']: self.tracks.addItem(track['name'],track['id'])
+            i=self.tracks.findData(old)
+            if i>=0:self.tracks.setCurrentIndex(i)
+            self.tracks.blockSignals(False);self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
+        self.busy(self.service.overview,finish)
+    def refresh(self,*args):
+        track=self.current_track()
+        if not track:
+            self.products=[];self.notes=[];self.render_lists();self.status.setText('先点击“新建赛道”，例如耳饰或项链。');return
+        def load():
+            products=self.service.list_products(track);notes=self.service.list_notes(track)
+            return products,notes,{p['id']:self.service.paths(p['images']) for p in products}
+        def finish(value):
+            self.products,self.notes,self.product_paths=value;self.render_lists()
+            self.status.setText(f'当前赛道：{len(self.products)} 个商品，{len(self.notes)} 篇参考笔记。')
+        self.busy(load,finish)
+    def render_lists(self,*args):
+        text=self.search.text().strip().casefold(); self.product_list.clear();self.note_list.clear()
+        self.product_detail.setText('选择商品查看资料。');self.product_gallery.clear();self.note_text.clear();self.note_gallery.clear();self.version.clear()
+        for p in self.products:
+            if text and text not in (p['external_id']+' '+p['name']+' '+p['features']).casefold():continue
+            item=QListWidgetItem((p['name'] or '未命名商品')+'\nID：'+p['external_id'])
+            paths=self.product_paths.get(p['id'],[])
+            if paths:item.setIcon(QIcon(QPixmap(str(paths[0])).scaled(90,90,Qt.KeepAspectRatio,Qt.SmoothTransformation)))
+            item.setData(Qt.UserRole,p);self.product_list.addItem(item)
+        for n in self.notes:
+            if text and text not in (n['external_id']+' '+n['title']+' '+n['body']).casefold():continue
+            warnings=json.loads(n['warnings']);label=n['title'] or '无标题'
+            item=QListWidgetItem(label+'\n'+str(len(json.loads(n['images'])))+' 张图片'+(' · 有缺失项' if warnings else ''))
+            item.setData(Qt.UserRole,n);self.note_list.addItem(item)
+    def show_product(self,*args):
+        item=self.product_list.currentItem()
+        if not item:return
+        p=item.data(Qt.UserRole);self.product_detail.setText((p['name'] or '未命名商品')+'\n商品 ID：'+p['external_id']+'\n\n特征：'+p['features']+'\n规格：'+p['specs'])
+        self.product_gallery.set_images(self.product_paths.get(p['id'],[]))
+    def show_note(self,*args):
+        item=self.note_list.currentItem()
+        if not item:return
+        key=item.data(Qt.UserRole)['id']
+        def work():
+            versions=self.service.note_versions(key)
+            return versions,[self.service.paths(v['images']) for v in versions]
+        def finish(data):
+            self.versions,self.version_paths=data;self.version.blockSignals(True);self.version.clear()
+            for i,v in enumerate(self.versions):self.version.addItem(('最新版本' if i==0 else '历史版本')+' · '+v['created'][:19])
+            self.version.blockSignals(False);self.show_version()
+        self.busy(work,finish)
+    def show_version(self,*args):
+        i=self.version.currentIndex()
+        if not 0<=i<len(self.versions):return
+        v=self.versions[i]; warnings=json.loads(v['warnings'])
+        self.note_text.setPlainText(v['title']+'\n\n'+v['body'].replace('\\n','\n')+'\n\n话题：'+v['topics']+'\n\n来源：'+v['link']+('\n\n需核对：'+'；'.join(warnings) if warnings else ''))
+        self.note_gallery.set_images(self.version_paths[i])
+    def rename_shop(self):
+        name,ok=QInputDialog.getText(self,'店铺名称','名称',text=self.shop.text())
+        if ok and self.future is None:self.busy(lambda:self.service.save_shop(name),lambda _:self.refresh_all())
+    def add_track(self):
+        if self.future is not None:return
+        name,ok=QInputDialog.getText(self,'新建赛道','例如：耳饰、项链')
+        if ok:self.busy(lambda:self.service.save_track(name),lambda key:self.refresh_all(key))
+    def rename_track(self):
+        track=self.require_track()
+        if not track or self.future is not None:return
+        name,ok=QInputDialog.getText(self,'重命名赛道','名称',text=self.tracks.currentText())
+        if ok:self.busy(lambda:self.service.save_track(name,track),lambda _:self.refresh_all(track))
+    def new_product(self):self.edit_product(new=True)
+    def edit_product(self,*args,new=False):
+        track=self.require_track()
+        if not track:return
+        item=self.product_list.currentItem();record=None if new else (item.data(Qt.UserRole) if item else None)
+        if not new and record is None:return
+        dialog=ProductEditor(self,record,self.product_paths.get(record['id'],[]) if record else [])
+        def save(payload):
+            dialog.setEnabled(False)
+            def success(_):
+                dialog.setEnabled(True);dialog.accept();self.refresh()
+            def failure(exc):
+                dialog.setEnabled(True);dialog.error.setText('保存失败：'+str(exc))
+            self.busy(lambda:self.service.save_product(track,**payload),success,failure)
+        dialog.on_save=save
+        dialog.exec()
+    def import_products(self):
+        track=self.require_track()
+        if not track:return
+        path=QFileDialog.getExistingDirectory(self,'选择包含商品 ID 子文件夹的目录（也可选单个商品文件夹）')
+        if path:self.busy(lambda:self.service.preview(track,'product',path),lambda items:self.confirm_import(track,items))
+    def import_notes(self):
+        track=self.require_track()
+        if not track:return
+        workbook,_=QFileDialog.getOpenFileName(self,'选择飞书导出表格','','Excel (*.xlsx)')
+        if not workbook:return
+        choice,ok=QInputDialog.getItem(self,'附件来源','请选择附件形式',['解压后的文件夹','附件 ZIP'],0,False)
+        if not ok:return
+        if choice=='附件 ZIP':attachments,_=QFileDialog.getOpenFileName(self,'选择附件 ZIP',str(Path(workbook).parent),'ZIP (*.zip)')
+        else:attachments=QFileDialog.getExistingDirectory(self,'选择附件图片目录',str(Path(workbook).parent))
+        if attachments:self.busy(lambda:self.service.preview(track,'note',workbook,attachments),lambda items:self.confirm_import(track,items))
+    def confirm_import(self,track,items):
+        name=self.tracks.itemText(self.tracks.findData(track));dialog=ImportPreview(self,items,name)
+        if dialog.exec()!=QDialog.Accepted:return
+        selected=dialog.selected_items()
+        def finish(report):
+            message=f"新增 {report['added']} 条，新增来源版本 {report['versions']} 条，跳过 {report['skipped']} 条。"
+            if report['failed']:message+='\n\n失败项：\n'+'\n'.join(r['item']+'：'+r['error'] for r in report['failed'])
+            QMessageBox.information(self,'导入结果',message);self.refresh()
+        self.busy(lambda:self.service.import_items(track,selected),finish)
+    def backup(self):
+        proposed=str(self.runtime.root/'backups'/('资料库-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.zip'))
+        path,_=QFileDialog.getSaveFileName(self,'创建完整备份',proposed,'ZIP (*.zip)')
+        if path:self.busy(lambda:self.service.backup(path),lambda result:QMessageBox.information(self,'备份完成',result))
+    def restore(self):
+        archive,_=QFileDialog.getOpenFileName(self,'选择完整备份','','ZIP (*.zip)')
+        if not archive:return
+        parent=QFileDialog.getExistingDirectory(self,'选择恢复位置（将在其中创建新文件夹）')
+        if not parent:return
+        target=Path(parent)/('助手恢复-'+datetime.now().strftime('%Y%m%d-%H%M%S'))
+        def finish(path):
+            if QMessageBox.question(self,'恢复完成','资料已恢复到：\n'+path+'\n\n现在切换到这份资料？')==QMessageBox.Yes:self.use_directory(path)
+        self.busy(lambda:Library.restore(archive,target),finish)
+    def switch_directory(self):
+        path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
+        if path:self.use_directory(path)
+    def use_directory(self,path):
+        if Path(path).resolve()==self.runtime.root:return
+        if (Path(path)/'RESTORE_FAILED.txt').exists():QMessageBox.warning(self,'无法切换','该目录包含失败的恢复记录。');return
+        if not (Path(path)/'xhs.sqlite3').exists() and any(Path(path).iterdir()):
+            QMessageBox.warning(self,'无法切换','请选择已有助手数据目录或空目录。');return
+        def work():
+            new=Runtime(Path(path))
+            try:new.db.health().result()
+            except Exception:new.close();raise
+            return new
+        def finish(new):
+            from .storage import program_dir,write_json
+            try:
+                write_json(program_dir()/'settings.json',{'data_dir':str(new.root)})
+            except Exception:
+                new.close()
+                raise
+            old=self.runtime;self.runtime=new;self.service=Library(new);old.close()
+            self.refresh_all()
+        self.busy(work,finish)
+    def audit(self):
+        def finish(report):
+            QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
+        self.busy(self.service.audit_assets,finish)
+    def close_service(self):
+        self.pool.shutdown(wait=True)
+        self.runtime.close()

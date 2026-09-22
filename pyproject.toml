@@ -1,7 +1,7 @@
 [project]
 name = "xhs-assistant"
-version = "0.0.1"
-description = "个人小红书运营助手：M0 开发基线"
+version = "0.1.0"
+description = "个人小红书运营助手：M1 资料库"
 requires-python = ">=3.12,<3.13"
 dynamic = ["dependencies"]
 

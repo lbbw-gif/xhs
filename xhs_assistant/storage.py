@@ -11,7 +11,7 @@ from typing import Callable, TypeVar
 
 T = TypeVar("T")
 APP_ID = 0x58485341
-SCHEMA_VERSION = 1
+from .schema import VERSION as SCHEMA_VERSION, migrate
 
 
 def program_dir() -> Path:
@@ -42,7 +42,7 @@ def write_json(path: Path, value: dict) -> None:
 
 
 class Database:
-    """M0 infrastructure only. All access runs on one owning thread."""
+    """All database access runs on one owning thread."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -69,11 +69,9 @@ class Database:
         if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
             raise RuntimeError("无法启用 WAL，请检查数据目录。")
         conn.execute("PRAGMA synchronous=FULL")
-        if version == 0:
-            with conn:
-                conn.execute("CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                conn.execute(f"PRAGMA application_id={APP_ID}")
-                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        if version < SCHEMA_VERSION:
+            migrate(conn, self.path, version)
+            conn.execute(f"PRAGMA application_id={APP_ID}")
 
     def submit(self, work: Callable[[sqlite3.Connection], T]) -> Future[T]:
         if self._closed:
@@ -125,6 +123,8 @@ class Runtime:
     def __init__(self, root: Path):
         from PySide6.QtCore import QLockFile
         self.root = data_root(root)
+        if (self.root / "RESTORE_FAILED.txt").exists():
+            raise ValueError("此目录有失败的恢复记录，请重新恢复到新目录。")
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = QLockFile(str(self.root / ".instance.lock"))
         self.lock.setStaleLockTime(0)
@@ -144,7 +144,7 @@ class Runtime:
             self.logger.propagate = False
             self.db = Database(self.root / "xhs.sqlite3")
             self.db.set("launch_count", str(int(self.db.get("launch_count", "0")) + 1))
-            self.logger.info("M0 application started")
+            self.logger.info("Application started")
         except BaseException:
             self.close()
             raise
