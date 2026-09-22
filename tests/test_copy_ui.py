@@ -311,8 +311,8 @@ def test_media_failure_retains_view_and_unlocks_retry(tmp_path, monkeypatch):
         assert '模拟图片保存失败' in ui.saved.text()
         monkeypatch.setattr(Production, 'set_active', original)
         ui.remove(); settle(host)
-        assert ui.gallery.count() == 1 and '0/1' in ui.tasks.currentItem().text()
+        assert ui.gallery.count() == 1 and '0/1' in ui.tasks.item(ui.tasks.currentRow(),4).text()
         ui.restore_slot(); settle(host)
-        assert ui.gallery.count() == 2 and '0/2' in ui.tasks.currentItem().text()
+        assert ui.gallery.count() == 2 and '0/2' in ui.tasks.item(ui.tasks.currentRow(),4).text()
         assert ui.tasks.currentItem() is task_item
     finally: window.close(); host.close_service()

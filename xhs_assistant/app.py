@@ -19,7 +19,7 @@ class MainWindow(QMainWindow):
         from .library_ui import LibraryWidget
         self.setWindowTitle(f"小红书助手 · 图文编排版 {__version__}")
         self.resize(1180, 800)
-        self.setMinimumSize(940, 650)
+        self.setMinimumSize(940, 760)
         self.library = LibraryWidget(runtime)
         self.setCentralWidget(self.library)
         self.setStyleSheet("""
@@ -36,6 +36,9 @@ class MainWindow(QMainWindow):
         self.last_health = runtime.db.health().result()
 
     def closeEvent(self, event):
+        if self.library.production.processing.running:
+            self.library.status.setText('图片正在处理，请等待本批完成后关闭。')
+            event.ignore(); return
         if not self.library.production.copy.can_leave():
             self.library.status.setText('暂未关闭：请处理制作页的保存提示，或等待当前 AI 请求结束。')
             event.ignore(); return
@@ -69,7 +72,7 @@ def main(argv=None) -> int:
         root = data_root(args.self_test / "data" if args.self_test else selected)
         runtime = Runtime(root)
         window = MainWindow(runtime)
-        window.show()
+        window.showMaximized()
         if args.self_test:
             elapsed = {"ticks": 0}
             def finish_test():
@@ -79,10 +82,11 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized()
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
+                    "maximized": window.isMaximized(),
                     "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
                 })
                 window.close()

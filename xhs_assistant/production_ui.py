@@ -4,15 +4,16 @@ import random
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSignalBlocker, QSize, QTimer
+from PySide6.QtCore import Qt, QSignalBlocker, QSize, QTimer, QEvent
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QSpinBox, QFormLayout, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
-    QSplitter, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog, QSizePolicy, QPushButton)
+    QSplitter, QScrollArea, QLayout, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog, QSizePolicy, QPushButton)
 
 from .library_ui import Gallery, button
 from .importers import ImageInput
 from .production import Production
+from .task_table import TaskTable
 
 
 def display_time(value):
@@ -126,12 +127,56 @@ class ImagePreview(QLabel):
         super().__init__('选择图片预览'); self.original = QPixmap(); self.current_path = None
         self.setAlignment(Qt.AlignCenter); self.setMinimumSize(100, 65)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.comparison = None; self.comparing = False
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.badge = QLabel(self); self.badge.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.badge.setStyleSheet('background: #253449; color: white; padding: 4px 8px; border-radius: 4px;')
+        self.badge.move(8, 8); self.badge.hide()
+    def set_comparison(self, before, after):
+        pair = (str(before), str(after))
+        if self.comparison and self.comparison[:2] == pair: return
+        self.end_compare(); original = QPixmap(pair[0]); result = QPixmap(pair[1])
+        if original.isNull() or result.isNull():
+            self.display(after); return
+        self.comparison = (*pair, original, result)
+        self.current_path = pair[1]; self.original = result; self.render()
+        self.setToolTip('处理后 · 按住鼠标左键或空格看原图，松开恢复')
+    def begin_compare(self):
+        if self.comparison and not self.comparing:
+            self.comparing = True; self.current_path = self.comparison[0]
+            self.original = self.comparison[2]; self.render()
+    def end_compare(self):
+        if getattr(self, 'comparing', False) and self.comparison:
+            self.comparing = False; self.current_path = self.comparison[1]
+            self.original = self.comparison[3]; self.render()
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.comparison:
+            self.setFocus(); self.begin_compare(); event.accept(); return
+        super().mousePressEvent(event)
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton: self.end_compare()
+        super().mouseReleaseEvent(event)
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat(): self.begin_compare(); event.accept(); return
+        super().keyPressEvent(event)
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat(): self.end_compare(); event.accept(); return
+        super().keyReleaseEvent(event)
+    def event(self, event):
+        if event.type() in (QEvent.WindowDeactivate, QEvent.UngrabMouse, QEvent.Hide, QEvent.FocusOut):
+            self.end_compare()
+        return super().event(event)
     def display(self, path=None):
+        self.end_compare(); self.comparison = None; self.setToolTip(''); self.badge.hide()
         normalized = str(path) if path else None
         if normalized == self.current_path: return
         self.current_path = normalized
         self.original = QPixmap(str(path)) if path else QPixmap(); self.render()
     def render(self):
+        if self.comparison:
+            self.badge.setText('原图' if self.comparing else '处理后 · 按住对比')
+            self.badge.adjustSize(); self.badge.show()
+        else: self.badge.hide()
         if self.original.isNull(): self.clear(); self.setText('暂无图片'); return
         self.setPixmap(self.original.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
     def resizeEvent(self, event):
@@ -148,10 +193,13 @@ class ProductionWidget(QWidget):
         top.addWidget(QLabel('商品')); self.products = QComboBox(); self.products.setMinimumWidth(180); top.addWidget(self.products, 1)
         button('历史发布数', self.baseline, top); button('新建制作计划', self.new_plan, top)
         self.summary = QLabel(); self.summary.setWordWrap(True); layout.addWidget(self.summary)
-        self.workspace = QSplitter(Qt.Vertical); self.workspace.setChildrenCollapsible(False); layout.addWidget(self.workspace, 1)
-        self.upper = QSplitter(); self.upper.setChildrenCollapsible(False); self.workspace.addWidget(self.upper)
+        self.workspace = QSplitter(Qt.Vertical); self.workspace.setMinimumHeight(460); self.workspace.setChildrenCollapsible(False); layout.addWidget(self.workspace, 1)
+        self.upper = QSplitter(); self.upper.setChildrenCollapsible(False); self.upper.setMinimumHeight(280); self.workspace.addWidget(self.upper)
         pane = QWidget(); rv = QVBoxLayout(pane); rv.setContentsMargins(0, 0, 6, 0); rv.setSpacing(3)
-        self.upper.addWidget(pane)
+        self.image_scroll = QScrollArea(); self.image_scroll.setWidgetResizable(True)
+        self.image_scroll.setFrameShape(QScrollArea.NoFrame); self.image_scroll.setMinimumWidth(340)
+        rv.setSizeConstraint(QLayout.SetMinimumSize)
+        self.image_scroll.setWidget(pane); self.upper.addWidget(self.image_scroll)
         self.info = QLabel('选择任务继续制作。'); self.info.setTextFormat(Qt.PlainText); rv.addWidget(self.info)
         self.info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.large_preview = ImagePreview(); rv.addWidget(self.large_preview, 1)
@@ -175,15 +223,42 @@ class ProductionWidget(QWidget):
         button('关闭', self.version_dialog.reject, vv)
         self.saved = QLabel(); self.saved.setWordWrap(True); rv.addWidget(self.saved)
         self.image_pane = pane
+        from .image_processing_ui import ProcessingPanel
+        self.processing = ProcessingPanel(self); rv.addWidget(self.processing)
         from .copy_ui import CopyWorkbench
         self.copy = CopyWorkbench(self, host.service, None, [], None, embedded=True)
         self.upper.addWidget(self.copy); self.upper.setSizes([340, 740])
         task_pane = QWidget(); task_layout = QVBoxLayout(task_pane); task_layout.setContentsMargins(0, 0, 0, 0); task_layout.setSpacing(2)
-        task_layout.addWidget(QLabel('任务清单 · 点击切换图片与文案'))
-        self.tasks = QListWidget(); self.tasks.setMinimumHeight(62); task_layout.addWidget(self.tasks)
-        self.workspace.addWidget(task_pane); self.workspace.setSizes([470, 110])
+        task_layout.addWidget(QLabel('任务清单 · 勾选决定处理范围，点击切换查看'))
+        queue_row = QHBoxLayout(); task_layout.addLayout(queue_row)
+        self.processing.start.setParent(task_pane); queue_row.addWidget(self.processing.start)
+        queue_row.addWidget(self.processing.retry)
+        queue_row.addWidget(self.processing.configure)
+        queue_row.addWidget(self.processing.stop_button)
+        self.check_all = QPushButton('全选当前列表'); queue_row.addWidget(self.check_all)
+        self.uncheck_all = QPushButton('清空勾选'); queue_row.addWidget(self.uncheck_all)
+        self.check_all.clicked.connect(lambda: self.check_tasks(True))
+        self.uncheck_all.clicked.connect(lambda: self.check_tasks(False))
+        queue_row.addStretch()
+        layout.insertWidget(2, self.processing.progress)
+        layout.insertWidget(3, self.processing.progress_bar)
+        layout.insertWidget(4, self.processing.phase)
+        self.tasks = TaskTable(); self.tasks.setMinimumHeight(100); task_layout.addWidget(self.tasks)
+        self.workspace.addWidget(task_pane); self.workspace.setSizes([440, 150])
         self.products.currentIndexChanged.connect(self.filter_product)
+        self.tasks.itemChanged.connect(lambda _: self.processing.update_checked())
+        self.processing.update_checked()
         self.tasks.currentRowChanged.connect(self.show_task); self.gallery.currentRowChanged.connect(self.show_versions)
+
+    def checked_tasks(self):
+        return [self.tasks.item(i).data(Qt.UserRole) for i in range(self.tasks.count())
+                if self.tasks.item(i).checkState() == Qt.Checked]
+
+    def check_tasks(self, checked):
+        with QSignalBlocker(self.tasks):
+            for i in range(self.tasks.count()):
+                self.tasks.item(i).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+        self.processing.update_checked()
 
     def flush_copy(self):
         if not self.copy.flush(): return False
@@ -199,13 +274,7 @@ class ProductionWidget(QWidget):
         for i in range(self.tasks.count()):
             item = self.tasks.item(i); record = item.data(Qt.UserRole)
             if record['id'] == key:
-                record['copy_title'] = title; item.setData(Qt.UserRole, record); item.setText(self.task_label(record))
-
-    @staticmethod
-    def task_label(record):
-        mode = '铺品' if record['mode'] == 'spread' else '怼款'
-        title = (record.get('copy_title') or '未填写标题').replace('\n', ' ')[:48]
-        return f"{mode} · {record['id'][:8]} · {title}    成品图 {record['result_count']}/{record['image_count']} · 制作中"
+                record['copy_title'] = title; self.tasks.update_record(i, record)
 
     @property
     def service(self): return Production(self.host.service)
@@ -213,12 +282,14 @@ class ProductionWidget(QWidget):
     def clear_detail(self):
         self.generation += 1; self.detail = None
         self.info.setText('选择任务继续制作。'); self.large_preview.display(); self.gallery.clear(); self.versions.clear(); self.removed.clear(); self.saved.clear()
+        self.processing.refresh()
 
     def clear(self):
         self.copy.clear_view()
         self.records = []; self.stats = {}; self.clear_detail()
         with QSignalBlocker(self.products): self.products.clear()
         with QSignalBlocker(self.tasks): self.tasks.clear()
+        self.processing.update_checked()
         self.summary.clear()
 
     def reload(self, selected=None):
@@ -260,7 +331,10 @@ class ProductionWidget(QWidget):
             key = self.products.currentData(); text = self.host.search.text().strip().casefold()
             for r in self.records:
                 if r['product_id'] != key or (text and text not in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold()): continue
-                item = QListWidgetItem(self.task_label(r)); item.setData(Qt.UserRole, r); item.setToolTip('任务 ID：'+r['id']); self.tasks.addItem(item)
+                self.tasks.add_record(r)
+        self.processing.update_checked()
+        self.processing.update_progress()
+        self.processing.update_task_states()
         s = self.stats.get(self.products.currentData())
         if s:
             published = '未知（历史未录入）' if s['published'] is None else str(s['published'])+' 篇（手动历史基线）'
@@ -370,11 +444,13 @@ class ProductionWidget(QWidget):
             if not slot['active']: self.removed.addItem(f"已移除 {slot['id'][:8]} · {len(slot['versions'])} 个成品版本", slot['id'])
         self.saved.setText(f"已保存 · 任务版本 {d['revision']} · 保留 {len(detail['revisions'])} 次变更记录")
         self.show_versions(); self.pending_slot = None
+        self.processing.refresh()
 
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.
         return [self.tasks, self.products, self.host.tracks, self.host.search, self.host.tabs.tabBar(),
-                *self.image_pane.findChildren(QPushButton), self.version_dialog]
+                *self.image_pane.findChildren(QPushButton), self.version_dialog,
+                self.processing.start, self.processing.retry, self.processing.configure]
 
     def update_media_record(self, detail):
         key = detail['draft']['id']; slots = [s for s in detail['slots'] if s['active']]
@@ -384,7 +460,7 @@ class ProductionWidget(QWidget):
         for i in range(self.tasks.count()):
             item = self.tasks.item(i); record = item.data(Qt.UserRole)
             if record['id'] == key:
-                record.update(counts); item.setData(Qt.UserRole, record); item.setText(self.task_label(record))
+                record.update(counts); self.tasks.update_record(i, record)
         item = self.tasks.currentItem()
         if self.host.current_track() == detail['draft']['track_id'] and item and item.data(Qt.UserRole)['id'] == key:
             self.render_detail(detail)
@@ -414,6 +490,7 @@ class ProductionWidget(QWidget):
     def show_versions(self, *args):
         self.versions.clear(); slot = self.selected_slot()
         self.large_preview.display(slot['path'] if slot else None)
+        self.processing.sync_selection()
         if not slot: return
         for i, v in enumerate(slot['versions']):
             self.versions.addItem(f"版本 {len(slot['versions'])-i} · {display_time(v['created'])}"+(' · 当前采用' if v['id'] == slot['adopted_version_id'] else ''), v['id'])

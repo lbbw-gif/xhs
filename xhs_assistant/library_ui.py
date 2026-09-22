@@ -323,6 +323,8 @@ class LibraryWidget(QWidget):
         path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
         if path:self.use_directory(path)
     def use_directory(self,path):
+        if self.production.processing.running:
+            self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
         if not self.production.copy.can_leave():
             self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。');return
         if Path(path).resolve()==self.runtime.root:return
@@ -341,6 +343,7 @@ class LibraryWidget(QWidget):
             except Exception:
                 new.close()
                 raise
+            self.production.processing.release_engine()
             old=self.runtime;self.runtime=new;self.service=Library(new)
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
             from .copywriting import Copywriting
@@ -355,6 +358,7 @@ class LibraryWidget(QWidget):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
         self.busy(self.service.audit_assets,finish)
     def close_service(self):
+        self.production.processing.shutdown()
         self.production.copy.shutdown()
         self.pool.shutdown(wait=True)
         self.runtime.close()

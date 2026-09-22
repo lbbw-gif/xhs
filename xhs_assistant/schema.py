@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 4
+VERSION = 5
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -73,5 +73,11 @@ def migrate(conn, path, version):
             from .copywriting import seed_copy
             for (key,) in conn.execute('SELECT id FROM drafts').fetchall():
                 seed_copy(conn, key)
+        if version < 5:
+            conn.execute('''CREATE TABLE image_jobs (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                slot_id TEXT NOT NULL REFERENCES image_slots(id), input_asset TEXT NOT NULL REFERENCES assets(id),
+                input_version TEXT, output_version TEXT REFERENCES image_versions(id), state TEXT NOT NULL,
+                message TEXT NOT NULL, parameters TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL)''')
+            conn.execute('CREATE INDEX image_jobs_slot ON image_jobs(slot_id)')
         conn.execute('PRAGMA application_id=1481134913')
-        conn.execute('PRAGMA user_version=4')
+        conn.execute('PRAGMA user_version=5')
