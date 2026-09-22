@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QSpinBox, QFormLayout, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
-    QSplitter, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog, QScrollArea)
+    QSplitter, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog)
 
 from .library_ui import Gallery, button
 from .importers import ImageInput
@@ -133,13 +133,16 @@ class ProductionWidget(QWidget):
         hint.setWordWrap(True); layout.addWidget(hint)
         split = QSplitter(); layout.addWidget(split, 1)
         self.tasks = QListWidget(); split.addWidget(self.tasks)
-        pane = QWidget(); pane.setMinimumHeight(460); rv = QVBoxLayout(pane)
-        scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setWidget(pane); split.addWidget(scroll); split.setSizes([290, 750])
+        pane = QWidget(); rv = QVBoxLayout(pane)
+        rv.setContentsMargins(6, 0, 6, 0); rv.setSpacing(4)
+        pane.setStyleSheet('QPushButton { padding: 5px 8px; }')
+        split.addWidget(pane); split.setSizes([290, 750])
         self.info = QLabel('选择任务继续制作。'); self.info.setWordWrap(True); self.info.setTextFormat(Qt.PlainText); rv.addWidget(self.info)
         actions = QHBoxLayout(); rv.addLayout(actions)
         button('导入 GPT 成品', self.import_images, actions); button('更换参考组', self.change_reference, actions)
-        self.gallery = Gallery(); rv.addWidget(self.gallery, 1)
+        self.gallery = Gallery(); self.gallery.setMinimumHeight(64)
+        self.gallery.setToolTip('双击图片放大；参考图表示此位置尚未导入成品。')
+        rv.addWidget(self.gallery, 1)
         edits = QHBoxLayout(); rv.addLayout(edits)
         button('替换单张', self.replace_one, edits); button('前移', lambda: self.move(-1), edits)
         button('后移', lambda: self.move(1), edits); button('设为首图', lambda: self.move(first=True), edits)
@@ -268,7 +271,7 @@ class ProductionWidget(QWidget):
             self.detail = detail; d = detail['draft']; p = detail['product']; source = detail['source']
             record = item.data(Qt.UserRole)
             plan_text = f"铺品目标 {record['target']} 篇" if record['mode'] == 'spread' else '怼款追加'
-            self.info.setText(f"{p['name']} · 商品 ID：{p['external_id']}\n{plan_text} · 本轮创建 {record['quantity']} 篇\n参考：{source['title'] if source else '来源未知（直接导入）'}\n双击图片放大；标记“参考图”的位置尚未导入成品。")
+            self.info.setText(f"{p['name']} · 商品 ID：{p['external_id']}\n{plan_text} · 本轮创建 {record['quantity']} 篇\n参考：{source['title'] if source else '来源未知（直接导入）'}")
             active = self.active_slots(); self.gallery.set_images([s['path'] for s in active])
             for i, slot in enumerate(active): self.gallery.item(i).setText(f"{i+1} · "+('成品图' if slot['adopted_version_id'] else '参考图'))
             for slot in detail['slots']:
