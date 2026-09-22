@@ -7,7 +7,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from .copywriting import LABELS
 
 DEFAULT_CONFIG = {'base_url': 'https://api.siliconflow.cn/v1', 'model': 'deepseek-ai/DeepSeek-V3.2',
-                  'api_key': '', 'json_mode': True, 'temperature': 0.7, 'timeout': 90}
+                  'api_key': '', 'json_mode': False, 'temperature': None, 'timeout': 90}
 
 
 def endpoint(base):
@@ -57,7 +57,7 @@ class ChatClient:
         except HTTPError as exc:
             exc.close()
             hints = {401: '请核对密钥', 403: '请核对模型权限', 429: '余额或请求限额不足，请检查服务商',
-                     400: '请核对模型名称、JSON 模式和温度参数'}
+                     400: '服务商拒绝了请求，请在接口配置中核对完整模型名称，或重新导入可用配置'}
             raise ValueError(f'API 返回 HTTP {exc.code}：'+hints.get(exc.code, '请核对服务商地址与状态')+'。未自动重试。') from None
         except (URLError, TimeoutError, OSError):
             raise ValueError('网络请求未完成，服务商是否已受理无法确定；未自动重试。') from None

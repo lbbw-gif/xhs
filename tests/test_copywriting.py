@@ -1,6 +1,5 @@
 import json
 import sqlite3
-from itertools import cycle
 from pathlib import Path
 
 import pytest
@@ -13,7 +12,7 @@ from xhs_assistant.library import Library
 from xhs_assistant.production import Production
 from xhs_assistant.storage import Runtime
 
-CONFIG = {**DEFAULT_CONFIG, 'api_key': 'synthetic-secret'}
+CONFIG = {**DEFAULT_CONFIG, 'api_key': 'synthetic-secret', 'json_mode': True, 'temperature': .7}
 
 
 @pytest.fixture
@@ -69,17 +68,39 @@ def test_each_field_is_separate_latest_draft_and_unselected_unchanged(setup, mas
     assert 'synthetic-secret' not in lib.query('SELECT input FROM copy_jobs')[0]['input']
 
 
-def test_random_modes_sources_and_track_isolation(setup, monkeypatch):
+@pytest.mark.parametrize('mask', range(1, 8))
+def test_random_selected_fields_and_sources_only(setup, mask):
     lib, s, track, other, _, keys = setup
-    import xhs_assistant.copywriting as module
-    sequence = cycle(range(3)); monkeypatch.setattr(module.random, 'choice', lambda items: items[next(sequence)])
-    whole = s.random_preview(track, 'whole'); assert len(set(whole['sources'].values())) == 1
-    separate = s.random_preview(track, 'separate'); assert len(set(separate['sources'].values())) == 3
-    s.adopt_reference(track, keys[0], 1, separate)
-    state = s.get(track, keys[0]); assert json.loads(state['current']['sources']) == separate['sources']
-    assert all(state['current'][f] == state['sources'][f][f] for f in FIELDS)
-    with pytest.raises(ValueError): s.adopt_reference(track, keys[0], 2, s.random_preview(other, 'whole'))
-    with pytest.raises(ValueError): s.get(other, keys[0])
+    key = keys[0]
+    selected = [f for i, f in enumerate(FIELDS) if mask & (1 << i)]
+    s.save(track, key, 1, {f: '手动-'+f for f in FIELDS})
+    before = s.get(track, key)['current']; old_sources = json.loads(before['sources'])
+    preview = s.random_preview(track, selected)
+    assert set(preview['values']) == set(selected) and len(set(preview['sources'].values())) == 1
+    s.adopt_reference(track, key, 2, preview)
+    after = s.get(track, key)['current']; sources = json.loads(after['sources'])
+    for f in FIELDS:
+        assert after[f] == (preview['values'][f] if f in selected else before[f])
+        assert sources[f] == (preview['sources'][f] if f in selected else old_sources[f])
+    with pytest.raises(ValueError): s.adopt_reference(track, key, 3, s.random_preview(other, selected))
+    with pytest.raises(ValueError): s.get(other, key)
+
+
+def test_random_empty_invalid_repeat_and_stale_preview(setup):
+    lib, s, track, other, _, keys = setup
+    for fields in ([], ['unknown'], ['title', 'title']):
+        with pytest.raises(ValueError): s.random_preview(track, fields)
+    preview = s.random_preview(track, ['title'])
+    again = s.random_preview(track, ['title'], preview['sources']['title'])
+    assert again['sources'] != preview['sources']
+    s.save(track, keys[0], 1, {'body': '预览后修改'})
+    with pytest.raises(ValueError, match='草稿已变化'): s.adopt_reference(track, keys[0], 1, preview)
+    assert s.get(track, keys[0])['current']['body'] == '预览后修改'
+    empty_track = lib.save_track('无参考')
+    with pytest.raises(ValueError, match='没有'): s.random_preview(empty_track, ['title'])
+    lib.import_items(empty_track, [Candidate('note', 'empty', '只有标题', '', '', source_key='empty', fingerprint='empty')])
+    assert s.random_preview(empty_track, ['title'])['only_one']
+    with pytest.raises(ValueError, match='没有'): s.random_preview(empty_track, ['body'])
 
 
 def test_manual_edit_and_product_change_require_explicit_conflict_adoption(setup):
@@ -130,7 +151,7 @@ def test_restart_backup_jobs_rules_sources_and_unfinished_never_auto_resume(setu
     lib, s, track, _, _, keys = setup; key = keys[0]
     prefs = s.preferences(track); prefs['mode'] = 'separate'; prefs['prompts']['body'] = '保持原文'
     s.save_preferences(track, prefs)
-    s.adopt_reference(track, key, 1, s.random_preview(track, 'separate'))
+    s.adopt_reference(track, key, 1, s.random_preview(track, list(FIELDS)))
     s.save(track, key, 2, {'body': '保存的正文'})
     job, payload = s.start_job(track, key, ['body'], prefs['prompts'], CONFIG)
     with pytest.raises(ValueError): s.start_job(track, key, ['title'], prefs['prompts'], CONFIG)

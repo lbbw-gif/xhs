@@ -60,7 +60,7 @@ class AISettings:
     def import_old(path):
         old = json.loads(Path(path).read_text(encoding='utf-8-sig'))
         config = dict(DEFAULT_CONFIG)
-        config.update(base_url=old['BaseUrl'], model=old['Model'],
+        config.update(json_mode=True, temperature=0.7, base_url=old['BaseUrl'], model=old['Model'],
                       api_key=crypt(old.get('ApiKeyEncrypted', ''), decrypt=True),
                       timeout=max(10, min(300, int(old.get('TimeoutSeconds', 90)))))
         validate_config(config)

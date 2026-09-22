@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QComboBox, QCheckBox, QDoubleSpinBox, QSpinBox, QTabWidget,
+    QLineEdit, QPlainTextEdit, QComboBox, QCheckBox, QTabWidget,
     QDialogButtonBox, QMessageBox, QFileDialog, QSplitter, QWidget, QGridLayout)
 
 from .ai_client import ChatClient, DEFAULT_CONFIG
@@ -15,17 +15,22 @@ from .production import Production
 
 
 class CompareDialog(QDialog):
-    def __init__(self, parent, original, current, result, accept_label=None):
+    def __init__(self, parent, original, current, result, accept_label=None, candidate_label='AI 候选', hint=''):
         super().__init__(parent); self.setWindowTitle('文案对照'); self.resize(1120, 680)
         layout = QVBoxLayout(self); grid = QGridLayout(); layout.addLayout(grid, 1)
-        for col, (title, values) in enumerate([('参考原文', original), ('当前已保存草稿', current), ('候选文案', result)]):
+        self.columns = []
+        for col, (title, values) in enumerate([('当前文案', current), (candidate_label, result)]):
+            self.columns.append({})
             grid.addWidget(QLabel(title), 0, col)
             for row, field in enumerate(FIELDS, 1):
                 editor = QPlainTextEdit(values.get(field, '')); editor.setReadOnly(True)
-                editor.setPlaceholderText(LABELS[field]+'：本次未提供')
+                editor.setPlaceholderText(LABELS[field]+'：本次不变' if col == 1 else LABELS[field])
+                self.columns[col][field] = editor
                 if field != 'body': editor.setMaximumHeight(110)
                 grid.addWidget(editor, row, col)
         grid.setRowStretch(2, 1)
+        if hint:
+            message = QLabel(hint); message.setWordWrap(True); layout.addWidget(message)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel if accept_label else QDialogButtonBox.Close)
         if accept_label:
             box.button(QDialogButtonBox.Ok).setText(accept_label); box.button(QDialogButtonBox.Cancel).setText('取消')
@@ -36,7 +41,7 @@ class CompareDialog(QDialog):
 
 class SettingsDialog(QDialog):
     def __init__(self, parent, store, preferences):
-        super().__init__(parent); self.setWindowTitle('AI 接口与改写规则'); self.resize(750, 690)
+        super().__init__(parent); self.setWindowTitle('改写要求与接口配置'); self.resize(750, 640)
         self.store = store; self.preferences = preferences; self.future = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ai-test')
         self.timer = QTimer(self); self.timer.setInterval(80); self.timer.timeout.connect(self.poll)
@@ -46,19 +51,18 @@ class SettingsDialog(QDialog):
             warning = '原配置或密钥无法读取，请重新填写后保存。原文件在保存前保持不变。'
             try: self.config = store.load(decrypt_key=False)
             except Exception: self.config = dict(DEFAULT_CONFIG)
-        layout = QVBoxLayout(self); form = QFormLayout(); layout.addLayout(form)
+        layout = QVBoxLayout(self)
+        self.connection_toggle = QCheckBox('接口配置（首次使用或更换服务商时展开）'); layout.addWidget(self.connection_toggle)
+        self.connection_panel = QWidget(); connection_layout = QVBoxLayout(self.connection_panel); connection_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.connection_panel); self.connection_panel.setVisible(False)
+        self.connection_toggle.toggled.connect(self.connection_panel.setVisible)
+        form = QFormLayout(); connection_layout.addLayout(form)
         self.url = QLineEdit(); self.model = QLineEdit(); self.key = QLineEdit(); self.key.setEchoMode(QLineEdit.Password)
         form.addRow('API 地址', self.url); form.addRow('模型名称', self.model); form.addRow('API Key', self.key)
-        self.json_mode = QCheckBox('请求 JSON 输出模式（服务商需支持）'); layout.addWidget(self.json_mode)
-        row = QHBoxLayout(); layout.addLayout(row)
-        self.use_temp = QCheckBox('发送温度参数'); row.addWidget(self.use_temp)
-        self.temp = QDoubleSpinBox(); self.temp.setRange(0, 2); self.temp.setSingleStep(.1); row.addWidget(self.temp)
-        row.addWidget(QLabel('超时（秒）')); self.timeout = QSpinBox(); self.timeout.setRange(10, 300); row.addWidget(self.timeout)
-        self.use_temp.toggled.connect(self.temp.setEnabled)
         tabs = QTabWidget(); layout.addWidget(tabs, 1); self.prompts = {}
         for f in FIELDS:
             editor = QPlainTextEdit(preferences['prompts'][f]); tabs.addTab(editor, LABELS[f]+'改写要求'); self.prompts[f] = editor
-        actions = QHBoxLayout(); layout.addLayout(actions)
+        actions = QHBoxLayout(); connection_layout.addLayout(actions)
         button('从编排台辅助导入配置', self.import_config, actions)
         self.test_button = button('测试连接（会请求模型）', self.test, actions)
         hint = QLabel('密钥在本机加密保存，不包含在完整资料备份中。每个勾选字段单独请求；失败或超时不自动重试。')
@@ -68,17 +72,15 @@ class SettingsDialog(QDialog):
         box.button(QDialogButtonBox.Save).setText('保存配置'); box.button(QDialogButtonBox.Cancel).setText('取消')
         box.accepted.connect(self.save); box.rejected.connect(self.reject); layout.addWidget(box)
         self.fill(self.config)
+        self.connection_toggle.setChecked(not bool(self.config.get('api_key')))
 
     def fill(self, config):
+        self.config = dict(config)
         self.url.setText(config['base_url']); self.model.setText(config['model']); self.key.setText(config['api_key'])
-        self.json_mode.setChecked(config['json_mode']); self.use_temp.setChecked(config['temperature'] is not None)
-        self.temp.setValue(config['temperature'] if config['temperature'] is not None else .7)
-        self.temp.setEnabled(self.use_temp.isChecked()); self.timeout.setValue(config['timeout'])
 
     def values(self):
-        return {'base_url': self.url.text().strip(), 'model': self.model.text().strip(), 'api_key': self.key.text().strip(),
-                'json_mode': self.json_mode.isChecked(), 'temperature': self.temp.value() if self.use_temp.isChecked() else None,
-                'timeout': self.timeout.value()}
+        return {**self.config, 'base_url': self.url.text().strip(), 'model': self.model.text().strip(),
+                'api_key': self.key.text().strip()}
 
     def import_config(self):
         path, _ = QFileDialog.getOpenFileName(self, '选择编排台辅助 / 助手数据 / settings.json', '', 'JSON (*.json)')
@@ -124,6 +126,7 @@ class CopyWorkbench(QDialog):
         super().__init__(parent); self.setWindowTitle('图文编排 · 文案二创'); self.resize(1180, 760); self.setMinimumSize(940, 650)
         self.library = library; self.track = track; self.service = Copywriting(library); self.production = Production(library)
         self.store = AISettings(library.root); self.preferences = self.service.preferences(track)
+        self.previous_reference = None
         self.key = None; self.current = None; self.state = None; self.dirty = False; self.loading = False
         self.future = None; self.running_key = None; self.job_id = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='copy-ai')
@@ -133,7 +136,7 @@ class CopyWorkbench(QDialog):
         self.setStyleSheet('QPushButton { padding: 5px 8px; }')
         top = QHBoxLayout(); layout.addLayout(top)
         top.addWidget(QLabel('当前任务')); self.tasks = QComboBox(); top.addWidget(self.tasks, 1)
-        self.settings_button = button('AI 设置与改写规则', self.settings, top)
+        self.settings_button = button('改写要求 / 接口配置', self.settings, top)
         for key in keys: self.tasks.addItem(key[:8], key)
         split = QSplitter(); layout.addWidget(split, 1)
         media = QWidget(); mv = QVBoxLayout(media); mv.setContentsMargins(0, 0, 6, 0); split.addWidget(media)
@@ -142,20 +145,19 @@ class CopyWorkbench(QDialog):
         mv.addWidget(QLabel('当前任务图片（双击放大）')); self.gallery = Gallery(); self.gallery.setMinimumHeight(80); mv.addWidget(self.gallery, 1)
         text = QWidget(); tv = QVBoxLayout(text); tv.setContentsMargins(6, 0, 0, 0); tv.setSpacing(4); split.addWidget(text); split.setSizes([360, 790])
         source_row = QHBoxLayout(); tv.addLayout(source_row)
-        self.mode = QComboBox(); self.mode.addItem('整篇随机', 'whole'); self.mode.addItem('分别随机', 'separate')
-        self.mode.setCurrentIndex(max(0, self.mode.findData(self.preferences['mode']))); source_row.addWidget(self.mode)
-        button('预览随机参考文案', self.random_reference, source_row)
+        button('随机勾选项', self.random_reference, source_row)
+        button('查看参考原文', self.view_sources, source_row)
         self.sources = QLabel(); self.sources.setWordWrap(True); tv.addWidget(self.sources)
         self.editors = {}; self.fields = {}
         for f in FIELDS:
-            check = QCheckBox(LABELS[f]+'（勾选则参与 AI 改写）'); check.setChecked(f in self.preferences['fields']); tv.addWidget(check); self.fields[f] = check
+            check = QCheckBox(LABELS[f]+'（参与随机和 AI 改写）'); check.setChecked(f in self.preferences['fields']); tv.addWidget(check); self.fields[f] = check
             editor = QPlainTextEdit(); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(45)
             if f != 'body': editor.setMaximumHeight(75)
             tv.addWidget(editor, 1 if f == 'body' else 0); self.editors[f] = editor
             editor.textChanged.connect(self.changed)
         candidate_row = QHBoxLayout(); tv.addLayout(candidate_row)
         self.jobs = QComboBox(); candidate_row.addWidget(self.jobs, 1)
-        button('原文 / 草稿 / 结果对照', self.compare, candidate_row)
+        button('当前 / AI 结果对照', self.compare, candidate_row)
         actions = QHBoxLayout(); tv.addLayout(actions)
         self.generate_button = button('改写勾选字段', self.generate, actions)
         button('采用所选结果', self.adopt, actions); button('立即保存草稿', self.flush, actions)
@@ -195,6 +197,7 @@ class CopyWorkbench(QDialog):
             self.save_status.setText('读取失败：'+str(exc))
             with QSignalBlocker(self.tasks): self.tasks.setCurrentIndex(self.tasks.findData(self.key))
             return
+        if key != self.key: self.previous_reference = None
         self.key = key; self.state = state; self.current = state['current']; self.loading = True
         for f in FIELDS: self.editors[f].setPlainText(self.current[f])
         self.loading = False; self.dirty = False
@@ -217,7 +220,7 @@ class CopyWorkbench(QDialog):
         if self.jobs.findData(old) >= 0: self.jobs.setCurrentIndex(self.jobs.findData(old))
 
     def prefs(self):
-        self.preferences['mode'] = self.mode.currentData(); self.preferences['fields'] = [f for f in FIELDS if self.fields[f].isChecked()]
+        self.preferences['fields'] = [f for f in FIELDS if self.fields[f].isChecked()]
         self.service.save_preferences(self.track, self.preferences)
 
     def settings(self):
@@ -227,14 +230,24 @@ class CopyWorkbench(QDialog):
             if dialog.exec() == QDialog.Accepted: self.preferences = dialog.preferences; self.prefs()
         except Exception as exc: self.ai_status.setText('配置操作失败：'+str(exc))
 
+    def view_sources(self):
+        if not self.flush(): return
+        source = {f: self.state['sources'][f][f] if self.state['sources'][f] else '' for f in FIELDS}
+        CompareDialog(self, {}, self.values(), source, candidate_label='参考原文').exec()
+
     def random_reference(self):
         if not self.flush(): return
         try:
-            self.prefs(); preview = self.service.random_preview(self.track, self.mode.currentData())
-            source = {f: self.state['sources'][f][f] if self.state['sources'][f] else '' for f in FIELDS}
-            dialog = CompareDialog(self, source, self.values(), preview['values'], '采用这组参考文案')
+            self.prefs()
+            key, revision = self.key, self.current['revision']
+            preview = self.service.random_preview(self.track, self.preferences['fields'], self.previous_reference)
+            self.previous_reference = next(iter(preview['sources'].values()))
+            label = '采用'+ '、'.join(LABELS[f] for f in preview['values'])
+            hint = '当前只有一篇合适的参考笔记。' if preview['only_one'] else '仅采用本次勾选项；取消后可再次随机，换一组参考。'
+            dialog = CompareDialog(self, {}, self.values(), preview['values'], label, '随机参考', hint)
             if dialog.exec() == QDialog.Accepted:
-                self.service.adopt_reference(self.track, self.key, self.current['revision'], preview); self.switch_task()
+                if self.key != key or not self.flush(): return
+                self.service.adopt_reference(self.track, key, revision, preview); self.switch_task()
         except Exception as exc: self.ai_status.setText('参考文案未更换：'+str(exc))
 
     def generate(self):

@@ -79,24 +79,32 @@ class Copywriting:
         self.db.submit(lambda c: c.execute('INSERT INTO copy_preferences VALUES (?,?) ON CONFLICT(track_id) DO UPDATE SET value=excluded.value',
                                           (track, encode(value)))).result()
 
-    def random_preview(self, track, mode):
-        if mode not in ('whole', 'separate'): raise ValueError('请选择文案随机方式。')
-        notes = self.library.list_notes(track)
-        if not notes: raise ValueError('当前赛道还没有参考笔记，可以先手动填写文案。')
-        one = random.choice(notes)
-        choices = {f: one if mode == 'whole' else random.choice(notes) for f in FIELDS}
-        versions = {f: self.library.note_versions(n['id'])[0] for f, n in choices.items()}
-        return {'values': {f: v[f] for f, v in versions.items()}, 'sources': {f: v['id'] for f, v in versions.items()}}
+    def random_preview(self, track, fields, previous=None):
+        if not fields or len(set(fields)) != len(fields) or any(f not in FIELDS for f in fields):
+            raise ValueError('请先勾选要随机的标题、正文或话题。')
+        versions = [self.library.note_versions(n['id'])[0] for n in self.library.list_notes(track)]
+        eligible = [v for v in versions if all(v[f].strip() for f in fields)]
+        if not eligible: raise ValueError('当前赛道没有包含所选内容的参考笔记，现有文案保持不变。')
+        alternatives = [v for v in eligible if v['id'] != previous]
+        chosen = random.choice(alternatives or eligible)
+        return {'values': {f: chosen[f] for f in fields}, 'sources': {f: chosen['id'] for f in fields},
+                'only_one': len(eligible) == 1}
 
     def adopt_reference(self, track, key, revision, preview):
+        values, sources = preview['values'], preview['sources']
+        if not values or set(values) != set(sources) or any(f not in FIELDS for f in values):
+            raise ValueError('参考文案字段无效。')
         def write(c):
             row = self.require(c, track, key)
             if row['revision'] != revision: raise ValueError('预览期间草稿已变化，请重新预览。')
-            for f in FIELDS:
+            merged_sources = json.loads(row['sources'])
+            for f in values:
                 source = rows(c, '''SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id
-                    WHERE v.id=? AND n.track_id=?''', (preview['sources'][f], track))
-                if not source or source[0][f] != preview['values'][f]: raise ValueError('参考文案来源不匹配。')
-            return self.update(c, key, row, preview['values'], '采用随机参考文案', preview['sources'])
+                    WHERE v.id=? AND n.track_id=?''', (sources[f], track))
+                if not source or source[0][f] != values[f] or not values[f].strip():
+                    raise ValueError('参考文案来源不匹配或内容为空。')
+                merged_sources[f] = sources[f]
+            return self.update(c, key, row, values, '采用随机参考文案', merged_sources)
         return self.db.submit(write).result()
 
     def start_job(self, track, key, fields, prompts, config):

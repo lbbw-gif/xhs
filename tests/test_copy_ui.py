@@ -98,6 +98,7 @@ def test_save_failure_keeps_edits_and_blocks_switch_and_close(tmp_path, monkeypa
 def test_reference_preview_cancel_and_adopt(tmp_path, monkeypatch):
     window, host, dialog, keys = build(tmp_path)
     try:
+        dialog.fields['topics'].setChecked(False)
         dialog.editors['body'].setPlainText('手动草稿'); dialog.flush()
         monkeypatch.setattr(CompareDialog, 'exec', lambda self: QDialog.Rejected)
         dialog.random_reference(); assert dialog.editors['body'].toPlainText() == '手动草稿'
@@ -122,3 +123,42 @@ def test_unreadable_key_settings_can_be_reentered_without_destroying_old_file(tm
     assert store.path.read_bytes() == before
     dialog.key.setText('synthetic-new-key'); dialog.save()
     assert store.load()['api_key'] == 'synthetic-new-key'
+
+
+def test_random_ui_uses_selected_fields_and_freezes_candidate_scope(tmp_path, monkeypatch):
+    window, host, dialog, keys = build(tmp_path)
+    try:
+        dialog.editors['body'].setPlainText('保留正文')
+        dialog.editors['topics'].setPlainText('保留话题'); dialog.flush()
+        dialog.fields['body'].setChecked(False); dialog.fields['topics'].setChecked(False)
+        def inspect(preview):
+            assert len(preview.columns) == 2
+            assert preview.columns[1]['title'].toPlainText() == '参考笔记'
+            assert preview.columns[1]['body'].toPlainText() == ''
+            assert '本次不变' in preview.columns[1]['body'].placeholderText()
+            dialog.fields['body'].setChecked(True)
+            return QDialog.Accepted
+        monkeypatch.setattr(CompareDialog, 'exec', inspect)
+        dialog.random_reference()
+        assert dialog.editors['body'].toPlainText() == '保留正文'
+        assert dialog.editors['topics'].toPlainText() == '保留话题'
+        assert dialog.editors['title'].toPlainText() == '参考笔记'
+        for check in dialog.fields.values(): check.setChecked(False)
+        dialog.random_reference(); assert '先勾选' in dialog.ai_status.text()
+        dialog.tasks.setCurrentIndex(1); assert dialog.previous_reference is None
+    finally: dialog.reject(); window.close(); host.close_service()
+
+
+def test_prompt_only_save_preserves_existing_connection_parameters(tmp_path):
+    from xhs_assistant.copywriting import DEFAULT_PROMPT, FIELDS
+    store = AISettings(tmp_path)
+    config = {**DEFAULT_CONFIG, 'api_key': 'synthetic', 'json_mode': True, 'temperature': .3, 'timeout': 145}
+    store.save(config)
+    preferences = {'prompts': {f: DEFAULT_PROMPT for f in FIELDS}}
+    dialog = SettingsDialog(None, store, preferences)
+    assert not dialog.connection_toggle.isChecked()
+    dialog.prompts['title'].setPlainText('新的提示词'); dialog.save()
+    assert store.load() == config
+    assert preferences['prompts']['title'] == '新的提示词'
+    fresh = AISettings(tmp_path/'fresh').load()
+    assert fresh['json_mode'] is False and fresh['temperature'] is None

@@ -33,7 +33,7 @@ def main():
         keys = production.create_plan(production.preview(track, product, 'spread', 5, 2)); key = keys[0]
         photos = sorted((args.samples/'GPT').rglob('*.png'))[:3]
         production.change_reference(track, key, 1, None, []); production.import_images(track, key, 2, [ImageInput(str(p)) for p in photos])
-        s.adopt_reference(track, key, 1, s.random_preview(track, 'whole'))
+        s.adopt_reference(track, key, 1, s.random_preview(track, list(FIELDS)))
         config = {**DEFAULT_CONFIG, 'api_key': 'synthetic-only'}
         job, payload = s.start_job(track, key, list(FIELDS), s.preferences(track)['prompts'], config)
         class Fake:
