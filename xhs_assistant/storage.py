@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import sys
+from concurrent.futures import Future, ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+APP_ID = 0x58485341
+SCHEMA_VERSION = 1
+
+
+def program_dir() -> Path:
+    return Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+
+
+def data_root(value: str | Path | None = None) -> Path:
+    path = Path(value).expanduser() if value else program_dir() / "data"
+    path = path.resolve()
+    if str(path).startswith("\\\\"):
+        raise ValueError("数据目录必须位于本机磁盘，暂不支持网络共享目录。")
+    return path
+
+
+def write_json(path: Path, value: dict) -> None:
+    import os
+    from uuid import uuid4
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    try:
+        with temp.open("x", encoding="utf-8", newline="\n") as out:
+            json.dump(value, out, ensure_ascii=False, indent=2)
+            out.flush()
+            os.fsync(out.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+class Database:
+    """M0 infrastructure only. All access runs on one owning thread."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xhs-db")
+        self._connection: sqlite3.Connection | None = None
+        self._closed = False
+        try:
+            self._executor.submit(self._open).result()
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self) -> None:
+        conn = sqlite3.connect(self.path, timeout=5)
+        self._connection = conn
+        app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        has_tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        if (app_id not in (0, APP_ID)) or (app_id == 0 and (version or has_tables)):
+            raise ValueError("该数据库不属于小红书助手，未执行迁移。")
+        if version > SCHEMA_VERSION:
+            raise ValueError("数据版本比本程序新，请使用相同或更新版本程序。")
+        conn.execute("PRAGMA foreign_keys=ON")
+        if conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
+            raise RuntimeError("无法启用 WAL，请检查数据目录。")
+        conn.execute("PRAGMA synchronous=FULL")
+        if version == 0:
+            with conn:
+                conn.execute("CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute(f"PRAGMA application_id={APP_ID}")
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def submit(self, work: Callable[[sqlite3.Connection], T]) -> Future[T]:
+        if self._closed:
+            raise RuntimeError("数据库已关闭。")
+        def execute() -> T:
+            assert self._connection is not None
+            with self._connection:
+                return work(self._connection)
+        return self._executor.submit(execute)
+
+    def get(self, key: str, default: str = "") -> str:
+        def query(conn):
+            row = conn.execute("SELECT value FROM app_meta WHERE key=?", (key,)).fetchone()
+            return row[0] if row else default
+        return self.submit(query).result()
+
+    def set(self, key: str, value: str) -> None:
+        self.submit(lambda conn: conn.execute(
+            "INSERT INTO app_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value))).result()
+
+    def health(self) -> Future[dict]:
+        def query(conn):
+            return {
+                "integrity": conn.execute("PRAGMA quick_check").fetchone()[0],
+                "schema_version": conn.execute("PRAGMA user_version").fetchone()[0],
+                "journal_mode": conn.execute("PRAGMA journal_mode").fetchone()[0],
+                "foreign_keys": conn.execute("PRAGMA foreign_keys").fetchone()[0],
+                "synchronous": conn.execute("PRAGMA synchronous").fetchone()[0],
+                "sqlite_version": sqlite3.sqlite_version,
+            }
+        return self.submit(query)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        def finish():
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+        try:
+            self._executor.submit(finish).result()
+        finally:
+            self._executor.shutdown(wait=True)
+
+
+class Runtime:
+    def __init__(self, root: Path):
+        from PySide6.QtCore import QLockFile
+        self.root = data_root(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.lock = QLockFile(str(self.root / ".instance.lock"))
+        self.lock.setStaleLockTime(0)
+        if not self.lock.tryLock(0):
+            raise RuntimeError("此数据目录已被另一个助手占用，或目录无法写入。请检查后重试。")
+        self.db: Database | None = None
+        self.logger = logging.getLogger("xhs." + str(self.root))
+        self.handler = None
+        try:
+            for name in ("assets", "results", "jobs", "cache", "logs", "backups"):
+                (self.root / name).mkdir(exist_ok=True)
+            self.handler = RotatingFileHandler(self.root / "logs" / "app.log", maxBytes=2_000_000,
+                                              backupCount=3, encoding="utf-8")
+            self.handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            self.logger.addHandler(self.handler)
+            self.logger.setLevel(logging.INFO)
+            self.logger.propagate = False
+            self.db = Database(self.root / "xhs.sqlite3")
+            self.db.set("launch_count", str(int(self.db.get("launch_count", "0")) + 1))
+            self.logger.info("M0 application started")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        if self.handler is not None:
+            self.logger.info("Application stopped")
+            self.logger.removeHandler(self.handler)
+            self.handler.close()
+            self.handler = None
+        self.lock.unlock()
