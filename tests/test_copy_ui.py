@@ -156,9 +156,116 @@ def test_prompt_only_save_preserves_existing_connection_parameters(tmp_path):
     store.save(config)
     preferences = {'prompts': {f: DEFAULT_PROMPT for f in FIELDS}}
     dialog = SettingsDialog(None, store, preferences)
-    assert not dialog.connection_toggle.isChecked()
+    assert dialog.connection_toggle.text() == '展开接口配置'
+    assert '已填写' in dialog.connection_status.text()
     dialog.prompts['title'].setPlainText('新的提示词'); dialog.save()
     assert store.load() == config
     assert preferences['prompts']['title'] == '新的提示词'
     fresh = AISettings(tmp_path/'fresh').load()
     assert fresh['json_mode'] is False and fresh['temperature'] is None
+
+
+def build_embedded(tmp_path):
+    window = MainWindow(Runtime(tmp_path/'data')); host = window.library
+    track, other, product, photos = seed(host, tmp_path)
+    keys = Production(host.service).create_plan(Production(host.service).preview(track, product, 'spread', 5, 2))
+    host.production.reload(); settle(host)
+    window.show(); host.tabs.setCurrentWidget(host.production); APP.processEvents()
+    return window, host, host.production, track, other, product, keys
+
+
+def test_embedded_select_edit_random_conflict_and_restart(tmp_path):
+    window, host, ui, track, other, product, keys = build_embedded(tmp_path)
+    try:
+        panel = ui.copy; key = panel.key
+        assert key and ui.detail['draft']['id'] == key and not panel.isWindow()
+        panel.editors['body'].setPlainText('本篇手动正文')
+        ui.tasks.setCurrentRow(1); settle(host)
+        assert panel.key != key
+        ui.tasks.setCurrentRow(0); settle(host)
+        assert panel.editors['body'].toPlainText() == '本篇手动正文'
+        for f, check in panel.fields.items(): check.setChecked(f == 'title')
+        panel.random_reference(); assert panel.random_candidate and panel.candidate_editors['title'].isVisible()
+        panel.reject(); assert panel.isVisible() and panel.random_candidate is None
+        panel.random_reference()
+        panel.editors['title'].setPlainText('预览后手改')
+        panel.adopt_candidate(); assert '草稿已变化' in panel.ai_status.text()
+        assert panel.editors['title'].toPlainText() == '预览后手改'
+        panel.random_reference(); panel.adopt_candidate()
+        assert panel.editors['title'].toPlainText() == '参考笔记'
+        assert panel.editors['body'].toPlainText() == '本篇手动正文'
+        panel.editors['title'].setPlainText('关闭前保存')
+        window.close()
+        assert Copywriting(host.service).get(track, key)['current']['title'] == '关闭前保存'
+    finally: window.close(); host.close_service()
+
+
+def test_embedded_save_failure_blocks_task_product_track_and_close(tmp_path, monkeypatch):
+    window, host, ui, track, other, product, keys = build_embedded(tmp_path)
+    panel = ui.copy; save = panel.service.save
+    try:
+        another = host.service.save_product(track, '00002', name='另一个商品')
+        Production(host.service).create_plan(Production(host.service).preview(track, another, 'spread', 5, 1))
+        ui.reload(); settle(host)
+        key = panel.key
+        monkeypatch.setattr(panel.service, 'save', lambda *args: (_ for _ in ()).throw(OSError('模拟保存失败')))
+        panel.editors['body'].setPlainText('未能保存的手改')
+        ui.tasks.setCurrentRow(1); assert panel.key == key
+        ui.products.setCurrentIndex(ui.products.findData(another)); assert ui.products.currentData() == product
+        host.tracks.setCurrentIndex(host.tracks.findData(other)); assert host.current_track() == track
+        window.close(); assert window.isVisible()
+        assert panel.editors['body'].toPlainText() == '未能保存的手改'
+    finally:
+        monkeypatch.setattr(panel.service, 'save', save); window.close(); host.close_service()
+
+
+def test_embedded_ai_cross_track_and_image_edit_preserves_text(tmp_path, monkeypatch):
+    window, host, ui, track, other, product, keys = build_embedded(tmp_path)
+    panel = ui.copy; entered = Event(); release = Event(); original = Copywriting.run_job
+    class Client:
+        def rewrite(self, *args): return '原任务生成标题'
+    def delayed(service, *args):
+        entered.set(); assert release.wait(8); return original(service, *args, client=Client())
+    monkeypatch.setattr(Copywriting, 'run_job', delayed)
+    try:
+        other_product = host.service.save_product(other, 'other', name='另赛道商品')
+        other_key = Production(host.service).create_plan(Production(host.service).preview(other, other_product, 'spread', 5, 1))[0]
+        panel.editors['body'].setPlainText('图片排序时仍保留')
+        ui.gallery.setCurrentRow(1); ui.move(first=True); settle(host)
+        assert panel.editors['body'].toPlainText() == '图片排序时仍保留'
+        original_key = panel.key
+        AISettings(host.runtime.root).save({**DEFAULT_CONFIG, 'api_key': 'fake-key'})
+        for f, check in panel.fields.items(): check.setChecked(f == 'title')
+        panel.generate(); assert entered.wait(2)
+        root = host.runtime.root
+        host.use_directory(tmp_path/'blocked-directory')
+        assert host.runtime.root == root and not (tmp_path/'blocked-directory').exists()
+        host.tracks.setCurrentIndex(host.tracks.findData(other)); settle(host)
+        assert panel.key == other_key and panel.track == other
+        panel.editors['body'].setPlainText('另赛道当前文案')
+        window.close(); assert window.isVisible()
+        release.set(); wait_ai(panel)
+        assert panel.editors['body'].toPlainText() == '另赛道当前文案'
+        assert panel.jobs.count() == 0
+        host.tracks.setCurrentIndex(host.tracks.findData(track)); settle(host)
+        assert panel.key == original_key and panel.jobs.count() == 1
+        assert panel.candidate_editors['title'].toPlainText() == '原任务生成标题'
+        assert panel.editors['title'].toPlainText() != '原任务生成标题'
+        panel.adopt_candidate(); assert panel.editors['title'].toPlainText() == '原任务生成标题'
+    finally: release.set(); wait_ai(panel); window.close(); host.close_service()
+
+
+def test_connection_disclosure_is_button_and_status_independent(tmp_path):
+    from PySide6.QtWidgets import QPushButton
+    from xhs_assistant.copywriting import FIELDS, DEFAULT_PROMPT
+    store = AISettings(tmp_path); prefs = {'prompts': {f: DEFAULT_PROMPT for f in FIELDS}}
+    dialog = SettingsDialog(None, store, prefs)
+    assert isinstance(dialog.connection_toggle, QPushButton) and not dialog.connection_toggle.isCheckable()
+    assert '未填完整' in dialog.connection_status.text()
+    dialog.key.setText('fake-only'); assert '已填写' in dialog.connection_status.text()
+    dialog.toggle_connection(); assert dialog.connection_toggle.text() == '展开接口配置'
+    assert '已填写' in dialog.connection_status.text()
+    dialog.save()
+    again = SettingsDialog(None, store, prefs)
+    assert '已填写' in again.connection_status.text() and again.connection_toggle.text() == '展开接口配置'
+    again.reject()

@@ -115,6 +115,7 @@ class Production:
 
     def list_drafts(self, track):
         return self.library.query('''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+            (SELECT title FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_title,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1) AS image_count,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count
             FROM drafts d JOIN products p ON p.id=d.product_id JOIN plan_items pi ON pi.id=d.item_id

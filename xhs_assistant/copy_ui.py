@@ -52,10 +52,11 @@ class SettingsDialog(QDialog):
             try: self.config = store.load(decrypt_key=False)
             except Exception: self.config = dict(DEFAULT_CONFIG)
         layout = QVBoxLayout(self)
-        self.connection_toggle = QCheckBox('接口配置（首次使用或更换服务商时展开）'); layout.addWidget(self.connection_toggle)
+        connection_row = QHBoxLayout(); layout.addLayout(connection_row)
+        self.connection_toggle = button('展开接口配置', self.toggle_connection, connection_row)
+        self.connection_status = QLabel(); connection_row.addWidget(self.connection_status, 1)
         self.connection_panel = QWidget(); connection_layout = QVBoxLayout(self.connection_panel); connection_layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.connection_panel); self.connection_panel.setVisible(False)
-        self.connection_toggle.toggled.connect(self.connection_panel.setVisible)
         form = QFormLayout(); connection_layout.addLayout(form)
         self.url = QLineEdit(); self.model = QLineEdit(); self.key = QLineEdit(); self.key.setEchoMode(QLineEdit.Password)
         form.addRow('API 地址', self.url); form.addRow('模型名称', self.model); form.addRow('API Key', self.key)
@@ -72,7 +73,18 @@ class SettingsDialog(QDialog):
         box.button(QDialogButtonBox.Save).setText('保存配置'); box.button(QDialogButtonBox.Cancel).setText('取消')
         box.accepted.connect(self.save); box.rejected.connect(self.reject); layout.addWidget(box)
         self.fill(self.config)
-        self.connection_toggle.setChecked(not bool(self.config.get('api_key')))
+        for control in (self.url, self.model, self.key): control.textChanged.connect(self.update_connection_status)
+        self.update_connection_status()
+        if not self.config.get('api_key'): self.toggle_connection()
+
+    def toggle_connection(self):
+        expanded = self.connection_panel.isHidden()
+        self.connection_panel.setVisible(expanded)
+        self.connection_toggle.setText('收起接口配置' if expanded else '展开接口配置')
+
+    def update_connection_status(self):
+        ready = all(control.text().strip() for control in (self.url, self.model, self.key))
+        self.connection_status.setText('接口信息已填写（不代表连接已验证）' if ready else '接口信息未填完整')
 
     def fill(self, config):
         self.config = dict(config)
@@ -122,8 +134,13 @@ class SettingsDialog(QDialog):
 
 
 class CopyWorkbench(QDialog):
-    def __init__(self, parent, library, track, keys, selected):
+    def __init__(self, parent, library, track, keys, selected, embedded=False):
         super().__init__(parent); self.setWindowTitle('图文编排 · 文案二创'); self.resize(1180, 760); self.setMinimumSize(940, 650)
+        self.owner = parent
+        self.embedded = embedded
+        if embedded:
+            self.setWindowFlags(Qt.Widget); self.setMinimumSize(0, 0)
+        self.random_candidate = None
         self.library = library; self.track = track; self.service = Copywriting(library); self.production = Production(library)
         self.store = AISettings(library.root); self.preferences = self.service.preferences(track)
         self.previous_reference = None
@@ -132,10 +149,12 @@ class CopyWorkbench(QDialog):
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='copy-ai')
         self.autosave = QTimer(self); self.autosave.setSingleShot(True); self.autosave.setInterval(500); self.autosave.timeout.connect(self.flush)
         self.poller = QTimer(self); self.poller.setInterval(80); self.poller.timeout.connect(self.poll)
-        layout = QVBoxLayout(self); layout.setSpacing(6)
+        layout = QVBoxLayout(self); layout.setSpacing(4)
+        if embedded: layout.setContentsMargins(0, 0, 0, 0)
         self.setStyleSheet('QPushButton { padding: 5px 8px; }')
         top = QHBoxLayout(); layout.addLayout(top)
-        top.addWidget(QLabel('当前任务')); self.tasks = QComboBox(); top.addWidget(self.tasks, 1)
+        task_label = QLabel('当前任务'); top.addWidget(task_label); self.tasks = QComboBox(); top.addWidget(self.tasks, 1)
+        if embedded: task_label.hide(); self.tasks.hide()
         self.settings_button = button('改写要求 / 接口配置', self.settings, top)
         for key in keys: self.tasks.addItem(key[:8], key)
         split = QSplitter(); layout.addWidget(split, 1)
@@ -144,29 +163,56 @@ class CopyWorkbench(QDialog):
         mv.addWidget(QLabel('商品图片')); self.product_gallery = Gallery(); self.product_gallery.setMinimumHeight(80); self.product_gallery.setMaximumHeight(145); mv.addWidget(self.product_gallery)
         mv.addWidget(QLabel('当前任务图片（双击放大）')); self.gallery = Gallery(); self.gallery.setMinimumHeight(80); mv.addWidget(self.gallery, 1)
         text = QWidget(); tv = QVBoxLayout(text); tv.setContentsMargins(6, 0, 0, 0); tv.setSpacing(4); split.addWidget(text); split.setSizes([360, 790])
-        source_row = QHBoxLayout(); tv.addLayout(source_row)
+        if embedded: media.hide(); tv.setContentsMargins(0, 0, 0, 0)
+        source_row = top if embedded else QHBoxLayout()
+        if not embedded: tv.addLayout(source_row)
         button('随机勾选项', self.random_reference, source_row)
         button('查看参考原文', self.view_sources, source_row)
         self.sources = QLabel(); self.sources.setWordWrap(True); tv.addWidget(self.sources)
-        self.editors = {}; self.fields = {}
-        for f in FIELDS:
-            check = QCheckBox(LABELS[f]+'（参与随机和 AI 改写）'); check.setChecked(f in self.preferences['fields']); tv.addWidget(check); self.fields[f] = check
-            editor = QPlainTextEdit(); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(45)
-            if f != 'body': editor.setMaximumHeight(75)
-            tv.addWidget(editor, 1 if f == 'body' else 0); self.editors[f] = editor
-            editor.textChanged.connect(self.changed)
+        self.editors = {}; self.fields = {}; self.candidate_editors = {}
+        if embedded:
+            self.sources.hide()
+            self.text_grid = QGridLayout(); self.text_grid.setContentsMargins(0, 0, 0, 0); self.text_grid.setSpacing(3)
+            tv.addLayout(self.text_grid, 1)
+            self.text_grid.addWidget(QLabel('当前文案 · 可直接修改'), 0, 1)
+            self.candidate_title = QLabel('待采用文案'); self.text_grid.addWidget(self.candidate_title, 0, 2)
+        for index, f in enumerate(FIELDS):
+            check = QCheckBox(LABELS[f] if embedded else LABELS[f]+'（参与随机和 AI 改写）')
+            check.setToolTip('勾选后参与随机和 AI 改写'); check.setChecked(f in self.preferences['fields']); self.fields[f] = check
+            editor = QPlainTextEdit(); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
+            if f != 'body': editor.setMaximumHeight((32 if f == 'title' else 36) if embedded else 75)
+            self.editors[f] = editor; editor.textChanged.connect(self.changed)
+            if embedded:
+                row = 1 + index
+                self.text_grid.addWidget(check, row, 0, Qt.AlignTop)
+                self.text_grid.addWidget(editor, row, 1)
+                candidate = QPlainTextEdit(); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
+                if f != 'body': candidate.setMaximumHeight(32 if f == 'title' else 36)
+                self.candidate_editors[f] = candidate; self.text_grid.addWidget(candidate, row, 2)
+                self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
+            else:
+                tv.addWidget(check); tv.addWidget(editor, 1 if f == 'body' else 0)
         candidate_row = QHBoxLayout(); tv.addLayout(candidate_row)
-        self.jobs = QComboBox(); candidate_row.addWidget(self.jobs, 1)
-        button('当前 / AI 结果对照', self.compare, candidate_row)
+        self.jobs = QComboBox(); self.jobs.setPlaceholderText('暂无 AI 结果'); self.jobs.setMinimumWidth(0); candidate_row.addWidget(self.jobs, 1)
+        if embedded:
+            self.candidate_toggle = button('查看候选', self.toggle_candidate, candidate_row)
+            self.jobs.currentIndexChanged.connect(self.show_job_candidate)
+        else: button('当前 / AI 结果对照', self.compare, candidate_row)
         actions = QHBoxLayout(); tv.addLayout(actions)
-        self.generate_button = button('改写勾选字段', self.generate, actions)
-        button('采用所选结果', self.adopt, actions); button('立即保存草稿', self.flush, actions)
+        self.generate_button = button('AI 改写勾选项', self.generate, actions)
+        self.adopt_button = button('采用所选结果', self.adopt_candidate if embedded else self.adopt, actions)
+        button('保存草稿', self.flush, actions)
         self.save_status = QLabel(); self.save_status.setWordWrap(True); layout.addWidget(self.save_status)
-        self.ai_status = QLabel('AI 结果先保留为候选，采用后才改变草稿。当前仍未开放审核和发布。'); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
-        bottom = QHBoxLayout(); layout.addLayout(bottom); bottom.addStretch(); button('保存并关闭', self.reject, bottom)
+        self.ai_status = QLabel('候选需点击采用，才会改变当前文案。'); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
+        if not embedded:
+            bottom = QHBoxLayout(); layout.addLayout(bottom); bottom.addStretch(); button('保存并关闭', self.reject, bottom)
+        else:
+            self.text_grid.setColumnStretch(1, 1); self.text_grid.setColumnStretch(2, 1)
+            self.hide_candidate()
         self.tasks.currentIndexChanged.connect(self.switch_task)
         self.tasks.setCurrentIndex(self.tasks.findData(selected))
         if self.key is None: self.switch_task()
+        if embedded and self.key is None: self.setEnabled(False)
 
     def values(self): return {f: self.editors[f].toPlainText() for f in FIELDS}
 
@@ -181,7 +227,9 @@ class CopyWorkbench(QDialog):
         try:
             revision = self.service.save(self.track, self.key, self.current['revision'], self.values())
             self.current.update(self.values()); self.current['revision'] = revision; self.dirty = False
-            self.save_status.setText(f'已保存 · 文案版本 {revision}'); return True
+            self.save_status.setText(f'已保存 · 文案版本 {revision}')
+            if self.embedded and hasattr(self.owner, 'update_task_title'): self.owner.update_task_title(self.key, self.current['title'])
+            return True
         except Exception as exc:
             self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); return False
 
@@ -197,7 +245,9 @@ class CopyWorkbench(QDialog):
             self.save_status.setText('读取失败：'+str(exc))
             with QSignalBlocker(self.tasks): self.tasks.setCurrentIndex(self.tasks.findData(self.key))
             return
-        if key != self.key: self.previous_reference = None
+        if key != self.key:
+            self.previous_reference = None; self.random_candidate = None
+            if self.embedded: self.hide_candidate()
         self.key = key; self.state = state; self.current = state['current']; self.loading = True
         for f in FIELDS: self.editors[f].setPlainText(self.current[f])
         self.loading = False; self.dirty = False
@@ -212,12 +262,15 @@ class CopyWorkbench(QDialog):
         self.refresh_jobs(); self.save_status.setText(f"已保存 · 文案版本 {self.current['revision']}")
 
     def refresh_jobs(self):
-        old = self.jobs.currentData(); self.jobs.clear()
+        old = self.jobs.currentData()
+        blocker = QSignalBlocker(self.jobs); self.jobs.clear()
         self.state = self.service.get(self.track, self.key)
         labels = {'running': '正在请求', 'succeeded': '可对照采用', 'failed': '请求失败', 'interrupted': '上次中断'}
         for job in self.state['jobs']:
             self.jobs.addItem(labels[job['state']]+' · '+job['id'][:8], job['id'])
-        if self.jobs.findData(old) >= 0: self.jobs.setCurrentIndex(self.jobs.findData(old))
+        self.jobs.setCurrentIndex(self.jobs.findData(old) if self.jobs.findData(old) >= 0 else (0 if self.jobs.count() else -1))
+        del blocker
+        if self.embedded and self.random_candidate is None: self.show_job_candidate()
 
     def prefs(self):
         self.preferences['fields'] = [f for f in FIELDS if self.fields[f].isChecked()]
@@ -243,7 +296,11 @@ class CopyWorkbench(QDialog):
             preview = self.service.random_preview(self.track, self.preferences['fields'], self.previous_reference)
             self.previous_reference = next(iter(preview['sources'].values()))
             label = '采用'+ '、'.join(LABELS[f] for f in preview['values'])
-            hint = '当前只有一篇合适的参考笔记。' if preview['only_one'] else '仅采用本次勾选项；取消后可再次随机，换一组参考。'
+            hint = '当前只有一篇合适的参考笔记。' if preview['only_one'] else '仅采用本次勾选项；再次点击随机可换一组参考。'
+            if self.embedded:
+                self.random_candidate = (key, revision, preview)
+                self.show_candidate(preview['values'], '随机参考', True)
+                self.ai_status.setText(hint); return
             dialog = CompareDialog(self, {}, self.values(), preview['values'], label, '随机参考', hint)
             if dialog.exec() == QDialog.Accepted:
                 if self.key != key or not self.flush(): return
@@ -275,7 +332,7 @@ class CopyWorkbench(QDialog):
         finally:
             self.future = None; self.poller.stop(); self.generate_button.setEnabled(True)
 
-    def selected_job(self): return next((j for j in self.state['jobs'] if j['id'] == self.jobs.currentData()), None)
+    def selected_job(self): return next((j for j in self.state['jobs'] if j['id'] == self.jobs.currentData()), None) if self.state else None
 
     def compare(self):
         if not self.flush(): return
@@ -301,8 +358,86 @@ class CopyWorkbench(QDialog):
             except Exception as err: self.ai_status.setText('采用失败：'+str(err)); return
         except Exception as exc: self.ai_status.setText('采用失败：'+str(exc)); return
         self.switch_task(); self.ai_status.setText('所选结果已采用并保存。')
+        if self.embedded:
+            self.owner.update_task_title(self.key, self.current['title'])
+            self.hide_candidate()
+
+    def activate(self, track, key):
+        if not self.flush(): return False
+        if self.track != track:
+            if self.track: self.prefs()
+            self.track = track; self.preferences = self.service.preferences(track)
+            for f in FIELDS: self.fields[f].setChecked(f in self.preferences['fields'])
+        with QSignalBlocker(self.tasks):
+            self.tasks.clear(); self.tasks.addItem(key[:8], key)
+        self.switch_task(); self.setEnabled(self.key == key)
+        return self.key == key
+
+    def clear_view(self):
+        self.autosave.stop(); self.key = None; self.current = None; self.state = None
+        self.random_candidate = None; self.previous_reference = None; self.loading = True
+        for editor in self.editors.values(): editor.clear()
+        self.loading = False; self.dirty = False
+        with QSignalBlocker(self.tasks): self.tasks.clear()
+        with QSignalBlocker(self.jobs): self.jobs.clear()
+        self.save_status.setText('选择任务继续编辑，或新建制作计划。')
+        if self.embedded: self.hide_candidate(); self.setEnabled(False)
+
+    def toggle_candidate(self):
+        if self.candidate_title.isHidden(): self.show_job_candidate()
+        else: self.hide_candidate()
+
+    def hide_candidate(self):
+        if not self.embedded: return
+        self.random_candidate = None; self.candidate_title.hide()
+        self.text_grid.setColumnStretch(2, 0)
+        for editor in self.candidate_editors.values(): editor.hide()
+        self.adopt_button.setEnabled(False)
+        self.candidate_toggle.setText('查看候选')
+
+    def show_candidate(self, values, title, adoptable):
+        self.candidate_title.setText(title); self.candidate_title.show()
+        self.text_grid.setColumnStretch(2, 1)
+        self.candidate_toggle.setText('收起候选')
+        for f, editor in self.candidate_editors.items():
+            editor.setPlainText(values.get(f, '')); editor.setPlaceholderText(LABELS[f]+'：本次不变'); editor.show()
+        self.adopt_button.setText('采用'+'、'.join(LABELS[f] for f in FIELDS if f in values))
+        self.adopt_button.setEnabled(adoptable)
+
+    def show_job_candidate(self, *args):
+        if not self.embedded: return
+        self.random_candidate = None
+        job = self.selected_job()
+        if not job or job['state'] == 'running': self.hide_candidate(); return
+        self.show_candidate(json.loads(job['result']), 'AI 候选' if job['state'] == 'succeeded' else 'AI 未完成（不可采用）', job['state'] == 'succeeded')
+
+    def adopt_candidate(self):
+        if self.random_candidate is None: self.adopt(); return
+        if not self.flush(): return
+        key, revision, preview = self.random_candidate
+        if key != self.key: return
+        try:
+            self.service.adopt_reference(self.track, key, revision, preview)
+            self.random_candidate = None; self.switch_task()
+            self.owner.update_task_title(key, self.current['title'])
+            self.hide_candidate(); self.ai_status.setText('所选参考文案已采用并保存。')
+        except Exception as exc: self.ai_status.setText('未覆盖当前文案：'+str(exc))
+
+    def can_leave(self):
+        if not self.flush(): return False
+        if self.future:
+            self.ai_status.setText('草稿已保存，请等当前 AI 请求结束后关闭或切换资料目录。'); return False
+        try:
+            if self.track: self.prefs()
+        except Exception as exc: self.save_status.setText('设置保存失败：'+str(exc)); return False
+        return True
+
+    def shutdown(self):
+        self.autosave.stop(); self.poller.stop(); self.pool.shutdown(wait=True)
 
     def reject(self):
+        if self.embedded:
+            self.hide_candidate(); return
         if not self.flush(): return
         if self.future:
             self.ai_status.setText('草稿已保存，请等本次请求结束后关闭；不会自动重发。'); return

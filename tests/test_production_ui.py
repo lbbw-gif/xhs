@@ -87,7 +87,7 @@ def test_late_draft_detail_cannot_restore_filtered_result(tmp_path, monkeypatch)
         def delayed(service, *args):
             entered.set(); assert release.wait(5); return original(service, *args)
         monkeypatch.setattr(Production, 'detail', delayed)
-        ui.tasks.setCurrentRow(0); assert entered.wait(2)
+        ui.show_task(); assert entered.wait(2)
         w.search.setText('不存在的商品'); release.set(); settle(w)
         assert ui.tasks.count() == 0 and ui.detail is None and ui.gallery.count() == 0
     finally: release.set(); settle(w); window.close(); w.close_service()

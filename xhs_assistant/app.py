@@ -36,6 +36,9 @@ class MainWindow(QMainWindow):
         self.last_health = runtime.db.health().result()
 
     def closeEvent(self, event):
+        if not self.library.production.copy.can_leave():
+            self.library.status.setText('暂未关闭：请处理制作页的保存提示，或等待当前 AI 请求结束。')
+            event.ignore(); return
         if self.library.future is not None:
             QMessageBox.information(self, "正在处理", "请等当前导入、保存或备份完成后再关闭。")
             event.ignore()

@@ -111,7 +111,7 @@ class LibraryWidget(QWidget):
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='library-io'); self.future=None; self.callback=None
         self.timer=QTimer(self); self.timer.setInterval(40); self.timer.timeout.connect(self.poll)
         self.products=[];self.notes=[];self.product_paths={};self.versions=[];self.version_paths=[];self.detail_generation=0
-        layout=QVBoxLayout(self);layout.setContentsMargins(24,20,24,20);layout.setSpacing(12)
+        layout=QVBoxLayout(self);layout.setContentsMargins(16,12,16,12);layout.setSpacing(8)
         top=QHBoxLayout();layout.addLayout(top)
         title=QLabel('小红书助手');title.setStyleSheet('font-size:24px;font-weight:600');top.addWidget(title);top.addStretch()
         self.shop=QLabel();top.addWidget(self.shop);button('修改店铺名称',self.rename_shop,top)
@@ -145,6 +145,7 @@ class LibraryWidget(QWidget):
 
     def busy(self,work,callback=None,on_error=None):
         if self.future is not None: return
+        if not self.production.flush_copy(): return
         self.tabs.setEnabled(False);self.tracks.setEnabled(False)
         self.status.setText('正在处理，请稍候…');self.callback=callback;self.error_callback=on_error
         self.future=self.pool.submit(work);self.timer.start()
@@ -176,6 +177,9 @@ class LibraryWidget(QWidget):
             self.tracks.blockSignals(False);self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
     def refresh(self,*args):
+        if not self.production.flush_copy():
+            with QSignalBlocker(self.tracks): self.tracks.setCurrentIndex(self.tracks.findData(self.production.copy.track))
+            return
         track=self.current_track()
         self.production.clear()
         self.products=[];self.notes=[];self.product_paths={};self.render_lists()
@@ -312,6 +316,8 @@ class LibraryWidget(QWidget):
         path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
         if path:self.use_directory(path)
     def use_directory(self,path):
+        if not self.production.copy.can_leave():
+            self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。');return
         if Path(path).resolve()==self.runtime.root:return
         if (Path(path)/'RESTORE_FAILED.txt').exists():QMessageBox.warning(self,'无法切换','该目录包含失败的恢复记录。');return
         if not (Path(path)/'xhs.sqlite3').exists() and any(Path(path).iterdir()):
@@ -328,7 +334,13 @@ class LibraryWidget(QWidget):
             except Exception:
                 new.close()
                 raise
-            old=self.runtime;self.runtime=new;self.service=Library(new);old.close()
+            old=self.runtime;self.runtime=new;self.service=Library(new)
+            copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
+            from .copywriting import Copywriting
+            from .production import Production
+            from .ai_settings import AISettings
+            copy.service=Copywriting(self.service);copy.production=Production(self.service);copy.store=AISettings(new.root)
+            old.close()
             self.refresh_all()
         self.busy(work,finish)
     def audit(self):
@@ -336,5 +348,6 @@ class LibraryWidget(QWidget):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
         self.busy(self.service.audit_assets,finish)
     def close_service(self):
+        self.production.copy.shutdown()
         self.pool.shutdown(wait=True)
         self.runtime.close()
