@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtCore import Qt, QTimer, QSize, QSignalBlocker
 from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
     QLineEdit,QPlainTextEdit,QListWidget,QListWidgetItem,QTabWidget,QSplitter,QDialog,
@@ -110,7 +110,7 @@ class LibraryWidget(QWidget):
         super().__init__(); self.runtime=runtime; self.service=Library(runtime)
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='library-io'); self.future=None; self.callback=None
         self.timer=QTimer(self); self.timer.setInterval(40); self.timer.timeout.connect(self.poll)
-        self.products=[];self.notes=[];self.product_paths={};self.versions=[];self.version_paths=[]
+        self.products=[];self.notes=[];self.product_paths={};self.versions=[];self.version_paths=[];self.detail_generation=0
         layout=QVBoxLayout(self);layout.setContentsMargins(24,20,24,20);layout.setSpacing(12)
         top=QHBoxLayout();layout.addLayout(top)
         title=QLabel('小红书助手 · 资料库');title.setStyleSheet('font-size:24px;font-weight:600');top.addWidget(title);top.addStretch()
@@ -148,7 +148,6 @@ class LibraryWidget(QWidget):
     def poll(self):
         if self.future is None or not self.future.done(): return
         future=self.future; callback=self.callback;error_callback=self.error_callback;self.future=None;self.callback=None;self.timer.stop()
-        self.tabs.setEnabled(True);self.tracks.setEnabled(True)
         try:
             value=future.result(); self.status.setText('已完成')
             if callback: callback(value)
@@ -156,6 +155,9 @@ class LibraryWidget(QWidget):
             self.status.setText('操作失败：'+str(exc))
             if error_callback:error_callback(exc)
             else:QMessageBox.warning(self,'操作未完成',str(exc))
+        finally:
+            if self.future is None:
+                self.tabs.setEnabled(True);self.tracks.setEnabled(self.future is None)
     def current_track(self): return self.tracks.currentData()
     def require_track(self):
         track=self.current_track()
@@ -172,8 +174,9 @@ class LibraryWidget(QWidget):
         self.busy(self.service.overview,finish)
     def refresh(self,*args):
         track=self.current_track()
+        self.products=[];self.notes=[];self.product_paths={};self.render_lists()
         if not track:
-            self.products=[];self.notes=[];self.render_lists();self.status.setText('先点击“新建赛道”，例如耳饰或项链。');return
+            self.status.setText('先点击“新建赛道”，例如耳饰或项链。');return
         def load():
             products=self.service.list_products(track);notes=self.service.list_notes(track)
             return products,notes,{p['id']:self.service.paths(p['images']) for p in products}
@@ -182,8 +185,12 @@ class LibraryWidget(QWidget):
             self.status.setText(f'当前赛道：{len(self.products)} 个商品，{len(self.notes)} 篇参考笔记。')
         self.busy(load,finish)
     def render_lists(self,*args):
+        # Clear/populate without selection signals starting a load for an outgoing item.
+        product_blocker=QSignalBlocker(self.product_list)
+        note_blocker=QSignalBlocker(self.note_list)
         text=self.search.text().strip().casefold(); self.product_list.clear();self.note_list.clear()
-        self.product_detail.setText('选择商品查看资料。');self.product_gallery.clear();self.note_text.clear();self.note_gallery.clear();self.version.clear()
+        self.product_detail.setText('选择商品查看资料。');self.product_gallery.clear()
+        self.clear_note_detail()
         for p in self.products:
             if text and text not in (p['external_id']+' '+p['name']+' '+p['features']).casefold():continue
             item=QListWidgetItem((p['name'] or '未命名商品')+'\nID：'+p['external_id'])
@@ -200,14 +207,27 @@ class LibraryWidget(QWidget):
         if not item:return
         p=item.data(Qt.UserRole);self.product_detail.setText((p['name'] or '未命名商品')+'\n商品 ID：'+p['external_id']+'\n\n特征：'+p['features']+'\n规格：'+p['specs'])
         self.product_gallery.set_images(self.product_paths.get(p['id'],[]))
+    def clear_note_detail(self):
+        self.detail_generation+=1
+        self.versions=[];self.version_paths=[]
+        blocker=QSignalBlocker(self.version)
+        self.version.clear();self.note_text.clear();self.note_gallery.clear()
+
     def show_note(self,*args):
+        self.clear_note_detail()
         item=self.note_list.currentItem()
         if not item:return
-        key=item.data(Qt.UserRole)['id']
+        record=item.data(Qt.UserRole)
+        track=self.current_track()
+        if record['track_id']!=track:return
+        key=record['id'];generation=self.detail_generation
         def work():
             versions=self.service.note_versions(key)
             return versions,[self.service.paths(v['images']) for v in versions]
         def finish(data):
+            current=self.note_list.currentItem()
+            if (generation!=self.detail_generation or track!=self.current_track()
+                    or current is None or current.data(Qt.UserRole)['id']!=key):return
             self.versions,self.version_paths=data;self.version.blockSignals(True);self.version.clear()
             for i,v in enumerate(self.versions):self.version.addItem(('最新版本' if i==0 else '历史版本')+' · '+v['created'][:19])
             self.version.blockSignals(False);self.show_version()

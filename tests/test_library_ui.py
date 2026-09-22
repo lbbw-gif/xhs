@@ -42,6 +42,9 @@ def test_library_ui_track_product_note_and_directory_isolation(tmp_path,monkeypa
         monkeypatch.setattr(QInputDialog,'getText',lambda *a,**k:('项链',True))
         w.add_track();settle(w)
         assert w.product_list.count()==0 and w.note_list.count()==0
+        assert w.note_text.toPlainText()==''
+        assert w.note_gallery.count()==0 and w.version.count()==0
+        assert w.versions==[] and w.version_paths==[]
         w.tracks.setCurrentIndex(w.tracks.findData(track));settle(w)
         assert w.product_list.count()==1 and w.note_list.count()==1
     finally:window.close();w.close_service()
@@ -54,3 +57,41 @@ def test_product_editor_order_and_missing_id(tmp_path):
     d.identifier.setText('0002');d.gallery.setCurrentRow(1);d.move(-1)
     assert d.images==['b','a'] and d.paths==[pic2,pic1]
     d.submit();assert d.payload['images']==['b','a']
+
+def test_selected_note_does_not_reappear_after_track_switch(tmp_path):
+    r=Runtime(tmp_path/'data');window=MainWindow(r);w=window.library
+    try:
+        settle(w)
+        a=w.service.save_track('耳饰');b=w.service.save_track('项链')
+        image=tmp_path/'sample.png';Image.new('RGB',(20,20),'red').save(image)
+        notes=[Candidate('note',str(i),'标题'+str(i),'正文'+str(i),images=[ImageInput(str(image))],source_key=str(i),fingerprint=str(i)) for i in range(3)]
+        w.service.import_items(a,notes);w.refresh_all(a);settle(w)
+        window.show();w.tabs.setCurrentIndex(1);w.note_list.setFocus();APP.processEvents();settle(w)
+        w.note_list.setCurrentRow(1);settle(w)
+        assert w.note_gallery.count()==1
+        w.tracks.setCurrentIndex(w.tracks.findData(b));settle(w)
+        assert w.note_list.count()==0
+        assert w.note_text.toPlainText()==''
+        assert w.note_gallery.count()==0 and w.version.count()==0
+    finally:window.close();w.close_service()
+
+def test_late_note_response_cannot_restore_filtered_out_detail(tmp_path,monkeypatch):
+    from threading import Event
+    r=Runtime(tmp_path/'data');window=MainWindow(r);w=window.library
+    entered=Event();release=Event()
+    try:
+        settle(w);track=w.service.save_track('耳饰')
+        note=Candidate('note','n','标题','正文',source_key='n',fingerprint='n')
+        w.service.import_items(track,[note]);w.refresh_all(track);settle(w)
+        original=w.service.note_versions
+        def delayed(key):
+            entered.set();assert release.wait(5);return original(key)
+        monkeypatch.setattr(w.service,'note_versions',delayed)
+        w.note_list.setCurrentRow(0)
+        assert entered.wait(2)
+        w.search.setText('没有匹配的笔记')
+        assert w.note_list.count()==0
+        release.set();settle(w)
+        assert w.note_text.toPlainText()=='' and w.note_gallery.count()==0
+        assert w.version.count()==0 and w.versions==[]
+    finally:release.set();settle(w);window.close();w.close_service()
