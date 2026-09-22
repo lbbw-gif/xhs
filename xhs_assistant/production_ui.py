@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QSignalBlocker, QSize, QTimer
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QSpinBox, QFormLayout, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
-    QSplitter, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog, QSizePolicy)
+    QSplitter, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog, QSizePolicy, QPushButton)
 
 from .library_ui import Gallery, button
 from .importers import ImageInput
@@ -123,10 +123,13 @@ class ImportImages(SavingDialog):
 
 class ImagePreview(QLabel):
     def __init__(self):
-        super().__init__('选择图片预览'); self.original = QPixmap()
+        super().__init__('选择图片预览'); self.original = QPixmap(); self.current_path = None
         self.setAlignment(Qt.AlignCenter); self.setMinimumSize(100, 65)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
     def display(self, path=None):
+        normalized = str(path) if path else None
+        if normalized == self.current_path: return
+        self.current_path = normalized
         self.original = QPixmap(str(path)) if path else QPixmap(); self.render()
     def render(self):
         if self.original.isNull(): self.clear(); self.setText('暂无图片'); return
@@ -171,6 +174,7 @@ class ProductionWidget(QWidget):
         button('预览移除图', self.preview_removed, removed_row); button('恢复图片', self.restore_slot, removed_row)
         button('关闭', self.version_dialog.reject, vv)
         self.saved = QLabel(); self.saved.setWordWrap(True); rv.addWidget(self.saved)
+        self.image_pane = pane
         from .copy_ui import CopyWorkbench
         self.copy = CopyWorkbench(self, host.service, None, [], None, embedded=True)
         self.upper.addWidget(self.copy); self.upper.setSizes([340, 740])
@@ -330,23 +334,77 @@ class ProductionWidget(QWidget):
             item = self.tasks.currentItem()
             if generation != self.generation or track != self.host.current_track() or not item or item.data(Qt.UserRole)['id'] != key: return
             if not self.copy.activate(track, key): return
-            self.detail = detail; d = detail['draft']; p = detail['product']; source = detail['source']
-            record = item.data(Qt.UserRole)
-            plan_text = f"铺品目标 {record['target']} 篇" if record['mode'] == 'spread' else '怼款追加'
-            self.info.setText(f"{p['name']} · 商品 ID：{p['external_id']}\n{plan_text} · 本轮创建 {record['quantity']} 篇\n参考：{source['title'] if source else '来源未知（直接导入）'}")
-            self.info.setToolTip(self.info.text()+'\n特征：'+(p['features'] or '未填写')+'\n规格：'+(p['specs'] or '未填写'))
-            self.info.setText(p['name']+' · 商品 ID：'+p['external_id'])
-            active = self.active_slots(); self.gallery.set_images([s['path'] for s in active])
-            for i, slot in enumerate(active): self.gallery.item(i).setText(f"{i+1} · "+('成品图' if slot['adopted_version_id'] else '参考图'))
-            for slot in detail['slots']:
-                if not slot['active']: self.removed.addItem(f"已移除 {slot['id'][:8]} · {len(slot['versions'])} 个成品版本", slot['id'])
-            self.saved.setText(f"已保存 · 任务版本 {d['revision']} · 保留 {len(detail['revisions'])} 次变更记录")
-            if active: self.gallery.setCurrentRow(next((i for i,s in enumerate(active) if s['id'] == self.pending_slot), 0))
-            self.pending_slot = None
+            self.render_detail(detail)
         if self.host.future is not None:
             QTimer.singleShot(50, lambda: self.show_task() if generation == self.generation else None)
             return
         self.host.busy(lambda: self.service.detail(track, key), finish)
+
+    def render_detail(self, detail):
+        """Update this task's media without touching text, candidates or the task list."""
+        selected = self.selected_slot()
+        selected_id = selected['id'] if selected else self.pending_slot
+        self.detail = detail; d = detail['draft']; p = detail['product']; source = detail['source']
+        self.info.setToolTip(p['name']+' · 商品 ID：'+p['external_id']+'\n特征：'+(p['features'] or '未填写')+'\n规格：'+(p['specs'] or '未填写')+'\n图片参考：'+(source['title'] if source else '未知'))
+        self.info.setText(p['name']+' · 商品 ID：'+p['external_id'])
+        active = self.active_slots()
+        self.gallery.setUpdatesEnabled(False)
+        try:
+            with QSignalBlocker(self.gallery):
+                existing = {}
+                while self.gallery.count():
+                    item = self.gallery.takeItem(0); existing[item.data(Qt.UserRole+1)] = item
+                for i, slot in enumerate(active):
+                    item = existing.pop(slot['id'], None) or QListWidgetItem()
+                    path = str(slot['path'])
+                    if item.data(Qt.UserRole) != path:
+                        pix = QPixmap(path)
+                        item.setIcon(QIcon(pix.scaled(180, 180, Qt.KeepAspectRatio, Qt.SmoothTransformation)) if not pix.isNull() else QIcon())
+                    item.setData(Qt.UserRole, path); item.setData(Qt.UserRole+1, slot['id']); item.setToolTip(path)
+                    item.setText(f"{i+1} · "+('成品图' if slot['adopted_version_id'] else '参考图'))
+                    self.gallery.addItem(item)
+                self.gallery.setCurrentRow(next((i for i,s in enumerate(active) if s['id'] == selected_id), 0) if active else -1)
+        finally: self.gallery.setUpdatesEnabled(True)
+        self.removed.clear()
+        for slot in detail['slots']:
+            if not slot['active']: self.removed.addItem(f"已移除 {slot['id'][:8]} · {len(slot['versions'])} 个成品版本", slot['id'])
+        self.saved.setText(f"已保存 · 任务版本 {d['revision']} · 保留 {len(detail['revisions'])} 次变更记录")
+        self.show_versions(); self.pending_slot = None
+
+    def local_controls(self):
+        # Keep the current copy editor and images visible and usable during a save.
+        return [self.tasks, self.products, self.host.tracks, self.host.search, self.host.tabs.tabBar(),
+                *self.image_pane.findChildren(QPushButton), self.version_dialog]
+
+    def update_media_record(self, detail):
+        key = detail['draft']['id']; slots = [s for s in detail['slots'] if s['active']]
+        counts = {'image_count': len(slots), 'result_count': sum(bool(s['adopted_version_id']) for s in slots)}
+        for record in self.records:
+            if record['id'] == key: record.update(counts)
+        for i in range(self.tasks.count()):
+            item = self.tasks.item(i); record = item.data(Qt.UserRole)
+            if record['id'] == key:
+                record.update(counts); item.setData(Qt.UserRole, record); item.setText(self.task_label(record))
+        item = self.tasks.currentItem()
+        if self.host.current_track() == detail['draft']['track_id'] and item and item.data(Qt.UserRole)['id'] == key:
+            self.render_detail(detail)
+
+    def save_media(self, draft, method, args, success=None, failed=None):
+        if self.host.future is not None: return False
+        track, key, revision = draft['track_id'], draft['id'], draft['revision']
+        service = self.service
+        def work():
+            getattr(service, method)(track, key, revision, *args)
+            return service.detail(track, key)
+        def finish(detail):
+            self.update_media_record(detail)
+            if success: success()
+        def failure(exc):
+            self.saved.setText('图片操作未完成：'+str(exc))
+            if failed: failed(exc)
+        started = self.host.busy(work, finish, failure, controls=self.local_controls())
+        if started: self.saved.setText('正在保存图片…文案可继续编辑')
+        return started
 
     def active_slots(self): return [s for s in self.detail['slots'] if s['active']] if self.detail else []
     def selected_slot(self):
@@ -362,11 +420,7 @@ class ProductionWidget(QWidget):
 
     def edit(self, method, *args):
         if not self.detail: return
-        d = self.detail['draft']; track, key, revision = d['track_id'], d['id'], d['revision']
-        slot = self.selected_slot(); self.pending_slot = slot['id'] if slot else None
-        self.saved.setText('正在保存…')
-        def failed(exc): self.saved.setText('保存失败：'+str(exc))
-        self.host.busy(lambda: getattr(self.service, method)(track, key, revision, *args), lambda _: self.reload(key), failed)
+        self.save_media(dict(self.detail['draft']), method, args)
 
     def import_images(self):
         if not self.detail: return
@@ -377,9 +431,9 @@ class ProductionWidget(QWidget):
         def save():
             images = [ImageInput(p) for p in dialog.paths]; slots = targets if dialog.mode.currentData() == 'replace' else None
             dialog.setEnabled(False)
-            def success(_): dialog.setEnabled(True); dialog.accept(); self.reload(d['id'])
+            def success(): dialog.setEnabled(True); dialog.accept()
             def failed(exc): dialog.setEnabled(True); dialog.error.setText('导入失败：'+str(exc))
-            self.host.busy(lambda: self.service.import_images(d['track_id'], d['id'], d['revision'], images, slots), success, failed)
+            if not self.save_media(d, 'import_images', (images, slots), success, failed): dialog.setEnabled(True)
         dialog.on_save = save; dialog.exec()
 
     def replace_one(self):
@@ -427,8 +481,8 @@ class ProductionWidget(QWidget):
             dialog = PlanPreview(self, data); dialog.setWindowTitle('更换参考组 · 旧图片移入可恢复记录')
             def save(payload):
                 entry = payload['entries'][0]; dialog.setEnabled(False)
-                def success(_): dialog.setEnabled(True); dialog.accept(); self.reload(d['id'])
+                def success(): dialog.setEnabled(True); dialog.accept()
                 def failed(exc): dialog.setEnabled(True); dialog.error.setText('保存失败：'+str(exc))
-                self.host.busy(lambda: self.service.change_reference(d['track_id'], d['id'], d['revision'], entry['source_version_id'], entry['images']), success, failed)
+                if not self.save_media(d, 'change_reference', (entry['source_version_id'], entry['images']), success, failed): dialog.setEnabled(True)
             dialog.on_save = save; dialog.exec()
-        self.host.busy(lambda: self.service.references(d['track_id']), preview)
+        self.host.busy(lambda: self.service.references(d['track_id']), preview, controls=self.local_controls())

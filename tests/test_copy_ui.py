@@ -269,3 +269,50 @@ def test_connection_disclosure_is_button_and_status_independent(tmp_path):
     again = SettingsDialog(None, store, prefs)
     assert '已填写' in again.connection_status.text() and again.connection_toggle.text() == '展开接口配置'
     again.reject()
+
+
+def test_media_save_is_local_keeps_candidates_editor_and_list(tmp_path, monkeypatch):
+    window, host, ui, track, other, product, keys = build_embedded(tmp_path)
+    panel = ui.copy; entered = Event(); release = Event(); original = Production.reorder
+    def delayed(service, *args):
+        entered.set(); assert release.wait(8); return original(service, *args)
+    monkeypatch.setattr(Production, 'reorder', delayed)
+    try:
+        for f, check in panel.fields.items(): check.setChecked(f == 'title')
+        panel.random_reference(); candidate = panel.random_candidate
+        task_item = ui.tasks.currentItem(); task_scroll = ui.tasks.verticalScrollBar().value()
+        second_image = ui.gallery.item(1); old_icon = second_image.icon().cacheKey()
+        monkeypatch.setattr(ui, 'reload', lambda *args: (_ for _ in ()).throw(AssertionError('不应重载清单')))
+        monkeypatch.setattr(panel, 'activate', lambda *args: (_ for _ in ()).throw(AssertionError('不应重载文案')))
+        ui.gallery.setCurrentRow(1); ui.move(first=True); assert entered.wait(2)
+        assert host.tabs.isEnabled() and panel.isEnabled() and panel.editors['body'].isEnabled()
+        assert not ui.tasks.isEnabled() and not ui.products.isEnabled()
+        assert ui.gallery.count() == 2 and ui.large_preview.pixmap() is not None
+        panel.editors['body'].setPlainText('图片保存期间新输入'); panel.flush()
+        release.set(); settle(host)
+        assert ui.tasks.currentItem() is task_item and ui.tasks.verticalScrollBar().value() == task_scroll
+        assert ui.gallery.item(0) is second_image and ui.gallery.item(0).icon().cacheKey() == old_icon
+        assert panel.random_candidate == candidate and panel.candidate_editors['title'].isVisible()
+        assert panel.editors['body'].toPlainText() == '图片保存期间新输入'
+        assert ui.tasks.isEnabled() and host.tracks.isEnabled() and host.tabs.tabBar().isEnabled()
+    finally: release.set(); settle(host); window.close(); host.close_service()
+
+
+def test_media_failure_retains_view_and_unlocks_retry(tmp_path, monkeypatch):
+    window, host, ui, track, other, product, keys = build_embedded(tmp_path)
+    original = Production.set_active
+    try:
+        before = [s['id'] for s in ui.active_slots()]; task_item = ui.tasks.currentItem()
+        def fail(*args): raise OSError('模拟图片保存失败')
+        monkeypatch.setattr(Production, 'set_active', fail)
+        ui.remove(); settle(host)
+        assert [s['id'] for s in ui.active_slots()] == before and ui.gallery.count() == 2
+        assert ui.tasks.currentItem() is task_item and ui.tasks.isEnabled() and ui.copy.isEnabled()
+        assert '模拟图片保存失败' in ui.saved.text()
+        monkeypatch.setattr(Production, 'set_active', original)
+        ui.remove(); settle(host)
+        assert ui.gallery.count() == 1 and '0/1' in ui.tasks.currentItem().text()
+        ui.restore_slot(); settle(host)
+        assert ui.gallery.count() == 2 and '0/2' in ui.tasks.currentItem().text()
+        assert ui.tasks.currentItem() is task_item
+    finally: window.close(); host.close_service()

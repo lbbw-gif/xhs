@@ -143,15 +143,22 @@ class LibraryWidget(QWidget):
         self.note_list.currentRowChanged.connect(self.show_note);self.version.currentIndexChanged.connect(self.show_version)
         self.refresh_all()
 
-    def busy(self,work,callback=None,on_error=None):
-        if self.future is not None: return
-        if not self.production.flush_copy(): return
-        self.tabs.setEnabled(False);self.tracks.setEnabled(False)
+    def busy(self,work,callback=None,on_error=None,controls=None):
+        if self.future is not None: return False
+        if not self.production.flush_copy(): return False
+        self.busy_controls = [(widget, widget.isEnabled()) for widget in controls] if controls is not None else []
+        if controls is None: self.tabs.setEnabled(False);self.tracks.setEnabled(False)
+        else:
+            for widget, _ in self.busy_controls: widget.setEnabled(False)
         self.status.setText('正在处理，请稍候…');self.callback=callback;self.error_callback=on_error
         self.future=self.pool.submit(work);self.timer.start()
+        return True
     def poll(self):
         if self.future is None or not self.future.done(): return
         future=self.future; callback=self.callback;error_callback=self.error_callback;self.future=None;self.callback=None;self.timer.stop()
+        # Restore this operation's controls before a callback starts another operation.
+        for widget, enabled in self.busy_controls: widget.setEnabled(enabled)
+        self.busy_controls = []
         try:
             value=future.result(); self.status.setText('已完成')
             if callback: callback(value)
@@ -161,7 +168,7 @@ class LibraryWidget(QWidget):
             else:QMessageBox.warning(self,'操作未完成',str(exc))
         finally:
             if self.future is None:
-                self.tabs.setEnabled(True);self.tracks.setEnabled(self.future is None)
+                self.tabs.setEnabled(True);self.tracks.setEnabled(True)
     def current_track(self): return self.tracks.currentData()
     def require_track(self):
         track=self.current_track()
