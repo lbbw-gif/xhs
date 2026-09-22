@@ -113,7 +113,7 @@ class LibraryWidget(QWidget):
         self.products=[];self.notes=[];self.product_paths={};self.versions=[];self.version_paths=[];self.detail_generation=0
         layout=QVBoxLayout(self);layout.setContentsMargins(24,20,24,20);layout.setSpacing(12)
         top=QHBoxLayout();layout.addLayout(top)
-        title=QLabel('小红书助手 · 资料库');title.setStyleSheet('font-size:24px;font-weight:600');top.addWidget(title);top.addStretch()
+        title=QLabel('小红书助手');title.setStyleSheet('font-size:24px;font-weight:600');top.addWidget(title);top.addStretch()
         self.shop=QLabel();top.addWidget(self.shop);button('修改店铺名称',self.rename_shop,top)
         bar=QHBoxLayout();layout.addLayout(bar);bar.addWidget(QLabel('当前赛道'))
         self.tracks=QComboBox();self.tracks.setMinimumWidth(190);bar.addWidget(self.tracks)
@@ -131,6 +131,9 @@ class LibraryWidget(QWidget):
         nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
         self.note_text=QPlainTextEdit();self.note_text.setReadOnly(True);ndv.addWidget(self.note_text)
         self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'参考笔记库')
+        from .production_ui import ProductionWidget
+        self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作计划与图片')
+        self.search.textChanged.connect(self.production.filter_product)
         settings=QWidget();sv=QVBoxLayout(settings);self.path_label=QLabel();self.path_label.setWordWrap(True);sv.addWidget(self.path_label)
         sv.addWidget(QLabel('完整备份包含商品、笔记、图片及关联关系。恢复到新目录后可以切换使用。'))
         button('创建完整备份',self.backup,sv);button('从备份恢复到新目录',self.restore,sv);button('切换数据目录',self.switch_directory,sv);button('检查素材完整性',self.audit,sv);sv.addStretch();self.tabs.addTab(settings,'数据与备份')
@@ -174,6 +177,7 @@ class LibraryWidget(QWidget):
         self.busy(self.service.overview,finish)
     def refresh(self,*args):
         track=self.current_track()
+        self.production.clear()
         self.products=[];self.notes=[];self.product_paths={};self.render_lists()
         if not track:
             self.status.setText('先点击“新建赛道”，例如耳饰或项链。');return
@@ -183,6 +187,7 @@ class LibraryWidget(QWidget):
         def finish(value):
             self.products,self.notes,self.product_paths=value;self.render_lists()
             self.status.setText(f'当前赛道：{len(self.products)} 个商品，{len(self.notes)} 篇参考笔记。')
+            self.production.reload()
         self.busy(load,finish)
     def render_lists(self,*args):
         # Clear/populate without selection signals starting a load for an outgoing item.

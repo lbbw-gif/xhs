@@ -1,0 +1,214 @@
+"""Persistent manual production. No generation, approval or publication side effects."""
+import json
+import random
+from uuid import uuid4
+
+from .library import encode, now, rows
+
+
+class Production:
+    def __init__(self, library):
+        self.library = library
+        self.db = library.db
+
+    def product(self, track, key):
+        found = self.library.query('SELECT * FROM products WHERE id=? AND track_id=?', (key, track))
+        if not found:
+            raise ValueError('商品不属于当前赛道。')
+        return found[0]
+
+    def statistics(self, track, product_id, target=None):
+        self.product(track, product_id)
+        baseline = self.library.query(
+            'SELECT * FROM publication_baselines WHERE product_id=? ORDER BY rowid DESC LIMIT 1', (product_id,))
+        count = baseline[0]['count'] if baseline else None
+        making = self.library.query('SELECT count(*) AS n FROM drafts WHERE product_id=?', (product_id,))[0]['n']
+        # 2A has no review or publication workflow. Imported images remain in production.
+        return {'published': count, 'scheduled': 0, 'available': 0, 'making': making,
+                'baseline': baseline[0] if baseline else None,
+                'gap': None if count is None or target is None else max(0, target-count),
+                'suggested': None if count is None or target is None else max(0, target-count-making)}
+
+    def save_baseline(self, track, product_id, count, as_of):
+        self.product(track, product_id)
+        if count is not None and (type(count) is not int or count < 0):
+            raise ValueError('历史发布数必须为空或非负整数。')
+        from datetime import date
+        date.fromisoformat(as_of)
+        self.db.submit(lambda c: c.execute('INSERT INTO publication_baselines VALUES (?,?,?,?,?,?)',
+            (uuid4().hex, product_id, count, as_of, '用户手动录入（多个账号合计）', now()))).result()
+
+    def references(self, track):
+        notes = self.library.list_notes(track)
+        result = []
+        for note in notes:
+            version = self.library.note_versions(note['id'])[0]
+            result.append({**version, 'paths': self.library.paths(version['images'])})
+        return result
+
+    def preview(self, track, product_id, mode, target, quantity):
+        self.product(track, product_id)
+        if mode not in ('spread', 'boost'):
+            raise ValueError('请选择铺品或怼款。')
+        if type(quantity) is not int or quantity <= 0:
+            raise ValueError('本次制作数必须大于零。')
+        if mode == 'spread' and (type(target) is not int or target <= 0):
+            raise ValueError('铺品目标必须大于零。')
+        refs = self.references(track)
+        entries = []
+        for _ in range(quantity):
+            ref = random.choice(refs) if refs else None
+            entries.append({'source_version_id': ref['id'] if ref else None,
+                            'images': json.loads(ref['images']) if ref else []})
+        return {'track': track, 'product_id': product_id, 'mode': mode,
+                'target': target if mode == 'spread' else None, 'entries': entries,
+                'statistics': self.statistics(track, product_id, target), 'references': refs}
+
+    @staticmethod
+    def _reference(c, track, version, images):
+        if version is None:
+            if images:
+                raise ValueError('无来源任务不能附带猜测的参考图片。')
+            return
+        found = rows(c, '''SELECT v.images FROM note_versions v JOIN notes n ON n.id=v.note_id
+                       WHERE v.id=? AND n.track_id=?''', (version, track))
+        if not found or any(i not in json.loads(found[0]['images']) for i in images):
+            raise ValueError('参考图片不属于当前赛道的所选来源版本。')
+
+    @staticmethod
+    def _snapshot(c, draft_id, reason):
+        draft = rows(c, 'SELECT * FROM drafts WHERE id=?', (draft_id,))[0]
+        slots = rows(c, 'SELECT * FROM image_slots WHERE draft_id=? ORDER BY position,id', (draft_id,))
+        c.execute('INSERT INTO draft_revisions VALUES (?,?,?,?,?,?)',
+                  (uuid4().hex, draft_id, draft['revision'], encode({'draft': draft, 'slots': slots}), reason, now()))
+
+    def create_plan(self, preview):
+        with self.library.lock:
+            track, product_id = preview['track'], preview['product_id']
+            product = self.product(track, product_id)
+            entries = preview['entries']
+            if not entries:
+                raise ValueError('请至少创建一篇制作任务。')
+            mode, target = preview['mode'], preview['target']
+            if mode not in ('spread', 'boost') or (mode == 'spread' and (type(target) is not int or target <= 0)):
+                raise ValueError('制作计划参数无效。')
+            statistics = self.statistics(track, product_id, target)
+            plan, item = uuid4().hex, uuid4().hex
+            def save(c):
+                c.execute('INSERT INTO production_plans VALUES (?,?,?,?)', (plan, track, mode, now()))
+                c.execute('INSERT INTO plan_items VALUES (?,?,?,?,?,?,?)',
+                          (item, plan, product_id, target, len(entries), encode(statistics), encode(product)))
+                keys = []
+                for entry in entries:
+                    self._reference(c, track, entry['source_version_id'], entry['images'])
+                    key = uuid4().hex
+                    c.execute('INSERT INTO drafts VALUES (?,?,?,?,?,?,?,?)',
+                              (key, item, product_id, track, entry['source_version_id'], 1, now(), now()))
+                    for pos, asset in enumerate(entry['images']):
+                        c.execute('INSERT INTO image_slots VALUES (?,?,?,?,?,?)', (uuid4().hex, key, asset, pos, 1, None))
+                    self._snapshot(c, key, '创建制作任务')
+                    keys.append(key)
+                return keys
+            return self.db.submit(save).result()
+
+    def list_drafts(self, track):
+        return self.library.query('''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+            (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1) AS image_count,
+            (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count
+            FROM drafts d JOIN products p ON p.id=d.product_id JOIN plan_items pi ON pi.id=d.item_id
+            JOIN production_plans pl ON pl.id=pi.plan_id WHERE d.track_id=? ORDER BY d.rowid DESC''', (track,))
+
+    def detail(self, track, draft_id):
+        found = self.library.query('SELECT * FROM drafts WHERE id=? AND track_id=?', (draft_id, track))
+        if not found:
+            raise ValueError('制作任务不属于当前赛道。')
+        draft = found[0]
+        product = self.product(track, draft['product_id'])
+        slots = self.library.query('SELECT * FROM image_slots WHERE draft_id=? ORDER BY position,rowid', (draft_id,))
+        for slot in slots:
+            slot['versions'] = self.library.query('SELECT * FROM image_versions WHERE slot_id=? ORDER BY rowid DESC', (slot['id'],))
+            slot['version_paths'] = self.library.paths([v['asset_id'] for v in slot['versions']])
+            selected = next((v['asset_id'] for v in slot['versions'] if v['id'] == slot['adopted_version_id']), None)
+            asset = selected or slot['source_asset_id']
+            slot['path'] = self.library.paths([asset])[0] if asset else None
+        source = self.library.query('SELECT * FROM note_versions WHERE id=?', (draft['source_version_id'],))
+        return {'draft': draft, 'product': product, 'product_paths': self.library.paths(product['images']),
+                'slots': slots, 'source': source[0] if source else None,
+                'revisions': self.library.query('SELECT * FROM draft_revisions WHERE draft_id=? ORDER BY revision DESC', (draft_id,))}
+
+    def _edit(self, track, draft_id, expected_revision, reason, change):
+        def save(c):
+            found = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (draft_id, track))
+            if not found or found[0]['revision'] != expected_revision:
+                raise ValueError('任务已变化，请重新选择任务后再操作。')
+            change(c, found[0])
+            c.execute('UPDATE drafts SET revision=revision+1,updated=? WHERE id=?', (now(), draft_id))
+            self._snapshot(c, draft_id, reason)
+        with self.library.lock:
+            self.db.submit(save).result()
+
+    @staticmethod
+    def _slot(c, draft_id, slot_id, active=True):
+        found = rows(c, 'SELECT * FROM image_slots WHERE id=? AND draft_id=?', (slot_id, draft_id))
+        if not found or (active and not found[0]['active']):
+            raise ValueError('图片位置不属于当前任务或已移除。')
+        return found[0]
+
+    def import_images(self, track, draft_id, revision, images, slot_ids=None):
+        """None creates new slots; explicit targets map images in the confirmed order."""
+        if not images:
+            raise ValueError('请选择成品图片。')
+        if slot_ids is not None and (len(slot_ids) != len(images) or len(set(slot_ids)) != len(slot_ids)):
+            raise ValueError('图片数量与目标位置不一致，请逐张替换或作为新图片追加。')
+        with self.library.lock:
+            # Validate before touching files; repeat revision check in the transaction.
+            detail = self.detail(track, draft_id)
+            if detail['draft']['revision'] != revision:
+                raise ValueError('任务已变化，请重新选择任务后再操作。')
+            assets = [self.library.stage_asset(image) for image in images]
+            def change(c, draft):
+                self.library.register(c, assets)
+                pos = c.execute('SELECT coalesce(max(position),-1)+1 FROM image_slots WHERE draft_id=?', (draft_id,)).fetchone()[0]
+                for i, asset in enumerate(assets):
+                    slot = slot_ids[i] if slot_ids is not None else uuid4().hex
+                    if slot_ids is not None:
+                        self._slot(c, draft_id, slot)
+                    else:
+                        c.execute('INSERT INTO image_slots VALUES (?,?,?,?,?,?)', (slot, draft_id, None, pos+i, 1, None))
+                    version = uuid4().hex
+                    c.execute('INSERT INTO image_versions VALUES (?,?,?,?,?)', (version, slot, asset['id'], now(), '外部成品导入'))
+                    c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?', (version, slot))
+            self._edit(track, draft_id, revision, '导入外部成品图片', change)
+
+    def reorder(self, track, draft_id, revision, ordered_ids):
+        def change(c, draft):
+            current = [r[0] for r in c.execute('SELECT id FROM image_slots WHERE draft_id=? AND active=1', (draft_id,))]
+            if len(ordered_ids) != len(current) or set(ordered_ids) != set(current):
+                raise ValueError('图片顺序必须完整包含当前任务的有效图片位置。')
+            for pos, key in enumerate(ordered_ids):
+                c.execute('UPDATE image_slots SET position=? WHERE id=?', (pos, key))
+        self._edit(track, draft_id, revision, '调整图片顺序 / 首图', change)
+
+    def set_active(self, track, draft_id, revision, slot_id, active):
+        def change(c, draft):
+            self._slot(c, draft_id, slot_id, active=False)
+            pos = c.execute('SELECT coalesce(max(position),-1)+1 FROM image_slots WHERE draft_id=? AND active=1', (draft_id,)).fetchone()[0]
+            c.execute('UPDATE image_slots SET active=?,position=? WHERE id=?', (int(bool(active)), pos, slot_id))
+        self._edit(track, draft_id, revision, '恢复图片' if active else '移除图片（保留版本）', change)
+
+    def adopt(self, track, draft_id, revision, slot_id, version_id):
+        def change(c, draft):
+            self._slot(c, draft_id, slot_id)
+            if not c.execute('SELECT 1 FROM image_versions WHERE id=? AND slot_id=?', (version_id, slot_id)).fetchone():
+                raise ValueError('此版本不属于所选图片。')
+            c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?', (version_id, slot_id))
+        self._edit(track, draft_id, revision, '采用图片历史版本', change)
+
+    def change_reference(self, track, draft_id, revision, version_id, images):
+        def change(c, draft):
+            self._reference(c, track, version_id, images)
+            c.execute('UPDATE image_slots SET active=0 WHERE draft_id=?', (draft_id,))
+            c.execute('UPDATE drafts SET source_version_id=? WHERE id=?', (version_id, draft_id))
+            for pos, asset in enumerate(images):
+                c.execute('INSERT INTO image_slots VALUES (?,?,?,?,?,?)', (uuid4().hex, draft_id, asset, pos, 1, None))
+        self._edit(track, draft_id, revision, '更换参考组（旧图片保留）', change)

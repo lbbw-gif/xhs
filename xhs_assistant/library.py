@@ -231,7 +231,7 @@ class Library:
         with ZipFile(archive) as z:
             infos=zip_entries(z)
             manifest=json.loads(z.read('manifest.json'))
-            if manifest.get('format')!=1 or manifest.get('schema')!=SCHEMA_VERSION: raise ValueError('备份格式或版本不兼容。')
+            if manifest.get('format')!=1 or manifest.get('schema') not in range(2,SCHEMA_VERSION+1): raise ValueError('备份格式或版本不兼容。')
             files=manifest['files']
             actual={i.filename for i in infos if not i.is_dir()}
             if actual!=set(files)|{'manifest.json'} or 'xhs.sqlite3' not in files: raise ValueError('备份文件清单不一致。')
@@ -246,7 +246,7 @@ class Library:
                     p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(z.read(name))
                 c=sqlite3.connect(target/'xhs.sqlite3')
                 try:
-                    if c.execute('PRAGMA application_id').fetchone()[0]!=APP_ID or c.execute('PRAGMA user_version').fetchone()[0]!=SCHEMA_VERSION:
+                    if c.execute('PRAGMA application_id').fetchone()[0]!=APP_ID or c.execute('PRAGMA user_version').fetchone()[0]!=manifest['schema']:
                         raise ValueError('备份数据库身份或版本不符。')
                     if c.execute('PRAGMA quick_check').fetchone()[0]!='ok' or c.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('备份数据库检查失败。')
                     asset_ids=set()
@@ -259,6 +259,14 @@ class Library:
                             image_ids=json.loads(raw)
                             if not isinstance(image_ids,list) or any(key not in asset_ids for key in image_ids):
                                 raise ValueError('备份有缺失的图片关联。')
+                    if manifest['schema'] >= 3:
+                        if c.execute('''SELECT 1 FROM image_slots s JOIN image_versions v ON v.id=s.adopted_version_id
+                                        WHERE v.slot_id!=s.id LIMIT 1''').fetchone():
+                            raise ValueError('备份图片采用版本与位置不符。')
+                        if c.execute('''SELECT 1 FROM drafts d JOIN products p ON p.id=d.product_id
+                                        JOIN plan_items i ON i.id=d.item_id JOIN production_plans pl ON pl.id=i.plan_id
+                                        WHERE d.track_id!=p.track_id OR d.product_id!=i.product_id OR d.track_id!=pl.track_id LIMIT 1''').fetchone():
+                            raise ValueError('备份制作任务的商品或赛道关联不符。')
                 finally: c.close()
             except Exception:
                 # Keep diagnostic output; do not open a partially restored directory.

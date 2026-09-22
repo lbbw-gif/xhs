@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 2
+VERSION = 3
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -32,5 +32,31 @@ def migrate(conn, path, version):
             ]
             for sql in statements: conn.execute(sql)
             conn.execute('INSERT INTO shops VALUES (?,?)', (uuid4().hex, '我的店铺'))
+        if version < 3:
+            for sql in [
+                '''CREATE TABLE publication_baselines (id TEXT PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id),
+                   count INTEGER CHECK(count>=0), as_of TEXT NOT NULL, source TEXT NOT NULL, created TEXT NOT NULL)''',
+                '''CREATE TABLE production_plans (id TEXT PRIMARY KEY, track_id TEXT NOT NULL REFERENCES tracks(id),
+                   mode TEXT NOT NULL CHECK(mode IN ('spread','boost')), created TEXT NOT NULL)''',
+                '''CREATE TABLE plan_items (id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES production_plans(id),
+                   product_id TEXT NOT NULL REFERENCES products(id), target INTEGER, quantity INTEGER NOT NULL CHECK(quantity>0),
+                   statistics TEXT NOT NULL, product_snapshot TEXT NOT NULL)''',
+                '''CREATE TABLE drafts (id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES plan_items(id),
+                   product_id TEXT NOT NULL REFERENCES products(id), track_id TEXT NOT NULL REFERENCES tracks(id),
+                   source_version_id TEXT REFERENCES note_versions(id), revision INTEGER NOT NULL,
+                   created TEXT NOT NULL, updated TEXT NOT NULL)''',
+                '''CREATE TABLE image_slots (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                   source_asset_id TEXT REFERENCES assets(id), position INTEGER NOT NULL, active INTEGER NOT NULL,
+                   adopted_version_id TEXT REFERENCES image_versions(id))''',
+                '''CREATE TABLE image_versions (id TEXT PRIMARY KEY, slot_id TEXT NOT NULL REFERENCES image_slots(id),
+                   asset_id TEXT NOT NULL REFERENCES assets(id), created TEXT NOT NULL, origin TEXT NOT NULL)''',
+                '''CREATE TABLE draft_revisions (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                   revision INTEGER NOT NULL, snapshot TEXT NOT NULL, reason TEXT NOT NULL, created TEXT NOT NULL,
+                   UNIQUE(draft_id,revision))''',
+                'CREATE INDEX drafts_track_product ON drafts(track_id,product_id)',
+                'CREATE INDEX slots_draft ON image_slots(draft_id)',
+                'CREATE INDEX versions_slot ON image_versions(slot_id)',
+            ]:
+                conn.execute(sql)
         conn.execute('PRAGMA application_id=1481134913')
-        conn.execute('PRAGMA user_version=2')
+        conn.execute('PRAGMA user_version=3')

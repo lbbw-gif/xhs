@@ -1,0 +1,111 @@
+import os
+import time
+from threading import Event
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
+from PySide6.QtCore import Qt
+from PIL import Image
+
+from xhs_assistant.app import MainWindow
+from xhs_assistant.importers import Candidate, ImageInput
+from xhs_assistant.production_ui import PlanPreview, ImportImages
+from xhs_assistant.production import Production
+from xhs_assistant.storage import Runtime
+
+APP = QApplication.instance() or QApplication([])
+
+
+def settle(w):
+    end = time.monotonic()+10
+    while w.future is not None and time.monotonic() < end:
+        APP.processEvents(); time.sleep(.01)
+    APP.processEvents(); assert w.future is None
+
+
+def seed(w, tmp_path):
+    settle(w)
+    track = w.service.save_track('耳饰'); other = w.service.save_track('项链')
+    photos = []
+    for i, color in enumerate(['red', 'blue', 'green']):
+        photo = tmp_path/f'图{i}.png'; Image.new('RGB', (70, 80), color).save(photo); photos.append(str(photo))
+    product = w.service.save_product(track, '00001', name='测试商品', images=[ImageInput(photos[0])])
+    w.service.import_items(track, [Candidate('note', 'n1', '参考笔记', '原文', images=[ImageInput(p) for p in photos[:2]], source_key='n1', fingerprint='v1')])
+    w.refresh_all(track); settle(w)
+    return track, other, product, photos
+
+
+def test_plan_preview_import_single_replace_versions_and_switch(tmp_path, monkeypatch):
+    window = MainWindow(Runtime(tmp_path/'data')); w = window.library; ui = w.production
+    try:
+        track, other, product, photos = seed(w, tmp_path)
+        window.show(); w.tabs.setCurrentWidget(ui)
+        preview = ui.service.preview(track, product, 'spread', 5, 2)
+        def plan_exec(dialog):
+            assert dialog.gallery.count() == 2
+            dialog.gallery.setCurrentRow(1); dialog.move(first=True)
+            dialog.on_save(dialog.preview); settle(w)
+            return QDialog.Accepted
+        monkeypatch.setattr(PlanPreview, 'exec', plan_exec)
+        ui.confirm_plan(preview); settle(w)
+        assert ui.tasks.count() == 2 and ui.gallery.count() == 2
+        assert '未知' in ui.summary.text() and '商品 ID：00001' in ui.info.text()
+        key = ui.detail['draft']['id']; original_slots = [s['id'] for s in ui.active_slots()]
+        def import_exec(dialog):
+            dialog.gallery.setCurrentRow(1); dialog.move(first=True)
+            dialog.on_save(); settle(w); return QDialog.Accepted
+        monkeypatch.setattr(ImportImages, 'exec', import_exec)
+        monkeypatch.setattr(QFileDialog, 'getOpenFileNames', lambda *a, **k: (photos[:2], ''))
+        ui.import_images(); settle(w)
+        assert all('成品图' in ui.gallery.item(i).text() for i in range(2))
+        unchanged = ui.active_slots()[1]['adopted_version_id']
+        monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *a, **k: (photos[2], ''))
+        ui.gallery.setCurrentRow(0); ui.replace_one(); settle(w)
+        assert len(ui.active_slots()[0]['versions']) == 2
+        assert ui.active_slots()[1]['adopted_version_id'] == unchanged
+        ui.versions.setCurrentIndex(1); ui.adopt(); settle(w)
+        assert ui.active_slots()[0]['adopted_version_id'] == ui.active_slots()[0]['versions'][1]['id']
+        ui.gallery.setCurrentRow(1); ui.move(first=True); settle(w)
+        assert [s['id'] for s in ui.active_slots()] == original_slots[::-1]
+        ui.remove(); settle(w); assert ui.gallery.count() == 1 and ui.removed.count() == 1
+        ui.restore_slot(); settle(w); assert ui.gallery.count() == 2 and ui.removed.count() == 0
+        assert ui.detail['draft']['id'] == key
+        w.tracks.setCurrentIndex(w.tracks.findData(other)); settle(w)
+        assert ui.tasks.count() == 0 and ui.gallery.count() == 0 and ui.detail is None and ui.versions.count() == 0
+        w.tracks.setCurrentIndex(w.tracks.findData(track)); settle(w)
+        assert ui.tasks.count() == 2
+    finally: window.close(); w.close_service()
+
+
+def test_late_draft_detail_cannot_restore_filtered_result(tmp_path, monkeypatch):
+    window = MainWindow(Runtime(tmp_path/'data')); w = window.library; ui = w.production
+    entered = Event(); release = Event()
+    try:
+        track, _, product, _ = seed(w, tmp_path)
+        ui.service.create_plan(ui.service.preview(track, product, 'spread', 5, 1)); ui.reload(); settle(w)
+        original = Production.detail
+        def delayed(service, *args):
+            entered.set(); assert release.wait(5); return original(service, *args)
+        monkeypatch.setattr(Production, 'detail', delayed)
+        ui.tasks.setCurrentRow(0); assert entered.wait(2)
+        w.search.setText('不存在的商品'); release.set(); settle(w)
+        assert ui.tasks.count() == 0 and ui.detail is None and ui.gallery.count() == 0
+    finally: release.set(); settle(w); window.close(); w.close_service()
+
+
+def test_failed_plan_save_keeps_preview_and_input(tmp_path, monkeypatch):
+    window = MainWindow(Runtime(tmp_path/'data')); w = window.library; ui = w.production
+    try:
+        track, _, product, _ = seed(w, tmp_path)
+        preview = ui.service.preview(track, product, 'spread', 5, 1)
+        def fail(*args): raise OSError('模拟磁盘写入失败')
+        monkeypatch.setattr(Production, 'create_plan', fail)
+        def inspect(dialog):
+            dialog.on_save(dialog.preview); settle(w)
+            assert dialog.isEnabled() and '模拟磁盘写入失败' in dialog.error.text()
+            assert dialog.gallery.count() == 2 and len(dialog.preview['entries']) == 1
+            return QDialog.Rejected
+        monkeypatch.setattr(PlanPreview, 'exec', inspect)
+        ui.confirm_plan(preview); settle(w)
+        assert ui.tasks.count() == 0
+    finally: window.close(); w.close_service()

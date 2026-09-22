@@ -4,7 +4,7 @@ from pathlib import Path
 from zipfile import ZipFile
 import pytest
 from PIL import Image
-from xhs_assistant.storage import Runtime,APP_ID
+from xhs_assistant.storage import Runtime,APP_ID,SCHEMA_VERSION
 from xhs_assistant.library import Library
 from xhs_assistant.importers import ImageInput, Candidate, preview_notes, preview_products, zip_entries
 
@@ -125,7 +125,7 @@ def test_m0_upgrade_creates_backup_and_preserves_data(tmp_path):
     c=sqlite3.connect(path);c.execute('CREATE TABLE app_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
     c.execute("INSERT INTO app_meta VALUES ('marker','preserved')");c.execute(f'PRAGMA application_id={APP_ID}');c.execute('PRAGMA user_version=1');c.commit();c.close()
     r=Runtime(directory)
-    try:assert r.db.get('marker')=='preserved' and r.db.health().result()['schema_version']==2
+    try:assert r.db.get('marker')=='preserved' and r.db.health().result()['schema_version']==SCHEMA_VERSION
     finally:r.close()
-    backups=list((directory/'backups').glob('before-v2-*.sqlite3'));assert len(backups)==1
+    backups=list((directory/'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'));assert len(backups)==1
     c=sqlite3.connect(backups[0]);assert c.execute('PRAGMA user_version').fetchone()[0]==1;c.close()
