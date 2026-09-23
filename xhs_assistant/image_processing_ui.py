@@ -32,9 +32,11 @@ class ProcessingPanel(QWidget):
         history = self.ui.version_dialog.layout()
         history.insertWidget(1, QLabel('当前图片的处理记录（选择后可按住大图对比）'))
         history.insertWidget(2, self.jobs)
-        self.adopt_button = QPushButton('采用处理结果'); layout.addWidget(self.adopt_button)
+        use_ready = QPushButton('使用本篇已有处理结果'); history.insertWidget(3, use_ready)
+        use_ready.clicked.connect(self.use_ready)
+        self.adopt_button = QPushButton('将此结果设为当前图片'); layout.addWidget(self.adopt_button)
         self.adopt_button.clicked.connect(self.adopt); self.adopt_button.hide()
-        self.message = QLabel('CtrlRegen · 处理后对照图片，再采用结果'); self.message.setWordWrap(True); layout.addWidget(self.message)
+        self.message = QLabel('处理成功后直接更新当前图，原图保留。'); self.message.setWordWrap(True); layout.addWidget(self.message)
         self.message.setMaximumHeight(40)
         for button in self.findChildren(QPushButton): button.setMinimumHeight(28)
         self.jobs.setMinimumHeight(25)
@@ -163,27 +165,36 @@ class ProcessingPanel(QWidget):
         self.retry.setEnabled(not self.running and bool(slot))
 
     def show_status(self):
-        job = self.selected()
+        job = self.selected(); slot = self.ui.selected_slot()
         self.adopt_button.hide()
-        slot = self.ui.selected_slot()
-        message = job['message'] if job else ('当前图片暂无处理记录；后台批次仍在处理中。' if self.running else '当前图片暂无处理记录，请先处理当前图。')
-        if job and job['state'] == 'succeeded':
-            adopted = slot and slot['adopted_version_id'] == job['output_version']
-            valid = slot and (adopted or slot['adopted_version_id'] == job['input_version'])
-            if valid:
-                try:
-                    found = self.service.library.query('SELECT asset_id FROM image_versions WHERE id=?', (job['output_version'],))
-                    if not found: raise ValueError('处理结果版本缺失')
-                    paths = self.service.library.paths([job['input_asset'], found[0]['asset_id']])
-                    self.ui.large_preview.set_comparison(*paths)
-                    self.adopt_button.setVisible(not adopted)
-                    message = ('已采用' if adopted else '待采用')+' · 按住大图看原图，松开恢复处理后'
-                except Exception as exc: message = '无法对照：'+str(exc); self.ui.large_preview.display(slot['path'])
-            else:
-                message = '输入图已更换或移除；旧结果保留，请处理当前图片。'
-                self.ui.large_preview.display(slot['path'] if slot else None)
-        else: self.ui.large_preview.display(slot['path'] if slot else None)
+        if not slot:
+            self.ui.large_preview.display(); self.message.setText('请选择图片。'); return
+        current = next((r for r in self.records if r['slot_id'] == slot['id'] and r['output_version'] == slot['adopted_version_id'] and r['state'] == 'succeeded'), None)
+        if current:
+            try:
+                original = self.service.library.paths([current['input_asset']])[0]
+                self.ui.large_preview.set_comparison(original, slot['path'])
+            except Exception:
+                self.ui.large_preview.display(slot['path'])
+        else:
+            self.ui.large_preview.display(slot['path'])
+        message = '当前用图 · '+('处理结果，按住看原图；不满意可调参重做。' if current else '尚未使用处理结果。')
+        if job and job['state'] == 'succeeded' and job['output_version'] != slot['adopted_version_id']:
+            compatible = slot['adopted_version_id'] == job['input_version'] and (job['input_version'] is not None or slot['source_asset_id'] == job['input_asset'])
+            self.adopt_button.hide()
+            message += ' 本次结果未应用，当前图片保留；请重新处理当前图。'
+        elif job and job['state'] in ('failed', 'interrupted', 'cancelled'):
+            message += ' 本次'+LABELS[job['state']]+'，当前用图保留。'
         self.message.setText(message); self.message.setToolTip(message)
+
+    def use_ready(self):
+        if not self.ui.detail or self.ui.host.future is not None: return
+        d = dict(self.ui.detail['draft']); service = self.service
+        def work():
+            service.use_ready(d['track_id'], d['id'], d['revision'])
+            return self.ui.service.detail(d['track_id'], d['id'])
+        self.ui.host.busy(work, self.ui.update_media_record,
+                          lambda exc: self.message.setText(str(exc)), controls=self.ui.local_controls())
 
     def settings_dialog(self, redo=False):
         if self.running or (redo and not self.ui.selected_slot()): return
@@ -243,10 +254,11 @@ class ProcessingPanel(QWidget):
             future = self.future; self.future = None; self.timer.stop()
             try: future.result()
             except Exception as exc: self.message.setText('处理未完成：'+str(exc))
+        if done or self.dirty.is_set():
+            self.dirty.clear()
             if self.ui.detail:
                 d = self.ui.detail['draft']; self.ui.update_media_record(self.ui.service.detail(d['track_id'], d['id']))
-        if done or self.dirty.is_set():
-            self.dirty.clear(); self.refresh(); self.update_progress()
+            self.refresh(); self.update_progress()
 
     def preview(self, after):
         job = self.selected()

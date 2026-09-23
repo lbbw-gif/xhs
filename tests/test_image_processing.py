@@ -40,13 +40,13 @@ def success_runner(exe,requests,directory,event,**kw):
             'task_status':'succeeded','mode':'ctrlregen','output_path':str(output)}})
 
 
-def test_success_requires_adoption_and_backup_restores_result(scene,tmp_path):
+def test_success_updates_current_and_backup_restores_result(scene,tmp_path):
     r,lib,p,s,t,d,v=scene; jobs=submit(scene); before=p.detail(t,d)
     s.run(jobs,v,runner=success_runner); job=s.jobs(t,d)[0]
     assert job['state']=='succeeded'
     after=p.detail(t,d)
-    assert after['draft']['revision']==before['draft']['revision']
-    assert after['slots'][0]['adopted_version_id'] is None
+    assert after['draft']['revision']==before['draft']['revision']+1
+    assert after['slots'][0]['adopted_version_id']==job['output_version']
     s.adopt(t,d,after['draft']['revision'],job['id'])
     assert p.detail(t,d)['slots'][0]['adopted_version_id']==job['output_version']
     archive=tmp_path/'backup.zip'; lib.backup(archive); Library.restore(archive,tmp_path/'restored')
@@ -170,18 +170,20 @@ def test_preview_and_adoption_follow_thumbnail_instead_of_last_job(tmp_path):
         panel.preview(False); panel.preview(True); panel.adopt()
         assert ui.large_preview.current_path==before and '暂无处理记录' in panel.message.text()
         # Keep an explicitly selected earlier attempt through a background refresh.
-        retry=service.submit(track,draft,2,[ids[0]],settings); service.run(retry,settings,runner=success_runner)
-        ui.gallery.setCurrentRow(0); panel.refresh()
+        retry=service.submit(track,draft,ui.service.detail(track,draft)['draft']['revision'],[ids[0]],settings); service.run(retry,settings,runner=success_runner)
+        ui.update_media_record(ui.service.detail(track,draft)); ui.gallery.setCurrentRow(0); panel.refresh()
         assert panel.jobs.count()==2
         panel.jobs.setCurrentIndex(1); chosen=panel.selected()['id']; panel.refresh()
         assert panel.selected()['id']==chosen
+        # Selecting a history record does not silently change the main draft preview.
+        assert ui.large_preview.current_path == str(ui.selected_slot()['path'])
         # Reordering changes the thumbnail index, not the image identity.
         ui.edit('reorder',ids[::-1]); settle(host)
         assert ui.selected_slot()['id']==ids[0] and panel.selected()['slot_id']==ids[0]
-        result=panel.selected()['output_version']; panel.adopt(); settle(host)
+        result=panel.selected()['output_version']; ui.versions.setCurrentIndex(ui.versions.findData(result)); ui.adopt(); settle(host)
         detail=ui.service.detail(track,draft)
         assert next(s for s in detail['slots'] if s['id']==ids[0])['adopted_version_id']==result
-        assert next(s for s in detail['slots'] if s['id']==ids[1])['adopted_version_id'] is None
+        assert next(s for s in detail['slots'] if s['id']==ids[1])['adopted_version_id']==next(j['output_version'] for j in service.jobs(track,draft) if j['slot_id']==ids[1])
     finally: window.close(); host.close_service()
 
 
@@ -451,7 +453,7 @@ def test_task_table_separates_statuses_and_preserves_checks(tmp_path,monkeypatch
         t,_,product,_=seed(host,tmp_path)
         ui.service.create_plan(ui.service.preview(t,product,'boost',None,2));ui.reload();settle(host)
         window.showMaximized();host.tabs.setCurrentWidget(ui);APP.processEvents()
-        assert [ui.tasks.horizontalHeaderItem(i).text() for i in (5,6)]==['制作状态','图片处理状态']
+        assert [ui.tasks.horizontalHeaderItem(i).text() for i in (5,6)]==['发布状态','图片处理状态']
         assert ui.processing.start.parentWidget() is ui.processing.retry.parentWidget()
         assert ui.processing.retry.text()=='处理当前图片'
         ui.tasks.item(0).setCheckState(Qt.Checked)
@@ -462,7 +464,7 @@ def test_task_table_separates_statuses_and_preserves_checks(tmp_path,monkeypatch
         result=service.submit_checked(t,product,[draft],settings)
         service._state(result['jobs'][0]['id'],'running','测试运行')
         ui.processing.update_task_states()
-        assert ui.tasks.item(0,5).text()=='制作中'
+        assert ui.tasks.item(0,5).text()=='未发布'
         assert ui.tasks.item(0,6).text().startswith('处理中')
         assert ui.tasks.item(0,3).text()==record['copy_title']
         ui.tasks.setCurrentCell(1,3);settle(host)

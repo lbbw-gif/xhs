@@ -1,4 +1,4 @@
-"""CtrlRegen jobs preserve their input and never adopt results implicitly."""
+"""Successful results update unchanged, unreviewed drafts; originals remain available."""
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -26,6 +26,15 @@ def validate_settings(value):
 
 
 class ImageProcessing:
+    AUTO_REASON = '处理成功自动更新当前图片'
+
+    @classmethod
+    def guard(cls, c, draft):
+        manual = c.execute('SELECT coalesce(max(revision),0) FROM draft_revisions WHERE draft_id=? AND reason!=?',
+                           (draft, cls.AUTO_REASON)).fetchone()[0]
+        reviews = c.execute('SELECT count(*),coalesce(max(valid),0) FROM reviews WHERE draft_id=?', (draft,)).fetchone()
+        return {'manual': manual, 'reviews': reviews[0], 'approved': bool(reviews[1])}
+
     def __init__(self, library, runner=None):
         self.runner = runner
         self.library = library
@@ -39,7 +48,8 @@ class ImageProcessing:
         self.db.set('ctrlregen_settings', encode(validate_settings(value)))
 
     def jobs(self, track, draft):
-        self.production.detail(track, draft)
+        if not self.library.query('SELECT id FROM drafts WHERE id=? AND track_id=?', (draft, track)):
+            raise ValueError('制作任务不属于当前赛道。')
         return self.library.query('SELECT * FROM image_jobs WHERE draft_id=? ORDER BY rowid DESC', (draft,))
 
     def original_input(self, slot):
@@ -97,7 +107,7 @@ class ImageProcessing:
     def _reusable(self, slot, asset, settings):
         prior = self.library.query("SELECT * FROM image_jobs WHERE slot_id=? AND input_asset=? AND state='succeeded' ORDER BY rowid DESC", (slot['id'], asset))
         for job in prior:
-            if slot['adopted_version_id'] not in (job['input_version'], job['output_version']): continue
+            if slot['adopted_version_id'] != job['output_version']: continue
             parameters = json.loads(job['parameters'])
             if any(parameters.get(k) != settings[k] for k in ('executable', 'intensity', 'steps', 'seed')): continue
             found = self.library.query('SELECT a.id,a.sha256 FROM image_versions v JOIN assets a ON a.id=v.asset_id WHERE v.id=? AND v.slot_id=?', (job['output_version'], slot['id']))
@@ -112,6 +122,8 @@ class ImageProcessing:
             if c.execute("SELECT 1 FROM image_jobs WHERE state IN ('queued','running')").fetchone():
                 raise ValueError('已有图片批次正在处理，请等待完成')
             for job in jobs:
+                job['parameters']['auto_guard'] = self.guard(c, job['draft_id'])
+                job['parameters']['replace_current'] = True
                 c.execute('INSERT INTO image_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                     (job['id'], job['draft_id'], job['slot_id'], job['input_asset'], job['input_version'], None,
                      'queued', '等待处理', encode(job['parameters']), now(), now()))
@@ -209,14 +221,35 @@ class ImageProcessing:
             asset = self.library.stage_asset(ImageInput(str(output)))
             def save(c):
                 job = rows(c, 'SELECT * FROM image_jobs WHERE id=?', (key,))[0]
+                if job['state'] not in ('queued', 'running'): return
                 self.library.register(c, [asset]); version = uuid4().hex
                 c.execute('INSERT INTO image_versions VALUES (?,?,?,?,?)',
                     (version, job['slot_id'], asset['id'], now(), 'CtrlRegen'))
+                slot = rows(c, 'SELECT * FROM image_slots WHERE id=?', (job['slot_id'],))[0]
+                guard = json.loads(job['parameters']).get('auto_guard')
+                current_guard = self.guard(c, job['draft_id'])
+                permitted = (guard is not None and
+                    (all(guard[k] == current_guard[k] for k in ('manual', 'reviews'))
+                     if json.loads(job['parameters']).get('replace_current') else not guard['approved'] and guard == current_guard))
+                safe = (permitted
+                        and slot['active'] and slot['adopted_version_id'] == job['input_version']
+                        and (job['input_version'] is not None or slot['source_asset_id'] == job['input_asset']))
+                message = '本次结果未应用：处理期间图片已被修改，请对当前图重新处理。'
+                if safe:
+                    c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?', (version, slot['id']))
+                    c.execute('UPDATE drafts SET revision=revision+1,updated=? WHERE id=?', (now(), job['draft_id']))
+                    self.production._snapshot(c, job['draft_id'], self.AUTO_REASON)
+                    message = '已更新当前图片；不满意可调整参数重新处理，原图保留。'
                 c.execute("UPDATE image_jobs SET state='succeeded',output_version=?,message=?,updated=? WHERE id=?",
-                    (version, '处理完成，待对照采用'+('；'+'；'.join(warnings) if warnings else ''), now(), key))
+                    (version, message+('；'+'；'.join(warnings) if warnings else ''), now(), key))
             self.db.submit(save).result()
 
     def adopt(self, track, draft, revision, job_id):
+        # Compatibility for an explicit repeat on a result already in use: no new revision.
+        detail = self.production.detail(track, draft)
+        job = next((j for j in self.jobs(track, draft) if j['id'] == job_id), None)
+        if job and job['state'] == 'succeeded' and any(s['active'] and s['adopted_version_id'] == job['output_version'] for s in detail['slots']):
+            return
         def change(c, _):
             found = rows(c, 'SELECT * FROM image_jobs WHERE id=? AND draft_id=?', (job_id, draft))
             if not found or found[0]['state'] != 'succeeded': raise ValueError('没有可采用的成功结果')
@@ -227,3 +260,20 @@ class ImageProcessing:
                 raise ValueError('参考图片已改变，请重新处理')
             c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?', (job['output_version'], slot['id']))
         self.production._edit(track, draft, revision, '采用 CtrlRegen 处理结果', change)
+
+    def use_ready(self, track, draft, revision):
+        """Explicit one-note transition for old pending results; never applied on upgrade."""
+        def change(c, _):
+            count = 0
+            for slot in rows(c, 'SELECT * FROM image_slots WHERE draft_id=? AND active=1', (draft,)):
+                jobs = rows(c, "SELECT * FROM image_jobs WHERE slot_id=? AND state='succeeded' ORDER BY rowid DESC", (slot['id'],))
+                for job in jobs:
+                    if slot['adopted_version_id'] == job['output_version']: break
+                    if slot['adopted_version_id'] != job['input_version']: continue
+                    if job['input_version'] is None and slot['source_asset_id'] != job['input_asset']: continue
+                    asset = rows(c, 'SELECT a.* FROM assets a JOIN image_versions v ON v.asset_id=a.id WHERE v.id=? AND v.slot_id=?', (job['output_version'], slot['id']))
+                    if not asset or sha(self.library.root / asset[0]['path']) != asset[0]['sha256']: continue
+                    c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?', (job['output_version'], slot['id']))
+                    count += 1; break
+            if not count: raise ValueError('本篇没有可直接使用的待选结果，当前图片保持不变。')
+        self.production._edit(track, draft, revision, '使用本篇已有处理结果', change)

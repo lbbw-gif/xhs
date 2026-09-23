@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 5
+VERSION = 7
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -79,5 +79,24 @@ def migrate(conn, path, version):
                 input_version TEXT, output_version TEXT REFERENCES image_versions(id), state TEXT NOT NULL,
                 message TEXT NOT NULL, parameters TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL)''')
             conn.execute('CREATE INDEX image_jobs_slot ON image_jobs(slot_id)')
+        if version < 6:
+            conn.execute('''CREATE TABLE reviews (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                image_revision INTEGER NOT NULL, copy_revision INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                created TEXT NOT NULL, valid INTEGER NOT NULL CHECK(valid IN (0,1)))''')
+            conn.execute('CREATE INDEX reviews_draft ON reviews(draft_id)')
+            conn.execute('CREATE UNIQUE INDEX reviews_current ON reviews(draft_id) WHERE valid=1')
+            for table, key in [('drafts', 'id'), ('copy_drafts', 'draft_id')]:
+                conn.execute(f'''CREATE TRIGGER invalidate_review_{table} AFTER UPDATE ON {table}
+                    WHEN NEW.revision != OLD.revision BEGIN
+                    UPDATE reviews SET valid=0 WHERE draft_id=NEW.{key} AND valid=1; END''')
+            conn.execute('''CREATE TRIGGER invalidate_review_product AFTER UPDATE ON products
+                WHEN NEW.external_id != OLD.external_id OR NEW.name != OLD.name OR NEW.features != OLD.features
+                  OR NEW.specs != OLD.specs OR NEW.images != OLD.images OR NEW.track_id != OLD.track_id
+                BEGIN UPDATE reviews SET valid=0 WHERE valid=1 AND draft_id IN
+                    (SELECT id FROM drafts WHERE product_id=NEW.id); END''')
+        if version < 7:
+            conn.execute("CREATE TABLE publication_queue (draft_id TEXT PRIMARY KEY REFERENCES drafts(id), created TEXT NOT NULL)")
+            conn.execute("CREATE TABLE publication_records (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id), state TEXT NOT NULL CHECK(state IN ('succeeded','uncertain','failed')), evidence TEXT NOT NULL, created TEXT NOT NULL)")
+            conn.execute('CREATE INDEX publications_draft ON publication_records(draft_id)')
         conn.execute('PRAGMA application_id=1481134913')
-        conn.execute('PRAGMA user_version=5')
+        conn.execute(f'PRAGMA user_version={VERSION}')

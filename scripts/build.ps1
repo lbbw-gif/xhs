@@ -6,7 +6,7 @@ $stagingRoot = Join-Path $projectRoot ('build\release-' + $stamp)
 $oldPath = $env:PATH
 Push-Location $projectRoot
 try {
-    & $pythonPath -m pytest
+    & $pythonPath -m pytest -p no:cacheprovider
     if ($LASTEXITCODE -ne 0) { throw '测试失败，停止打包。' }
     try {
         # Avoid collecting unrelated native libraries such as Poppler ICU from host PATH.
@@ -32,7 +32,7 @@ try {
     $zipPath = $releasePath + '.zip'
     Compress-Archive -LiteralPath $releasePath -DestinationPath $zipPath
     $manifest = @{
-        version='0.4.6'; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
+        version='0.7.0'; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
         archive_sha256=(Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash;
         packaged_self_test=(Join-Path $checkPath 'self-test.json')
     }

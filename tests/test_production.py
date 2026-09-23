@@ -141,7 +141,8 @@ def test_m1_backup_restore_and_upgrade_preserve_original(setup, tmp_path):
     with ZipFile(archive) as z: content = {n: z.read(n) for n in z.namelist()}
     dbpath = tmp_path/'old.sqlite3'; dbpath.write_bytes(content['xhs.sqlite3'])
     c = sqlite3.connect(dbpath)
-    for table in ['image_jobs','copy_jobs','copy_history','copy_drafts','copy_preferences','draft_revisions','image_versions','image_slots','drafts','plan_items','production_plans','publication_baselines']:
+    for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
+    for table in ['publication_queue','publication_records','reviews','image_jobs','copy_jobs','copy_history','copy_drafts','copy_preferences','draft_revisions','image_versions','image_slots','drafts','plan_items','production_plans','publication_baselines']:
         c.execute('DROP TABLE '+table)
     c.execute('PRAGMA user_version=2'); c.commit(); c.close()
     content['xhs.sqlite3'] = dbpath.read_bytes()

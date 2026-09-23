@@ -8,7 +8,7 @@ class TaskTable(QTableWidget):
 
     def __init__(self):
         super().__init__(0, 7)
-        self.setHorizontalHeaderLabels(['勾选', '方式', '任务 ID', '笔记标题', '成品图 / 总图', '制作状态', '图片处理状态'])
+        self.setHorizontalHeaderLabels(['勾选', '方式', '任务 ID', '笔记标题', '成品图 / 总图', '发布状态', '图片处理状态'])
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -21,7 +21,7 @@ class TaskTable(QTableWidget):
         self.setSortingEnabled(False)
         self.currentCellChanged.connect(lambda row,col,old,old_col: self.currentRowChanged.emit(row) if row != old else None)
         self.horizontalHeaderItem(4).setToolTip('已有采用版本的图片数 / 活动图片总数；不等同于去水印完成数')
-        self.horizontalHeaderItem(5).setToolTip('整篇笔记的制作流程状态')
+        self.horizontalHeaderItem(5).setToolTip('依据逐篇发布结果记录；已制作不等于已发布')
         self.horizontalHeaderItem(6).setToolTip('当前图片的最新处理状态；处理成功后仍需检查并采用')
 
     def count(self): return self.rowCount()
@@ -43,6 +43,6 @@ class TaskTable(QTableWidget):
             self.item(row).setData(Qt.UserRole,record)
             texts={1:'铺品' if record['mode']=='spread' else '怼款',2:record['id'][:8],
                    3:(record.get('copy_title') or '未填写标题').replace('\n',' '),
-                   4:f"{record['result_count']}/{record['image_count']}",5:'制作中'}
+                   4:f"{record['result_count']}/{record['image_count']}",5:record.get('publication_status', '未发布')}
             for col,text in texts.items():
                 self.item(row,col).setText(text); self.item(row,col).setToolTip(record['id'] if col==2 else text)

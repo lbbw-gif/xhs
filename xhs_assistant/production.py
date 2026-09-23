@@ -4,6 +4,8 @@ import random
 from uuid import uuid4
 
 from .library import encode, now, rows
+from .review import STATE_SQL
+from .publication_plan import STATUS_SQL
 
 
 class Production:
@@ -22,12 +24,14 @@ class Production:
         baseline = self.library.query(
             'SELECT * FROM publication_baselines WHERE product_id=? ORDER BY rowid DESC LIMIT 1', (product_id,))
         count = baseline[0]['count'] if baseline else None
-        making = self.library.query('SELECT count(*) AS n FROM drafts WHERE product_id=?', (product_id,))[0]['n']
-        # 2A has no review or publication workflow. Imported images remain in production.
-        return {'published': count, 'scheduled': 0, 'available': 0, 'making': making,
+        states = self.library.query(f'SELECT {STATE_SQL} AS state FROM drafts d WHERE product_id=?', (product_id,))
+        making = sum(r['state'] == '制作中' for r in states)
+        pending = sum(r['state'] == '待审核' for r in states)
+        available = sum(r['state'] == '可用成稿' for r in states)
+        return {'published': count, 'scheduled': 0, 'available': available, 'making': making, 'pending': pending,
                 'baseline': baseline[0] if baseline else None,
                 'gap': None if count is None or target is None else max(0, target-count),
-                'suggested': None if count is None or target is None else max(0, target-count-making)}
+                'suggested': None if count is None or target is None else max(0, target-count-len(states))}
 
     def save_baseline(self, track, product_id, count, as_of):
         self.product(track, product_id)
@@ -36,7 +40,7 @@ class Production:
         from datetime import date
         date.fromisoformat(as_of)
         self.db.submit(lambda c: c.execute('INSERT INTO publication_baselines VALUES (?,?,?,?,?,?)',
-            (uuid4().hex, product_id, count, as_of, '用户手动录入（多个账号合计）', now()))).result()
+            (uuid4().hex, product_id, count, as_of, '用户手动录入（单账号）', now()))).result()
 
     def references(self, track):
         notes = self.library.list_notes(track)
@@ -114,7 +118,9 @@ class Production:
             return self.db.submit(save).result()
 
     def list_drafts(self, track):
-        return self.library.query('''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+        return self.library.query(f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+            {STATE_SQL} AS review_state, {STATUS_SQL} AS publication_status,
+            EXISTS(SELECT 1 FROM publication_queue q WHERE q.draft_id=d.id) AS in_queue,
             (SELECT title FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_title,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1) AS image_count,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count

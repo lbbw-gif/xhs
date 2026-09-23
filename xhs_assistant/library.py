@@ -276,6 +276,21 @@ class Library:
                                 if version is not None and not c.execute('''SELECT 1 FROM note_versions v JOIN notes n ON n.id=v.note_id
                                     JOIN drafts d ON d.track_id=n.track_id WHERE d.id=? AND v.id=?''',(draft_id,version)).fetchone():
                                     raise ValueError('备份文案来源与任务赛道不符。')
+                    if manifest['schema'] >= 6:
+                        from .review import Review
+                        for review in rows(c, 'SELECT * FROM reviews'):
+                            snap = json.loads(review['snapshot'])
+                            if snap['draft_id'] != review['draft_id'] or snap['image_revision'] != review['image_revision'] or snap['copy_revision'] != review['copy_revision']:
+                                raise ValueError('备份审核快照的任务或版本不符。')
+                            current = Review._snapshot(c, snap['track_id'], review['draft_id'])
+                            if current['product']['id'] != snap['product']['id'] or (review['valid'] and current != snap):
+                                raise ValueError('备份审核快照与当前成稿不符。')
+                            for image in snap['images']:
+                                found = rows(c, '''SELECT a.path,a.sha256 FROM image_versions v JOIN assets a ON a.id=v.asset_id
+                                    JOIN image_slots s ON s.id=v.slot_id WHERE v.id=? AND v.slot_id=? AND v.asset_id=? AND s.draft_id=?''',
+                                    (image['version_id'], image['slot_id'], image['asset_id'], review['draft_id']))
+                                if not found or found[0]['path'] != image['path'] or found[0]['sha256'] != image['sha256']:
+                                    raise ValueError('备份审核快照的图片关联不符。')
                 finally: c.close()
             except Exception:
                 # Keep diagnostic output; do not open a partially restored directory.

@@ -233,14 +233,14 @@ class CopyWorkbench(QDialog):
         except Exception as exc:
             self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); return False
 
-    def switch_task(self, *args):
+    def switch_task(self, *args, loaded=None):
         key = self.tasks.currentData()
         if not key: return
         if not self.flush():
             with QSignalBlocker(self.tasks): self.tasks.setCurrentIndex(self.tasks.findData(self.key))
             return
         try:
-            state = self.service.get(self.track, key); detail = self.production.detail(self.track, key)
+            state, detail = loaded if loaded is not None else (self.service.get(self.track, key), self.production.detail(self.track, key))
         except Exception as exc:
             self.save_status.setText('读取失败：'+str(exc))
             with QSignalBlocker(self.tasks): self.tasks.setCurrentIndex(self.tasks.findData(self.key))
@@ -362,7 +362,7 @@ class CopyWorkbench(QDialog):
             self.owner.update_task_title(self.key, self.current['title'])
             self.hide_candidate()
 
-    def activate(self, track, key):
+    def activate(self, track, key, loaded=None):
         if not self.flush(): return False
         if self.track != track:
             if self.track: self.prefs()
@@ -370,7 +370,7 @@ class CopyWorkbench(QDialog):
             for f in FIELDS: self.fields[f].setChecked(f in self.preferences['fields'])
         with QSignalBlocker(self.tasks):
             self.tasks.clear(); self.tasks.addItem(key[:8], key)
-        self.switch_task(); self.setEnabled(self.key == key)
+        self.switch_task(loaded=loaded); self.setEnabled(self.key == key)
         return self.key == key
 
     def clear_view(self):

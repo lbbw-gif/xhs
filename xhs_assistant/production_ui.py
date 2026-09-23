@@ -4,7 +4,7 @@ import random
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSignalBlocker, QSize, QTimer, QEvent
+from PySide6.QtCore import Qt, QSignalBlocker, QSize, QTimer, QEvent, QPoint, QRect
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QSpinBox, QFormLayout, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
@@ -186,12 +186,14 @@ class ImagePreview(QLabel):
 class ProductionWidget(QWidget):
     def __init__(self, host):
         super().__init__(); self.host = host; self.records = []; self.stats = {}; self.detail = None; self.generation = 0; self.pending_slot = None
-        self.active_product = None
+        self.active_product = None; self.active_filter = '未发布'
         layout = QVBoxLayout(self); layout.setSpacing(4)
         self.setStyleSheet('QPushButton { padding: 4px 7px; }')
         top = QHBoxLayout(); layout.addLayout(top)
         top.addWidget(QLabel('商品')); self.products = QComboBox(); self.products.setMinimumWidth(180); top.addWidget(self.products, 1)
         button('历史发布数', self.baseline, top); button('新建制作计划', self.new_plan, top)
+        self.review_button = QPushButton(self); self.review_button.hide()
+
         self.summary = QLabel(); self.summary.setWordWrap(True); layout.addWidget(self.summary)
         self.workspace = QSplitter(Qt.Vertical); self.workspace.setMinimumHeight(460); self.workspace.setChildrenCollapsible(False); layout.addWidget(self.workspace, 1)
         self.upper = QSplitter(); self.upper.setChildrenCollapsible(False); self.upper.setMinimumHeight(280); self.workspace.addWidget(self.upper)
@@ -211,13 +213,15 @@ class ProductionWidget(QWidget):
         edits = QHBoxLayout(); rv.addLayout(edits)
         button('前移', lambda: self.move(-1), edits); button('后移', lambda: self.move(1), edits)
         button('首图', lambda: self.move(first=True), edits); button('移除', self.remove, edits)
-        button('图片版本', lambda: self.version_dialog.exec(), edits)
+        button('恢复移除图片', lambda: self.restore_dialog.exec(), edits)
         self.version_dialog = QDialog(self); self.version_dialog.setWindowTitle('图片版本与恢复'); self.version_dialog.resize(650, 170)
         vv = QVBoxLayout(self.version_dialog)
         version_row = QHBoxLayout(); vv.addLayout(version_row)
         self.versions = QComboBox(); version_row.addWidget(self.versions, 1)
-        button('预览版本', self.preview_version, version_row); button('采用此版本', self.adopt, version_row)
-        removed_row = QHBoxLayout(); vv.addLayout(removed_row)
+        button('预览版本', self.preview_version, version_row); button('设为当前图片', self.adopt, version_row)
+        self.restore_dialog = QDialog(self); self.restore_dialog.setWindowTitle('恢复移除的图片')
+        restore_layout = QVBoxLayout(self.restore_dialog)
+        removed_row = QHBoxLayout(); restore_layout.addLayout(removed_row)
         self.removed = QComboBox(); removed_row.addWidget(self.removed, 1)
         button('预览移除图', self.preview_removed, removed_row); button('恢复图片', self.restore_slot, removed_row)
         button('关闭', self.version_dialog.reject, vv)
@@ -228,8 +232,19 @@ class ProductionWidget(QWidget):
         from .copy_ui import CopyWorkbench
         self.copy = CopyWorkbench(self, host.service, None, [], None, embedded=True)
         self.upper.addWidget(self.copy); self.upper.setSizes([340, 740])
+        self.loading_cover = QWidget(self); self.loading_cover.setFocusPolicy(Qt.StrongFocus)
+        self.loading_cover.setStyleSheet('background: transparent;'); self.loading_cover.hide()
+        self.upper.installEventFilter(self)
         task_pane = QWidget(); task_layout = QVBoxLayout(task_pane); task_layout.setContentsMargins(0, 0, 0, 0); task_layout.setSpacing(2)
-        task_layout.addWidget(QLabel('任务清单 · 勾选决定处理范围，点击切换查看'))
+        filters = QHBoxLayout(); task_layout.addLayout(filters)
+        filters.addWidget(QLabel('任务清单'))
+        self.task_filter = QComboBox()
+        for label, value in [('未发布', '未发布'), ('已发布', '已发布'), ('本次清单', 'queue'), ('全部', 'all'), ('待核实', '待核实')]: self.task_filter.addItem(label, value)
+        filters.addWidget(self.task_filter)
+        button('加入本次清单', self.add_to_queue, filters)
+        button('移出本次清单', self.remove_from_queue, filters)
+        self.queue_hint = QLabel('勾选后加入清单；当前尚未接入发布'); filters.addWidget(self.queue_hint, 1)
+        self.task_filter.currentIndexChanged.connect(self.filter_product)
         queue_row = QHBoxLayout(); task_layout.addLayout(queue_row)
         self.processing.start.setParent(task_pane); queue_row.addWidget(self.processing.start)
         queue_row.addWidget(self.processing.retry)
@@ -250,6 +265,29 @@ class ProductionWidget(QWidget):
         self.processing.update_checked()
         self.tasks.currentRowChanged.connect(self.show_task); self.gallery.currentRowChanged.connect(self.show_versions)
 
+    def eventFilter(self, watched, event):
+        if watched is self.upper and event.type() == QEvent.Resize:
+            self.loading_cover.setGeometry(QRect(self.upper.mapTo(self, QPoint(0, 0)), self.upper.size()))
+        return super().eventFilter(watched, event)
+
+    def add_to_queue(self):
+        if not self.flush_copy(): return
+        from .publication_plan import PublicationPlan
+        chosen = self.checked_tasks(); keys = [r['id'] for r in chosen]
+        if not keys: self.queue_hint.setText('请先勾选任务。'); return
+        repeats = [r['id'] for r in chosen if r.get('publication_status') == '已发布']
+        if repeats and QMessageBox.question(self, '再次加入', f'其中 {len(repeats)} 篇已经发布过，是否仍加入本次清单？') != QMessageBox.Yes: return
+        try:
+            count = PublicationPlan(self.host.service).add(self.host.current_track(), keys, repeats)
+            self.refresh_review_states(); self.queue_hint.setText(f'已加入本次清单 {count} 篇；仅保存清单，尚未执行发布。')
+        except Exception as exc: self.queue_hint.setText(str(exc))
+
+    def remove_from_queue(self):
+        if not self.flush_copy(): return
+        from .publication_plan import PublicationPlan
+        PublicationPlan(self.host.service).remove(self.host.current_track(), [r['id'] for r in self.checked_tasks()])
+        self.refresh_review_states(); self.filter_product(); self.queue_hint.setText('已移出本次清单，内容保留。')
+
     def checked_tasks(self):
         return [self.tasks.item(i).data(Qt.UserRole) for i in range(self.tasks.count())
                 if self.tasks.item(i).checkState() == Qt.Checked]
@@ -269,6 +307,7 @@ class ProductionWidget(QWidget):
         return True
 
     def update_task_title(self, key, title):
+        self.refresh_review_states()
         for record in self.records:
             if record['id'] == key: record['copy_title'] = title
         for i in range(self.tasks.count()):
@@ -276,11 +315,60 @@ class ProductionWidget(QWidget):
             if record['id'] == key:
                 record['copy_title'] = title; self.tasks.update_record(i, record)
 
+    def refresh_review_states(self):
+        track = self.host.current_track()
+        if not track: return
+        updated = {r['id']: r for r in self.service.list_drafts(track)}
+        for record in self.records:
+            if record['id'] in updated: record.update(updated[record['id']])
+        for i in range(self.tasks.count()):
+            record = self.tasks.item(i).data(Qt.UserRole)
+            if record['id'] in updated: self.tasks.update_record(i, updated[record['id']])
+        product = self.products.currentData()
+        if product:
+            self.stats[product] = self.service.statistics(track, product)
+        self.render_summary()
+
+    def review_current(self):
+        if self.host.future is not None or not self.detail or not self.flush_copy(): return
+        from .review import Review
+        d = dict(self.detail['draft']); copy_revision = self.copy.current['revision']
+        service = Review(self.host.service); product = dict(self.detail['product'])
+        def success(_):
+            self.refresh_review_states()
+            self.saved.setText('已完成制作并收入成稿库；仍可继续编辑，修改后需重新确认。')
+        def failed(exc):
+            self.saved.setText('未入库：'+str(exc))
+            self.image_scroll.ensureWidgetVisible(self.saved)
+            message = str(exc)
+            if '标题' in message: self.copy.editors['title'].setFocus()
+            elif '正文' in message: self.copy.editors['body'].setFocus()
+            else:
+                import re
+                match = re.search(r'第 (\d+) 张', message)
+                if match: self.gallery.setCurrentRow(int(match.group(1))-1)
+        self.host.busy(lambda: service.finish(d['track_id'], d['id'], d['revision'], copy_revision, product),
+                       success, failed, controls=self.local_controls()+[self.copy])
+
+    def review_history(self):
+        if not self.detail or not self.flush_copy(): return
+        from .review import Review
+        from .review_ui import ReviewDialog
+        d = self.detail['draft']; entries = Review(self.host.service).history(d['track_id'], d['id'])
+        if not entries:
+            self.saved.setText('当前任务尚无审核记录。'); return
+        labels = [f"{i+1}. {display_time(r['created'])} · "+('当前可用' if r['valid'] else '已失效') for i,r in enumerate(entries)]
+        label, ok = QInputDialog.getItem(self, '审核记录', '选择要查看的只读快照', labels, editable=False)
+        if ok:
+            r = entries[labels.index(label)]
+            ReviewDialog(self, self.host.service, json.loads(r['snapshot']), history=r).exec()
+
     @property
     def service(self): return Production(self.host.service)
 
     def clear_detail(self):
         self.generation += 1; self.detail = None
+        if hasattr(self, 'loading_cover'): self.loading_cover.hide()
         self.info.setText('选择任务继续制作。'); self.large_preview.display(); self.gallery.clear(); self.versions.clear(); self.removed.clear(); self.saved.clear()
         self.processing.refresh()
 
@@ -322,38 +410,49 @@ class ProductionWidget(QWidget):
     def filter_product(self, *args, select=True):
         if not self.flush_copy():
             with QSignalBlocker(self.products): self.products.setCurrentIndex(self.products.findData(self.active_product))
+            with QSignalBlocker(self.task_filter): self.task_filter.setCurrentIndex(self.task_filter.findData(self.active_filter))
             return
         selected = self.copy.key
         self.copy.clear_view(); self.clear_detail()
-        self.active_product = self.products.currentData()
+        self.active_product = self.products.currentData(); self.active_filter = self.task_filter.currentData()
         with QSignalBlocker(self.tasks):
             self.tasks.clear()
             key = self.products.currentData(); text = self.host.search.text().strip().casefold()
             for r in self.records:
+                mode = self.task_filter.currentData()
+                if mode == 'queue' and not r.get('in_queue'): continue
+                if mode not in ('queue', 'all') and r.get('publication_status', '未发布') != mode: continue
                 if r['product_id'] != key or (text and text not in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold()): continue
                 self.tasks.add_record(r)
         self.processing.update_checked()
         self.processing.update_progress()
         self.processing.update_task_states()
-        s = self.stats.get(self.products.currentData())
-        if s:
-            published = '未知（历史未录入）' if s['published'] is None else str(s['published'])+' 篇（手动历史基线）'
-            self.summary.setText(f"已发布：{published}　已安排：{s['scheduled']}　可用成稿：{s['available']}　制作中：{s['making']}")
-            latest = next((r for r in self.records if r['product_id'] == self.products.currentData() and r['mode'] == 'spread'), None)
-            if latest:
-                target = latest['target']
-                suggestion = '未知，请手动指定制作数' if s['published'] is None else str(max(0, target-s['published']-s['making']))+' 篇'
-                self.summary.setText(self.summary.text()+f'　最近目标：{target} 篇；建议补量：{suggestion}')
-        else: self.summary.setText('先在商品库添加当前赛道的商品。')
+        self.render_summary()
         if select and self.tasks.count():
             index = next((i for i in range(self.tasks.count()) if self.tasks.item(i).data(Qt.UserRole)['id'] == selected), 0)
             self.tasks.setCurrentRow(index)
+
+    def render_summary(self):
+        s = self.stats.get(self.products.currentData())
+        if s:
+            published = '未知（历史未录入）' if s['published'] is None else str(s['published'])+' 篇（手动历史基线）'
+            records = [r for r in self.records if r['product_id'] == self.products.currentData()]
+            unpublished = sum(r.get('publication_status') == '未发布' for r in records)
+            posted = sum(r.get('publication_status') == '已发布' for r in records)
+            queued = sum(bool(r.get('in_queue')) for r in records)
+            self.summary.setText(f'历史发布：{published}　当前任务：未发布 {unpublished} · 已发布 {posted} · 本次清单 {queued}')
+            latest = next((r for r in self.records if r['product_id'] == self.products.currentData() and r['mode'] == 'spread'), None)
+            if latest:
+                target = latest['target']
+                suggestion = '未知，请手动指定制作数' if s['published'] is None else str(max(0, target-s['published']-s['making']-s.get('pending', 0)-s['available']))+' 篇'
+                self.summary.setText(self.summary.text()+f'　最近目标：{target} 篇；建议补量：{suggestion}')
+        else: self.summary.setText('先在商品库添加当前赛道的商品。')
 
     def baseline(self):
         track = self.host.current_track(); key = self.products.currentData()
         if not key: return
         old = self.stats[key]['published']
-        value, ok = QInputDialog.getText(self, '历史已发布篇数', '多个账号累计成功发布篇数。留空表示未知。', text='' if old is None else str(old))
+        value, ok = QInputDialog.getText(self, '历史已发布篇数', '当前单账号累计成功发布篇数。留空表示未知。', text='' if old is None else str(old))
         if not ok: return
         if value.strip() and (not value.strip().isascii() or not value.strip().isdigit()):
             QMessageBox.warning(self, '无法保存', '请输入非负整数，或留空表示未知。'); return
@@ -376,8 +475,8 @@ class ProductionWidget(QWidget):
             target.setEnabled(mode.currentData() == 'spread')
             if mode.currentData() == 'boost': message.setText('按本轮追加数制作，不受当天发布容量限制。'); return
             if s['published'] is None: message.setText(f"历史已发布数未知；已有制作中 {s['making']} 篇。请手动指定本次制作数。"); return
-            gap = max(0, target.value()-s['published']); suggested = max(0, gap-s['making'])
-            message.setText(f"距离发布目标差 {gap} 篇；扣除制作中 {s['making']} 篇，建议再制作 {suggested} 篇。可手动调整。")
+            gap = max(0, target.value()-s['published']); existing = s['making']+s.get('pending', 0)+s['available']; suggested = max(0, gap-existing)
+            message.setText(f"距离发布目标差 {gap} 篇；扣除制作中、待审核及可用成稿共 {existing} 篇，建议再制作 {suggested} 篇。可手动调整。")
         mode.currentIndexChanged.connect(suggestion); target.valueChanged.connect(suggestion); suggestion()
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         box.button(QDialogButtonBox.Ok).setText('预览参考组'); box.button(QDialogButtonBox.Cancel).setText('取消')
@@ -400,19 +499,29 @@ class ProductionWidget(QWidget):
             with QSignalBlocker(self.tasks):
                 self.tasks.setCurrentRow(next((i for i in range(self.tasks.count()) if self.tasks.item(i).data(Qt.UserRole)['id'] == self.copy.key), -1))
             return
-        self.copy.setEnabled(False)
-        self.clear_detail(); item = self.tasks.currentItem()
-        if not item: return
-        key = item.data(Qt.UserRole)['id']; track = self.host.current_track(); generation = self.generation
-        def finish(detail):
+        item = self.tasks.currentItem()
+        if not item: self.clear_detail(); return
+        self.generation += 1; generation = self.generation; self.detail = None
+        key = item.data(Qt.UserRole)['id']; track = self.host.current_track()
+        self.info.setText('正在读取所选任务…')
+        self.loading_cover.setGeometry(QRect(self.upper.mapTo(self, QPoint(0, 0)), self.upper.size())); self.loading_cover.show(); self.loading_cover.raise_(); self.loading_cover.setFocus()
+        def finish(value):
             item = self.tasks.currentItem()
-            if generation != self.generation or track != self.host.current_track() or not item or item.data(Qt.UserRole)['id'] != key: return
-            if not self.copy.activate(track, key): return
+            if generation != self.generation or track != self.host.current_track() or not item or item.data(Qt.UserRole)['id'] != key:
+                if item and self.detail is None: self.show_task()
+                return
+            detail, copy_state = value
+            self.loading_cover.hide()
+            if not self.copy.activate(track, key, loaded=(copy_state, detail)): return
             self.render_detail(detail)
+        def failed(exc):
+            if generation != self.generation: return
+            self.clear_detail(); self.copy.clear_view(); self.saved.setText('读取失败：'+str(exc))
         if self.host.future is not None:
             QTimer.singleShot(50, lambda: self.show_task() if generation == self.generation else None)
             return
-        self.host.busy(lambda: self.service.detail(track, key), finish)
+        service = self.service; copy_service = self.copy.service
+        self.host.busy(lambda: (service.detail(track,key), copy_service.get(track,key)), finish, failed, controls=[])
 
     def render_detail(self, detail):
         """Update this task's media without touching text, candidates or the task list."""
@@ -442,15 +551,17 @@ class ProductionWidget(QWidget):
         self.removed.clear()
         for slot in detail['slots']:
             if not slot['active']: self.removed.addItem(f"已移除 {slot['id'][:8]} · {len(slot['versions'])} 个成品版本", slot['id'])
-        self.saved.setText(f"已保存 · 任务版本 {d['revision']} · 保留 {len(detail['revisions'])} 次变更记录")
         self.show_versions(); self.pending_slot = None
         self.processing.refresh()
+        successful = {j['output_version'] for j in self.processing.records if j['state'] == 'succeeded'}
+        ready = sum(bool(s['adopted_version_id']) and s['adopted_version_id'] in successful for s in active)
+        self.saved.setText(f"当前用图已处理 {ready}/{len(active)} · 图片修改已保存")
 
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.
         return [self.tasks, self.products, self.host.tracks, self.host.search, self.host.tabs.tabBar(),
                 *self.image_pane.findChildren(QPushButton), self.version_dialog,
-                self.processing.start, self.processing.retry, self.processing.configure]
+                self.processing.start, self.processing.retry, self.processing.configure, self.review_button]
 
     def update_media_record(self, detail):
         key = detail['draft']['id']; slots = [s for s in detail['slots'] if s['active']]
@@ -464,6 +575,7 @@ class ProductionWidget(QWidget):
         item = self.tasks.currentItem()
         if self.host.current_track() == detail['draft']['track_id'] and item and item.data(Qt.UserRole)['id'] == key:
             self.render_detail(detail)
+        self.refresh_review_states()
 
     def save_media(self, draft, method, args, success=None, failed=None):
         if self.host.future is not None: return False
