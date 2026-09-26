@@ -1,4 +1,4 @@
-"""M0 connection probe only: no page writes, navigation or publishing."""
+"""Local BitBrowser connection; never close the user's browser."""
 from __future__ import annotations
 import json
 from urllib.parse import urlsplit
@@ -9,7 +9,7 @@ class BitBrowser:
     def __init__(self, base_url="http://127.0.0.1:54345", timeout=8):
         parts = urlsplit(base_url)
         if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost") or parts.username or parts.password or parts.query or parts.fragment or parts.path not in ("", "/"):
-            raise ValueError("M0 仅允许本机比特浏览器接口")
+            raise ValueError("仅允许本机比特浏览器接口")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.opener = build_opener(ProxyHandler({}))
@@ -41,7 +41,12 @@ class BitBrowser:
         matches = [p for p in self.profiles() if str(p["seq"]) == str(sequence)]
         if len(matches) != 1:
             raise ValueError("窗口序号不存在或不唯一")
-        info = self._post("/browser/open", {"id": matches[0]["id"]})
+        return self.open_profile(matches[0]['id'])
+
+    def open_profile(self, profile_id):
+        if not profile_id or sum(p['id'] == profile_id for p in self.profiles()) != 1:
+            raise ValueError('已配置的浏览器环境不存在，请重新选择。')
+        info = self._post("/browser/open", {"id": profile_id})
         endpoint = info.get("http", "")
         if not endpoint.startswith("http"):
             endpoint = "http://" + endpoint

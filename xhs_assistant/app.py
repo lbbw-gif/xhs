@@ -36,6 +36,9 @@ class MainWindow(QMainWindow):
         self.last_health = runtime.db.health().result()
 
     def closeEvent(self, event):
+        if self.library.production.browser.running:
+            self.library.status.setText('浏览器正在操作，请先停止并等待结束后关闭。')
+            event.ignore(); return
         if self.library.production.processing.running:
             self.library.status.setText('图片正在处理，请等待本批完成后关闭。')
             event.ignore(); return
@@ -74,6 +77,14 @@ def main(argv=None) -> int:
         window = MainWindow(runtime)
         window.showMaximized()
         if args.self_test:
+            # Exercise the bundled Playwright driver without opening a browser or
+            # accessing any account, so a missing Node/driver cannot ship unnoticed.
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as driver:
+                browser_driver_ready = driver.chromium.name == 'chromium'
+            from .pinyin_input import dictionary
+            pinyin_ready = dictionary().choose('lin', '林') == '林'
+            dictionary().plan('耳饰👩🏻‍💻 (｡･ω･｡)ﾉ♡\n925银针')
             elapsed = {"ticks": 0}
             def finish_test():
                 elapsed["ticks"] += 1
@@ -82,11 +93,13 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized()
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and browser_driver_ready and pinyin_ready
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
+                    "browser_driver_ready": browser_driver_ready,
+                    "pinyin_dictionary_ready": pinyin_ready,
                     "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
                 })
                 window.close()

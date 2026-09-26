@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 7
+VERSION = 9
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -98,5 +98,16 @@ def migrate(conn, path, version):
             conn.execute("CREATE TABLE publication_queue (draft_id TEXT PRIMARY KEY REFERENCES drafts(id), created TEXT NOT NULL)")
             conn.execute("CREATE TABLE publication_records (id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id), state TEXT NOT NULL CHECK(state IN ('succeeded','uncertain','failed')), evidence TEXT NOT NULL, created TEXT NOT NULL)")
             conn.execute('CREATE INDEX publications_draft ON publication_records(draft_id)')
+        if version < 8:
+            conn.execute('''CREATE TABLE browser_fill_attempts (
+                id TEXT PRIMARY KEY, draft_id TEXT NOT NULL REFERENCES drafts(id),
+                snapshot TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN
+                ('running','filled','failed','interrupted','stale')), stage TEXT NOT NULL,
+                message TEXT NOT NULL, evidence TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL)''')
+            conn.execute("CREATE UNIQUE INDEX browser_fill_single ON browser_fill_attempts(state) WHERE state='running'")
+            conn.execute('CREATE INDEX browser_fill_draft ON browser_fill_attempts(draft_id)')
+        if version < 9:
+            from .operation_log import install
+            install(conn)
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

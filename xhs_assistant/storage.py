@@ -57,6 +57,8 @@ class Database:
 
     def _open(self) -> None:
         conn = sqlite3.connect(self.path, timeout=5)
+        from .operation_log import safe_text
+        conn.create_function('log_safe', 1, safe_text, deterministic=True)
         self._connection = conn
         app_id = conn.execute("PRAGMA application_id").fetchone()[0]
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -145,7 +147,10 @@ class Runtime:
             self.db = Database(self.root / "xhs.sqlite3")
             self.db.submit(lambda c: c.execute("UPDATE image_jobs SET state='interrupted',message='上次运行中断，请手动重试。' WHERE state IN ('queued','running')")).result()
             self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET state='interrupted',error='上次运行中断；未自动重试，请核对后手动重新发起。' WHERE state='running'")).result()
+            self.db.submit(lambda c: c.execute("UPDATE browser_fill_attempts SET state='interrupted',message='上次填写中断，请先检查浏览器已有内容；未自动重试。' WHERE state='running'")).result()
             self.db.set("launch_count", str(int(self.db.get("launch_count", "0")) + 1))
+            from .operation_log import OperationLog
+            OperationLog(self.db).record('系统','已启动','操作日志与当前资料目录一同保存。').result()
             self.logger.info("Application started")
         except BaseException:
             self.close()

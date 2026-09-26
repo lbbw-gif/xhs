@@ -1,4 +1,5 @@
 """Small, complete M1 library UI; long operations stay off the Qt thread."""
+from .status_hint import StatusHint
 import json
 import sys
 from pathlib import Path
@@ -133,17 +134,19 @@ class LibraryWidget(QWidget):
         self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'参考笔记库')
         from .production_ui import ProductionWidget
         self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作与图文编排')
+        from .operation_log_ui import OperationLogWidget
+        self.operation_log=OperationLogWidget(self);self.tabs.addTab(self.operation_log,'操作日志')
         self.search.textChanged.connect(self.production.filter_product)
         settings=QWidget();sv=QVBoxLayout(settings);self.path_label=QLabel();self.path_label.setWordWrap(True);sv.addWidget(self.path_label)
         sv.addWidget(QLabel('完整备份包含商品、笔记、图片及关联关系。恢复到新目录后可以切换使用。'))
         button('创建完整备份',self.backup,sv);button('从备份恢复到新目录',self.restore,sv);button('切换数据目录',self.switch_directory,sv);button('检查素材完整性',self.audit,sv);sv.addStretch();self.tabs.addTab(settings,'数据与备份')
-        self.status=QLabel('正在读取资料…');self.status.setWordWrap(True);layout.addWidget(self.status)
+        self.status=StatusHint('正在读取资料…');self.status.setWordWrap(True);layout.addWidget(self.status)
         self.tracks.currentIndexChanged.connect(self.refresh);self.search.textChanged.connect(self.render_lists)
         self.product_list.currentRowChanged.connect(self.show_product);self.product_list.itemDoubleClicked.connect(self.edit_product)
         self.note_list.currentRowChanged.connect(self.show_note);self.version.currentIndexChanged.connect(self.show_version)
         self.refresh_all()
 
-    def busy(self,work,callback=None,on_error=None,controls=None):
+    def busy(self,work,callback=None,on_error=None,controls=None,operation=''):
         if self.future is not None: return False
         if not self.production.flush_copy(): return False
         self.busy_controls = [(widget, widget.isEnabled()) for widget in controls] if controls is not None else []
@@ -151,19 +154,26 @@ class LibraryWidget(QWidget):
         else:
             for widget, _ in self.busy_controls: widget.setEnabled(False)
         self.status.setText('正在处理，请稍候…');self.callback=callback;self.error_callback=on_error
+        self.operation=operation
         self.future=self.pool.submit(work);self.timer.start()
         return True
     def poll(self):
         if self.future is None or not self.future.done(): return
         future=self.future; callback=self.callback;error_callback=self.error_callback;self.future=None;self.callback=None;self.timer.stop()
+        operation=self.operation
         # Restore this operation's controls before a callback starts another operation.
         for widget, enabled in self.busy_controls: widget.setEnabled(enabled)
         self.busy_controls = []
         try:
-            value=future.result(); self.status.setText('已完成')
+            value=future.result(); self.status.clear()
+            if operation:
+                from .operation_log import OperationLog
+                OperationLog(self.runtime.db).record('资料管理',operation,'已完成')
             if callback: callback(value)
         except Exception as exc:
-            self.status.setText('操作失败：'+str(exc))
+            self.status.clear()
+            from .operation_log import OperationLog
+            OperationLog(self.runtime.db).record('资料管理',operation or '操作未完成',str(exc),level='错误')
             if error_callback:error_callback(exc)
             else:QMessageBox.warning(self,'操作未完成',str(exc))
         finally:
@@ -197,7 +207,7 @@ class LibraryWidget(QWidget):
             return products,notes,{p['id']:self.service.paths(p['images']) for p in products}
         def finish(value):
             self.products,self.notes,self.product_paths=value;self.render_lists()
-            self.status.setText(f'当前赛道：{len(self.products)} 个商品，{len(self.notes)} 篇参考笔记。')
+            self.status.clear()
             self.production.reload()
         self.busy(load,finish)
     def render_lists(self,*args):
@@ -309,7 +319,7 @@ class LibraryWidget(QWidget):
     def backup(self):
         proposed=str(self.runtime.root/'backups'/('资料库-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'.zip'))
         path,_=QFileDialog.getSaveFileName(self,'创建完整备份',proposed,'ZIP (*.zip)')
-        if path:self.busy(lambda:self.service.backup(path),lambda result:QMessageBox.information(self,'备份完成',result))
+        if path:self.busy(lambda:self.service.backup(path),lambda result:QMessageBox.information(self,'备份完成',result),operation='完整备份')
     def restore(self):
         archive,_=QFileDialog.getOpenFileName(self,'选择完整备份','','ZIP (*.zip)')
         if not archive:return
@@ -318,11 +328,13 @@ class LibraryWidget(QWidget):
         target=Path(parent)/('助手恢复-'+datetime.now().strftime('%Y%m%d-%H%M%S'))
         def finish(path):
             if QMessageBox.question(self,'恢复完成','资料已恢复到：\n'+path+'\n\n现在切换到这份资料？')==QMessageBox.Yes:self.use_directory(path)
-        self.busy(lambda:Library.restore(archive,target),finish)
+        self.busy(lambda:Library.restore(archive,target),finish,operation='恢复资料')
     def switch_directory(self):
         path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
         if path:self.use_directory(path)
     def use_directory(self,path):
+        if self.production.browser.running:
+            self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if self.production.processing.running:
             self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
         if not self.production.copy.can_leave():
@@ -356,8 +368,10 @@ class LibraryWidget(QWidget):
     def audit(self):
         def finish(report):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
-        self.busy(self.service.audit_assets,finish)
+        self.busy(self.service.audit_assets,finish,operation='素材完整性检查')
     def close_service(self):
+        self.operation_log.shutdown()
+        self.production.browser.shutdown()
         self.production.processing.shutdown()
         self.production.copy.shutdown()
         self.pool.shutdown(wait=True)

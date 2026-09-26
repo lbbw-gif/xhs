@@ -1,4 +1,5 @@
 """Compact processing controls embedded below the existing image editor."""
+from .status_hint import StatusHint
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
@@ -19,9 +20,8 @@ class ProcessingPanel(QWidget):
         self.stop_button = QPushButton('停止后续'); self.stop_button.hide()
         self.stop_button.clicked.connect(self.stop_queue)
         self.queue_ids = []; self.skipped = 0
-        self.progress = QLabel('勾选任务后统一处理；已有相同参数的有效结果会跳过。'); self.progress.setWordWrap(True)
+        self.progress = StatusHint(); self.progress.setWordWrap(True)
         self.progress_bar = QProgressBar(); self.progress_bar.setMaximumHeight(16); self.progress_bar.hide()
-        self.phase = QLabel(); self.phase.setTextFormat(Qt.PlainText); self.phase.setWordWrap(True); self.phase.hide()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ctrlregen')
         layout = QVBoxLayout(self); layout.setContentsMargins(0, 0, 0, 0); layout.setSpacing(3)
         row = QHBoxLayout(); layout.addLayout(row)
@@ -69,8 +69,8 @@ class ProcessingPanel(QWidget):
 
     def release_engine(self):
         self.engine.close(); self.queue_ids = []; self.skipped = 0
-        self.progress.setText('勾选任务后统一处理；已有相同参数的有效结果会跳过。')
-        self.progress_bar.hide(); self.phase.hide()
+        self.progress.clear()
+        self.progress_bar.hide()
 
     def update_checked(self):
         if not hasattr(self.ui, 'tasks'): return
@@ -85,22 +85,21 @@ class ProcessingPanel(QWidget):
         done = sum(r['state'] not in ('queued', 'running') for r in states)
         failed = sum(r['state'] in ('failed', 'interrupted') for r in states)
         cancelled = sum(r['state'] == 'cancelled' for r in states)
-        self.progress.setText(f"{'处理中' if self.running else '处理结束'} · {done}/{len(self.queue_ids)} 张 · 失败 {failed} 张 · 停止 {cancelled} 张 · 跳过已有结果 {self.skipped} 张 · {self.engine.mode}")
-        self.progress_bar.show()
-        if self.running and done == 0 and len(states) == 1:
-            self.progress_bar.setRange(0, 0)
+        if self.running:
+            active = next((r for r in states if r['state']=='running'), None)
+            text = f'处理中 · {done}/{len(self.queue_ids)} 张'
+            if active:text += f" · 任务 {active['draft_id'][:8]} · {active['message']}"
+            if self.engine.stop.is_set():text = '正在停止后续 · '+text
+            self.progress.setText(text)
+            self.progress_bar.show()
+            self.progress_bar.setRange(0, 0 if done==0 and len(states)==1 else len(self.queue_ids))
+            self.progress_bar.setValue(done)
+            self.progress_bar.setFormat('已结束 %v / %m 张')
         else:
-            self.progress_bar.setRange(0, len(self.queue_ids)); self.progress_bar.setValue(done)
-        self.progress_bar.setFormat('已结束 %v / %m 张')
-        active = next((r for r in states if r['state'] == 'running'), None)
-        if active:
-            text = f"后台任务 {active['draft_id'][:8]} · {active['message']}"
-            if self.engine.stop.is_set(): text = '停止后续已请求，等待当前图完成 · '+text
-            self.phase.setText(text); self.phase.setToolTip(text); self.phase.show()
-        elif self.running:
-            self.phase.setText('后台队列等待处理'); self.phase.show()
-        else:
-            self.phase.setText('本次处理已结束，成功结果保留，请查看对应任务。'); self.phase.show()
+            self.progress_bar.hide()
+            if failed or cancelled:
+                self.progress.setText(f'处理已停止或未完成 · 失败 {failed} 张 · 停止 {cancelled} 张；详情见操作日志。')
+            else:self.progress.clear()
         self.update_task_states()
 
     def update_task_states(self):
@@ -126,8 +125,8 @@ class ProcessingPanel(QWidget):
     def begin_queue(self, service, jobs, settings, skipped=0):
         self.queue_ids = [j['id'] for j in jobs]; self.skipped = skipped
         if not jobs:
-            self.progress_bar.hide(); self.phase.hide()
-            self.progress.setText(f'没有需要新处理的图片 · 跳过已有结果 {skipped} 张')
+            self.progress_bar.hide()
+            self.progress.success(f'已有处理结果，跳过 {skipped} 张')
             self.refresh(); return
         self.engine.prepare(); self.stop_button.setEnabled(True); self.stop_button.setText('停止后续')
         self.future = self.pool.submit(service.run, jobs, settings, self.dirty.set)

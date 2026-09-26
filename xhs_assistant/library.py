@@ -291,6 +291,18 @@ class Library:
                                     (image['version_id'], image['slot_id'], image['asset_id'], review['draft_id']))
                                 if not found or found[0]['path'] != image['path'] or found[0]['sha256'] != image['sha256']:
                                     raise ValueError('备份审核快照的图片关联不符。')
+                    if manifest['schema'] >= 8:
+                        for attempt in rows(c, 'SELECT * FROM browser_fill_attempts'):
+                            snap = json.loads(attempt['snapshot'])
+                            found = c.execute('SELECT product_id,track_id FROM drafts WHERE id=?', (attempt['draft_id'],)).fetchone()
+                            if not found or snap['draft_id'] != attempt['draft_id'] or (snap['product']['id'], snap['track_id']) != tuple(found):
+                                raise ValueError('备份填写快照的任务或商品关联不符。')
+                            for image in snap['images']:
+                                found = c.execute('''SELECT a.path,a.sha256 FROM image_versions v JOIN assets a ON a.id=v.asset_id
+                                    JOIN image_slots s ON s.id=v.slot_id WHERE v.id=? AND s.id=? AND s.draft_id=?''',
+                                    (image['version_id'], image['slot_id'], attempt['draft_id'])).fetchone()
+                                if not found or tuple(found) != (image['path'], image['sha256']):
+                                    raise ValueError('备份填写快照的图片关联不符。')
                 finally: c.close()
             except Exception:
                 # Keep diagnostic output; do not open a partially restored directory.

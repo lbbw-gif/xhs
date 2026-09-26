@@ -1,0 +1,10 @@
+[
+  {
+    "url": "https://raw.githubusercontent.com/dongyuwei/web-pinyin-ime/master/ime/src/script/rawdict_utf16_65105_freq.txt",
+    "sha256": "408700f28a56091fa07f3b849a0f134fbfc71e6b2ae9b3f52973a5b076f599ff"
+  },
+  {
+    "url": "https://raw.githubusercontent.com/dongyuwei/web-pinyin-ime/master/ime/src/script/NOTICE",
+    "sha256": "b5830d96fb5a7e7e7ebcc295f352846b4b998e78fdc8f9aa68e134d2e4b39986"
+  }
+]

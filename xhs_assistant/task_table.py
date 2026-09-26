@@ -46,3 +46,8 @@ class TaskTable(QTableWidget):
                    4:f"{record['result_count']}/{record['image_count']}",5:record.get('publication_status', '未发布')}
             for col,text in texts.items():
                 self.item(row,col).setText(text); self.item(row,col).setToolTip(record['id'] if col==2 else text)
+            from .title_policy import count_title, title_hint
+            from PySide6.QtGui import QColor
+            title=record.get('copy_title') or ''
+            self.item(row,3).setToolTip(title+'\n'+title_hint(title))
+            self.item(row,3).setForeground(QColor('#b42318' if count_title(title)>20 else '#253449'))

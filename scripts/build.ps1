@@ -25,14 +25,14 @@ try {
     if ($process.ExitCode -ne 0) { throw '打包自检失败。' }
     $report = Get-Content -LiteralPath (Join-Path $checkPath 'self-test.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $report.passed) { throw '打包自检报告未通过。' }
-    $releaseName = '小红书助手-2C-' + $stamp
+    $releaseName = '小红书助手-3A-' + $stamp
     $releasePath = Join-Path $projectRoot ('dist\' + $releaseName)
     New-Item -ItemType Directory -Path $releasePath -ErrorAction Stop | Out-Null
     Get-ChildItem -LiteralPath $stageDirectory | Copy-Item -Destination $releasePath -Recurse
     $zipPath = $releasePath + '.zip'
     Compress-Archive -LiteralPath $releasePath -DestinationPath $zipPath
     $manifest = @{
-        version='0.7.0'; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
+        version='0.8.7'; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
         archive_sha256=(Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash;
         packaged_self_test=(Join-Path $checkPath 'self-test.json')
     }

@@ -1,4 +1,5 @@
 """Unified text workbench; network requests never block editing or switch the current task."""
+from .status_hint import StatusHint
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -141,6 +142,7 @@ class CopyWorkbench(QDialog):
         if embedded:
             self.setWindowFlags(Qt.Widget); self.setMinimumSize(0, 0)
         self.random_candidate = None
+        self.fill_locked_key = None; self.candidate_adoptable = False
         self.library = library; self.track = track; self.service = Copywriting(library); self.production = Production(library)
         self.store = AISettings(library.root); self.preferences = self.service.preferences(track)
         self.previous_reference = None
@@ -166,7 +168,7 @@ class CopyWorkbench(QDialog):
         if embedded: media.hide(); tv.setContentsMargins(0, 0, 0, 0)
         source_row = top if embedded else QHBoxLayout()
         if not embedded: tv.addLayout(source_row)
-        button('随机勾选项', self.random_reference, source_row)
+        self.random_button = button('随机勾选项', self.random_reference, source_row)
         button('查看参考原文', self.view_sources, source_row)
         self.sources = QLabel(); self.sources.setWordWrap(True); tv.addWidget(self.sources)
         self.editors = {}; self.fields = {}; self.candidate_editors = {}
@@ -174,7 +176,7 @@ class CopyWorkbench(QDialog):
             self.sources.hide()
             self.text_grid = QGridLayout(); self.text_grid.setContentsMargins(0, 0, 0, 0); self.text_grid.setSpacing(3)
             tv.addLayout(self.text_grid, 1)
-            self.text_grid.addWidget(QLabel('当前文案 · 可直接修改'), 0, 1)
+            self.current_heading = QLabel('当前文案 · 可直接修改'); self.text_grid.addWidget(self.current_heading, 0, 1)
             self.candidate_title = QLabel('待采用文案'); self.text_grid.addWidget(self.candidate_title, 0, 2)
         for index, f in enumerate(FIELDS):
             check = QCheckBox(LABELS[f] if embedded else LABELS[f]+'（参与随机和 AI 改写）')
@@ -192,6 +194,11 @@ class CopyWorkbench(QDialog):
                 self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
             else:
                 tv.addWidget(check); tv.addWidget(editor, 1 if f == 'body' else 0)
+        from .title_policy import RULE
+        self.title_count = self.current_heading if embedded else QLabel()
+        self.title_count.setToolTip(RULE)
+        if not embedded: tv.addWidget(self.title_count)
+        self.editors['title'].textChanged.connect(self.update_title_count); self.update_title_count()
         candidate_row = QHBoxLayout(); tv.addLayout(candidate_row)
         self.jobs = QComboBox(); self.jobs.setPlaceholderText('暂无 AI 结果'); self.jobs.setMinimumWidth(0); candidate_row.addWidget(self.jobs, 1)
         if embedded:
@@ -201,9 +208,9 @@ class CopyWorkbench(QDialog):
         actions = QHBoxLayout(); tv.addLayout(actions)
         self.generate_button = button('AI 改写勾选项', self.generate, actions)
         self.adopt_button = button('采用所选结果', self.adopt_candidate if embedded else self.adopt, actions)
-        button('保存草稿', self.flush, actions)
+        self.save_button = button('保存草稿', self.flush, actions)
         self.save_status = QLabel(); self.save_status.setWordWrap(True); layout.addWidget(self.save_status)
-        self.ai_status = QLabel('候选需点击采用，才会改变当前文案。'); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
+        self.ai_status = StatusHint(); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
         if not embedded:
             bottom = QHBoxLayout(); layout.addLayout(bottom); bottom.addStretch(); button('保存并关闭', self.reject, bottom)
         else:
@@ -214,7 +221,30 @@ class CopyWorkbench(QDialog):
         if self.key is None: self.switch_task()
         if embedded and self.key is None: self.setEnabled(False)
 
+    @property
+    def fill_locked(self):
+        return self.key is not None and self.key == self.fill_locked_key
+
+    def lock_for_fill(self, key):
+        self.fill_locked_key = key
+        self.refresh_editability()
+
+    def refresh_editability(self):
+        locked = self.fill_locked
+        for editor in self.editors.values(): editor.setReadOnly(locked)
+        self.random_button.setEnabled(not locked)
+        self.save_button.setEnabled(not locked)
+        self.generate_button.setEnabled(not locked and self.future is None)
+        self.adopt_button.setEnabled(not locked and (self.candidate_adoptable if self.embedded else True))
+        self.update_title_count()
+
     def values(self): return {f: self.editors[f].toPlainText() for f in FIELDS}
+
+    def update_title_count(self):
+        from .title_policy import count_title, title_hint
+        title=self.editors['title'].toPlainText()
+        self.title_count.setText((('正在填写，本篇暂不可编辑；可切换其他任务 · ' if self.fill_locked else '可直接修改 · ') if self.embedded else '')+title_hint(title))
+        self.title_count.setStyleSheet('color: #b42318;' if count_title(title)>20 else 'color: #526174;')
 
     def changed(self):
         if self.loading or not self.key: return
@@ -227,10 +257,12 @@ class CopyWorkbench(QDialog):
         try:
             revision = self.service.save(self.track, self.key, self.current['revision'], self.values())
             self.current.update(self.values()); self.current['revision'] = revision; self.dirty = False
-            self.save_status.setText(f'已保存 · 文案版本 {revision}')
+            self.save_status.setText('已保存')
             if self.embedded and hasattr(self.owner, 'update_task_title'): self.owner.update_task_title(self.key, self.current['title'])
             return True
         except Exception as exc:
+            from .operation_log import OperationLog
+            OperationLog(self.library.db).record('文案保存','保存失败',str(exc),self.key, '错误')
             self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); return False
 
     def switch_task(self, *args, loaded=None):
@@ -259,7 +291,7 @@ class CopyWorkbench(QDialog):
         for i, slot in enumerate(active): self.gallery.item(i).setText(str(i+1)+' · '+('成品图' if slot['adopted_version_id'] else '参考图'))
         self.sources.setText('来源：'+'；'.join(LABELS[f]+' '+(state['sources'][f]['title'] or '无标题')[:18] if state['sources'][f] else LABELS[f]+' 未指定' for f in FIELDS))
         self.sources.setToolTip('\n'.join(LABELS[f]+'：'+(state['sources'][f]['title']+' · '+state['sources'][f]['id'] if state['sources'][f] else '未知') for f in FIELDS))
-        self.refresh_jobs(); self.save_status.setText(f"已保存 · 文案版本 {self.current['revision']}")
+        self.refresh_jobs(); self.save_status.setText('已保存'); self.refresh_editability()
 
     def refresh_jobs(self):
         old = self.jobs.currentData()
@@ -289,6 +321,7 @@ class CopyWorkbench(QDialog):
         CompareDialog(self, {}, self.values(), source, candidate_label='参考原文').exec()
 
     def random_reference(self):
+        if self.fill_locked: return
         if not self.flush(): return
         try:
             self.prefs()
@@ -308,6 +341,7 @@ class CopyWorkbench(QDialog):
         except Exception as exc: self.ai_status.setText('参考文案未更换：'+str(exc))
 
     def generate(self):
+        if self.fill_locked: return
         if self.future or not self.flush(): return
         try:
             self.prefs(); config = self.store.load()
@@ -323,14 +357,16 @@ class CopyWorkbench(QDialog):
         try:
             self.future.result()
             row = self.library.query('SELECT * FROM copy_jobs WHERE id=?', (self.job_id,))[0]
-            message = '结果已保留，请对照后采用。' if row['state'] == 'succeeded' else row['error']+' 本次未改变草稿。'
-            self.ai_status.setText('任务 '+self.running_key[:8]+'：'+message)
+            if row['state']=='succeeded':
+                self.ai_status.success('候选已生成，请查看后采用。')
+            else:
+                self.ai_status.setText('任务 '+self.running_key[:8]+'：'+row['error']+' 本次未改变草稿。')
             if self.running_key == self.key:
                 self.refresh_jobs(); self.jobs.setCurrentIndex(self.jobs.findData(self.job_id))
         except Exception:
             self.ai_status.setText('结果保存未完成；未自动重试，当前草稿保留。')
         finally:
-            self.future = None; self.poller.stop(); self.generate_button.setEnabled(True)
+            self.future = None; self.poller.stop(); self.refresh_editability()
 
     def selected_job(self): return next((j for j in self.state['jobs'] if j['id'] == self.jobs.currentData()), None) if self.state else None
 
@@ -345,6 +381,7 @@ class CopyWorkbench(QDialog):
         dialog.exec()
 
     def adopt(self):
+        if self.fill_locked: return
         if not self.flush(): return
         job = self.selected_job()
         if not job: self.ai_status.setText('请先生成并选择候选结果。'); return
@@ -357,7 +394,7 @@ class CopyWorkbench(QDialog):
             try: self.service.adopt_job(self.track, self.key, self.current['revision'], job['id'], force=True)
             except Exception as err: self.ai_status.setText('采用失败：'+str(err)); return
         except Exception as exc: self.ai_status.setText('采用失败：'+str(exc)); return
-        self.switch_task(); self.ai_status.setText('所选结果已采用并保存。')
+        self.switch_task(); self.ai_status.success('已采用并保存')
         if self.embedded:
             self.owner.update_task_title(self.key, self.current['title'])
             self.hide_candidate()
@@ -392,6 +429,7 @@ class CopyWorkbench(QDialog):
         self.random_candidate = None; self.candidate_title.hide()
         self.text_grid.setColumnStretch(2, 0)
         for editor in self.candidate_editors.values(): editor.hide()
+        self.candidate_adoptable = False
         self.adopt_button.setEnabled(False)
         self.candidate_toggle.setText('查看候选')
 
@@ -402,7 +440,8 @@ class CopyWorkbench(QDialog):
         for f, editor in self.candidate_editors.items():
             editor.setPlainText(values.get(f, '')); editor.setPlaceholderText(LABELS[f]+'：本次不变'); editor.show()
         self.adopt_button.setText('采用'+'、'.join(LABELS[f] for f in FIELDS if f in values))
-        self.adopt_button.setEnabled(adoptable)
+        self.candidate_adoptable = adoptable
+        self.adopt_button.setEnabled(adoptable and not self.fill_locked)
 
     def show_job_candidate(self, *args):
         if not self.embedded: return
@@ -412,6 +451,7 @@ class CopyWorkbench(QDialog):
         self.show_candidate(json.loads(job['result']), 'AI 候选' if job['state'] == 'succeeded' else 'AI 未完成（不可采用）', job['state'] == 'succeeded')
 
     def adopt_candidate(self):
+        if self.fill_locked: return
         if self.random_candidate is None: self.adopt(); return
         if not self.flush(): return
         key, revision, preview = self.random_candidate
@@ -420,7 +460,7 @@ class CopyWorkbench(QDialog):
             self.service.adopt_reference(self.track, key, revision, preview)
             self.random_candidate = None; self.switch_task()
             self.owner.update_task_title(key, self.current['title'])
-            self.hide_candidate(); self.ai_status.setText('所选参考文案已采用并保存。')
+            self.hide_candidate(); self.ai_status.success('已采用并保存')
         except Exception as exc: self.ai_status.setText('未覆盖当前文案：'+str(exc))
 
     def can_leave(self):

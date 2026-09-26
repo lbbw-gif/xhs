@@ -1,4 +1,5 @@
 """2A plan preview and manual image editing, using the library's serialized worker."""
+from .status_hint import StatusHint
 import json
 import random
 from datetime import date, datetime
@@ -50,6 +51,7 @@ class PlanPreview(SavingDialog):
         button('前移', lambda: self.move(-1), toolbar); button('后移', lambda: self.move(1), toolbar)
         button('设为首图', lambda: self.move(first=True), toolbar)
         self.error = QLabel(); self.error.setWordWrap(True); layout.addWidget(self.error)
+        self.title_warning = QLabel(); self.title_warning.setWordWrap(True); layout.addWidget(self.title_warning)
         box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         box.button(QDialogButtonBox.Save).setText('创建并保存全部任务')
         box.button(QDialogButtonBox.Cancel).setText('取消')
@@ -73,6 +75,17 @@ class PlanPreview(SavingDialog):
         self.text.setPlainText((ref['title'] + '\n' + ref['body'] + '\n' + '；'.join(json.loads(ref['warnings']))) if ref else '来源未知，不根据文件名推测。')
         paths = dict(zip(json.loads(ref['images']), ref['paths'])) if ref else {}
         self.gallery.set_images([paths[i] for i in entry['images']])
+        from .title_policy import title_hint, count_title, RULE
+        warnings=[]
+        for i,item in enumerate(self.preview['entries']):
+            source=self.refs.get(item['source_version_id']); title=source['title'] if source else ''
+            over=count_title(title)>20
+            self.tasks.item(i).setText(f'第 {i+1} 篇'+(' · 标题超限' if over else ''))
+            if over:warnings.append(str(i+1))
+        self.title_warning.setText(title_hint(ref['title'] if ref else '')+'\n'+
+            ('第 '+ '、'.join(warnings)+' 篇标题超限，创建后请修改；当前只保存制作草稿，不可直接填写发布。' if warnings else '创建时已检查参考标题，后续编辑会继续实时检查。'))
+        self.title_warning.setToolTip(RULE)
+        self.title_warning.setStyleSheet('color: #b42318;' if warnings else '')
 
     def change(self, *args):
         entry = self.entry()
@@ -225,7 +238,7 @@ class ProductionWidget(QWidget):
         self.removed = QComboBox(); removed_row.addWidget(self.removed, 1)
         button('预览移除图', self.preview_removed, removed_row); button('恢复图片', self.restore_slot, removed_row)
         button('关闭', self.version_dialog.reject, vv)
-        self.saved = QLabel(); self.saved.setWordWrap(True); rv.addWidget(self.saved)
+        self.saved = StatusHint(); self.saved.setWordWrap(True); rv.addWidget(self.saved)
         self.image_pane = pane
         from .image_processing_ui import ProcessingPanel
         self.processing = ProcessingPanel(self); rv.addWidget(self.processing)
@@ -243,8 +256,10 @@ class ProductionWidget(QWidget):
         filters.addWidget(self.task_filter)
         button('加入本次清单', self.add_to_queue, filters)
         button('移出本次清单', self.remove_from_queue, filters)
-        self.queue_hint = QLabel('勾选后加入清单；当前尚未接入发布'); filters.addWidget(self.queue_hint, 1)
+        self.queue_hint = StatusHint(); filters.addWidget(self.queue_hint, 1)
         self.task_filter.currentIndexChanged.connect(self.filter_product)
+        from .browser_fill_ui import BrowserPanel
+        self.browser = BrowserPanel(self); task_layout.addWidget(self.browser)
         queue_row = QHBoxLayout(); task_layout.addLayout(queue_row)
         self.processing.start.setParent(task_pane); queue_row.addWidget(self.processing.start)
         queue_row.addWidget(self.processing.retry)
@@ -257,7 +272,6 @@ class ProductionWidget(QWidget):
         queue_row.addStretch()
         layout.insertWidget(2, self.processing.progress)
         layout.insertWidget(3, self.processing.progress_bar)
-        layout.insertWidget(4, self.processing.phase)
         self.tasks = TaskTable(); self.tasks.setMinimumHeight(100); task_layout.addWidget(self.tasks)
         self.workspace.addWidget(task_pane); self.workspace.setSizes([440, 150])
         self.products.currentIndexChanged.connect(self.filter_product)
@@ -279,14 +293,14 @@ class ProductionWidget(QWidget):
         if repeats and QMessageBox.question(self, '再次加入', f'其中 {len(repeats)} 篇已经发布过，是否仍加入本次清单？') != QMessageBox.Yes: return
         try:
             count = PublicationPlan(self.host.service).add(self.host.current_track(), keys, repeats)
-            self.refresh_review_states(); self.queue_hint.setText(f'已加入本次清单 {count} 篇；仅保存清单，尚未执行发布。')
+            self.refresh_review_states(); self.queue_hint.success(f'已加入清单 {count} 篇')
         except Exception as exc: self.queue_hint.setText(str(exc))
 
     def remove_from_queue(self):
         if not self.flush_copy(): return
         from .publication_plan import PublicationPlan
         PublicationPlan(self.host.service).remove(self.host.current_track(), [r['id'] for r in self.checked_tasks()])
-        self.refresh_review_states(); self.filter_product(); self.queue_hint.setText('已移出本次清单，内容保留。')
+        self.refresh_review_states(); self.filter_product(); self.queue_hint.success('已移出清单')
 
     def checked_tasks(self):
         return [self.tasks.item(i).data(Qt.UserRole) for i in range(self.tasks.count())
@@ -336,7 +350,7 @@ class ProductionWidget(QWidget):
         service = Review(self.host.service); product = dict(self.detail['product'])
         def success(_):
             self.refresh_review_states()
-            self.saved.setText('已完成制作并收入成稿库；仍可继续编辑，修改后需重新确认。')
+            self.saved.success('已收入成稿库')
         def failed(exc):
             self.saved.setText('未入库：'+str(exc))
             self.image_scroll.ensureWidgetVisible(self.saved)
@@ -553,9 +567,7 @@ class ProductionWidget(QWidget):
             if not slot['active']: self.removed.addItem(f"已移除 {slot['id'][:8]} · {len(slot['versions'])} 个成品版本", slot['id'])
         self.show_versions(); self.pending_slot = None
         self.processing.refresh()
-        successful = {j['output_version'] for j in self.processing.records if j['state'] == 'succeeded'}
-        ready = sum(bool(s['adopted_version_id']) and s['adopted_version_id'] in successful for s in active)
-        self.saved.setText(f"当前用图已处理 {ready}/{len(active)} · 图片修改已保存")
+        self.saved.success('图片已保存')
 
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.

@@ -370,7 +370,7 @@ def test_checked_ui_scope_selection_and_background_queue(tmp_path, monkeypatch):
         assert not ui.processing.running
         assert ui.detail['draft']['id']==selected
         assert not ui.processing.service.jobs(t,selected)
-        assert '4/4' in ui.processing.progress.text()
+        assert not ui.processing.progress.text() and ui.processing.progress_bar.isHidden()
         ui.check_tasks(True);assert len(ui.checked_tasks())==3
         ui.filter_product();settle(host)
         assert not ui.checked_tasks() and not ui.processing.start.isEnabled()
@@ -421,15 +421,15 @@ def test_single_redo_progress_survives_task_switch(tmp_path,monkeypatch):
         for index in (1,0,1):
             ui.tasks.setCurrentRow(index);settle(host);ui.processing.poll();APP.processEvents()
             assert ui.processing.running and ui.processing.progress_bar.isVisible()
-            assert draft[:8] in ui.processing.phase.text()
-            assert '测试阶段 3/10' in ui.processing.phase.text()
+            assert draft[:8] in ui.processing.progress.text()
+            assert '测试阶段 3/10' in ui.processing.progress.text()
             assert ui.processing.progress_bar.maximum()==0
-            assert window.rect().contains(ui.processing.phase.mapTo(window,ui.processing.phase.rect().bottomRight()))
+            assert window.rect().contains(ui.processing.progress.mapTo(window,ui.processing.progress.rect().bottomRight()))
         selected=ui.detail['draft']['id'];assert selected!=draft
         # Reading a task may be pending; global status must still refresh independently.
         saved=host.future;host.future=object()
         ui.processing.service._state(ui.processing.queue_ids[0],'running','推理中：测试阶段 7/10')
-        try:ui.processing.poll();assert '7/10' in ui.processing.phase.text()
+        try:ui.processing.poll();assert '7/10' in ui.processing.progress.text()
         finally:host.future=saved
         release.set()
         end=time.monotonic()+10
@@ -437,7 +437,7 @@ def test_single_redo_progress_survives_task_switch(tmp_path,monkeypatch):
             APP.processEvents();time.sleep(.02)
         assert not ui.processing.running and ui.detail['draft']['id']==selected
         assert ui.processing.progress_bar.value()==1
-        assert '已结束' in ui.processing.phase.text()
+        assert ui.processing.progress.isHidden() and ui.processing.progress_bar.isHidden()
     finally:
         release.set()
         if ui.processing.future:ui.processing.future.result(timeout=10);ui.processing.poll()

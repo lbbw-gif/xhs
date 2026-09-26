@@ -101,13 +101,14 @@ def test_schema5_upgrade_keeps_content_and_creates_backup(scene):
     root = lib.root; before = p.detail(track, key); runtime.close()
     c = sqlite3.connect(root/'xhs.sqlite3')
     for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
-    c.execute('DROP TABLE publication_queue'); c.execute('DROP TABLE publication_records'); c.execute('DROP TABLE reviews'); c.execute('PRAGMA user_version=5'); c.commit(); c.close()
+    c.execute('DROP TABLE operation_events')
+    c.execute('DROP TABLE browser_fill_attempts'); c.execute('DROP TABLE publication_queue'); c.execute('DROP TABLE publication_records'); c.execute('DROP TABLE reviews'); c.execute('PRAGMA user_version=5'); c.commit(); c.close()
     reopened = Runtime(root)
     try:
         service = Review(Library(reopened))
         assert service.history(track, key) == []
         assert service.preview(track, key)['snapshot']['image_revision'] == before['draft']['revision']
-        assert len(list((root/'backups').glob('before-v7-*.sqlite3'))) == 1
+        assert len(list((root/'backups').glob('before-v9-*.sqlite3'))) == 1
     finally: reopened.close()
 
 
