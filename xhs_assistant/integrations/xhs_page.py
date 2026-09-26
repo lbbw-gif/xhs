@@ -9,13 +9,12 @@ from .bitbrowser import BitBrowser
 from ..title_policy import count_title
 from .pointer import move_click
 from .product_search import ProductSearch
+from .image_upload import ImageUpload, IMAGE_INPUT, PREVIEWS
 
 ORIGIN = 'https://creator.xiaohongshu.com'
 HOME = ORIGIN + '/new/home'
 PUBLISH = ORIGIN + '/publish/publish?from=homepage&target=image'
 EDITOR = '.tiptap[contenteditable=true]'
-IMAGE_INPUT = 'input[type=file][multiple][accept=".jpg,.jpeg,.png,.webp"]'
-PREVIEWS = '.img-container img.img.preview'
 
 
 def topic_names(value):
@@ -63,7 +62,9 @@ class XhsAdapter:
         from playwright.sync_api import sync_playwright
         endpoint = BitBrowser(base_url).open_profile(profile_id)
         with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(endpoint, timeout=30000)
+            # BitBrowser validates a loopback endpoint. Both processes share
+            # this host's files; otherwise CDP falls back to 50 MiB transfers.
+            browser = pw.chromium.connect_over_cdp(endpoint, timeout=30000, is_local=True)
             if len(browser.contexts) != 1: raise FillError('浏览器上下文不唯一，请检查所选窗口。')
             yield browser.contexts[0]
             # Stop only our CDP client. Never browser.close().
@@ -116,39 +117,36 @@ class XhsPage:
         if self.page.locator('.user-info .name-box').inner_text().strip() != self.account['account_name']:
             raise FillError('页面账号已变化，停止填写。')
 
-    def inspect(self):
+    def inspect(self, *, timeout=20):
         from playwright.sync_api import expect
+        import time
         expect(self.page.locator('.user-info .name-box')).to_be_visible(timeout=20000)
-        self.guard('检查页面')
         p = self.page
-        empty = p.locator(EDITOR).count() == 0 and p.locator(PREVIEWS).count() == 0
-        ready = p.locator(IMAGE_INPUT).count() == 1
-        return {'account_id': read_account(self.home)['account_id'], 'empty': empty, 'ready': ready}
+        account_id = read_account(self.home)['account_id']
+        deadline = time.monotonic() + timeout
+        while True:
+            self.guard('等待图文上传控件就绪')
+            empty = p.locator(EDITOR).count() == 0 and p.locator(PREVIEWS).count() == 0
+            control = p.locator(IMAGE_INPUT)
+            count = control.count()
+            if not empty:
+                return {'account_id': account_id, 'empty': False, 'ready': False}
+            if count > 1:
+                raise FillError('页面存在多个图片上传控件，无法唯一定位，请检查浏览器。')
+            if count == 1 and not control.is_disabled():
+                return {'account_id': account_id, 'empty': True, 'ready': True}
+            if time.monotonic() >= deadline:
+                raise FillError('图文上传控件等待超时，请确认页面加载完成后重试；尚未上传图片。')
+            p.wait_for_timeout(200)
 
     def image_hashes(self):
-        return self.page.locator(PREVIEWS).evaluate_all('''async images => {
-            const results=[];
-            for(const image of images){
-                const bytes=await (await fetch(image.src)).arrayBuffer();
-                const hash=await crypto.subtle.digest('SHA-256',bytes);
-                results.push(Array.from(new Uint8Array(hash)).map(v=>v.toString(16).padStart(2,'0')).join(''));
-            }
-            return results;
-        }''')
+        import time
+        reader = ImageUpload(self.page, self.guard)
+        return reader.hashes(reader.state()['sources'], time.monotonic() + 60,
+                             lambda: self.guard('回读图片内容和顺序'))
 
     def upload(self, files):
-        from playwright.sync_api import expect
-        import hashlib
-        accepted = []
-        for index, file in enumerate(files, 1):
-            self.guard(f'上传第 {index}/{len(files)} 张图片')
-            if self.page.locator(PREVIEWS).count() != index-1:
-                raise FillError('页面图片数量已变化，停止上传以免错序。')
-            self.page.locator(IMAGE_INPUT).set_input_files(file, timeout=45000)
-            expect(self.page.locator(PREVIEWS)).to_have_count(index, timeout=60000)
-            expect(self.page.locator('.img-container .edit-btn')).to_have_count(index, timeout=60000)
-            accepted.append(hashlib.sha256(file['buffer']).hexdigest())
-            if self.image_hashes() != accepted: raise FillError('图片内容或顺序不一致，请在浏览器检查。')
+        ImageUpload(self.page, self.guard).upload(files)
 
     def fill_copy(self, copy):
         from playwright.sync_api import expect

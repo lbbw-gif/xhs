@@ -62,7 +62,7 @@ class BrowserFill:
                 if hashlib.sha256(content).hexdigest() != item['sha256']: raise ValueError()
                 with Image.open(BytesIO(content)) as picture: picture.verify()
                 files.append({'name': f'{i:02d}{path.suffix}', 'mimeType': mimetypes.guess_type(path.name)[0] or 'application/octet-stream',
-                              'buffer': content})
+                              'buffer': content, 'source_path': str(path)})
             except Exception as exc:
                 raise FillError(f'第 {i} 张图片缺失、损坏或内容已变化。') from exc
         return files

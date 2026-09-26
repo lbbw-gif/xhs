@@ -101,6 +101,17 @@ def test_stop_and_file_corruption_before_upload(scene):
     with pytest.raises(FillError,match='图片'):service.prepare(snapshot['track_id'],snapshot['draft_id'],ACCOUNT)
 
 
+def test_corrupt_last_file_blocks_whole_group_before_upload(scene):
+    service, attempt = ready(scene)
+    snapshot = attempt['snapshot']
+    snapshot['images'].append({**snapshot['images'][0], 'sha256': 'invalid'})
+    page = FakePage()
+    # Model an unchanged two-image snapshot whose final file fails validation.
+    service.unchanged = lambda _: True
+    assert '第 2 张图片' in service.run(attempt, page, Event())
+    assert not page.calls
+
+
 def test_reopen_marks_inflight_interrupted_and_backup_keeps_history(scene,tmp_path):
     service,attempt=ready(scene);runtime,lib,_,_,track,key,_=scene
     backup=tmp_path/'backup.zip';lib.backup(backup);Library.restore(backup,tmp_path/'restored')
