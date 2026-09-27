@@ -167,6 +167,7 @@ class CompositionWriter:
                 capture()
                 self.page.wait_for_timeout(self.delay_ms)
             guard()
+            return expected
         except Exception:
             # Cancel only the composition we still own. Never refocus another field to clean up.
             if active:

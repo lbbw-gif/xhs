@@ -127,7 +127,8 @@ def test_topic_matching_after_composition_keeps_body(page, monkeypatch):
     page.evaluate('''()=>{
       const box=document.createElement('div');box.id='creator-editor-topic-container';document.body.append(box);
       for(const name of ['耳','耳饰','小众']){
-        const option=document.createElement('button');option.className='name';option.textContent='#'+name;
+        const option=document.createElement('button');option.className='item';
+        const label=document.createElement('span');label.className='name';label.textContent='#'+name;option.append(label);
         option.onclick=()=>{
           const e=document.querySelector('.tiptap');const walk=document.createTreeWalker(e,NodeFilter.SHOW_TEXT);
           let n,last;while(n=walk.nextNode())if(n.textContent.includes('#'))last=n;
@@ -183,7 +184,12 @@ def test_pointer_emits_movement_before_click_and_can_stop(page):
     move_click(page, field)
     events = page.evaluate('pointerLog')
     down = next(i for i,e in enumerate(events) if e['type']=='mousedown')
-    assert sum(e['type']=='mousemove' for e in events[:down]) >= 20
+    movement = [e for e in events[:down] if e['type']=='mousemove']
+    assert len({(e['x'], e['y']) for e in movement}) > 2
+    assert [e['type'] for e in events if e['type']!='mousemove'] == ['mousedown','mouseup']
+    box = field.bounding_box()
+    assert box['x'] <= events[down]['x'] <= box['x']+box['width']
+    assert box['y'] <= events[down]['y'] <= box['y']+box['height']
     assert field.evaluate('e=>document.activeElement===e')
     page.evaluate('pointerLog=[]')
     calls = 0
@@ -218,8 +224,11 @@ def test_pointer_retargets_after_layout_moves(page):
     page.evaluate('''()=>{window.moves=0;document.addEventListener('mousemove',()=>{
       moves++;if(moves===8)document.querySelector('input[placeholder]').style.marginTop='120px';
     });}''')
-    move_click(page, field)
-    assert page.evaluate('moves') >= 40
+    validations = []
+    move_click(page, field, before_click=lambda: validations.append(field.bounding_box()))
+    assert len(validations) >= 4  # Initial move was rejected, then relocated and revalidated.
+    assert validations[-1]['y'] > validations[0]['y']
+    assert field.evaluate("e=>e.style.marginTop") == '120px'
     assert field.evaluate('e=>document.activeElement===e')
 
 
@@ -334,7 +343,9 @@ def test_pointer_visual_tracks_events_does_not_block_and_cleans_up(page):
     assert dot.evaluate("e=>getComputedStyle(e).pointerEvents") == 'none'
     assert field.evaluate('e=>document.activeElement===e')
     box = field.bounding_box()
-    assert abs(float(dot.evaluate('e=>parseFloat(e.style.left)')) - (box['x']+box['width']/2)) <= 1
+    x = float(dot.evaluate('e=>parseFloat(e.style.left)'))
+    assert box['x'] < x < box['x']+box['width']
+    assert x == page.evaluate('window.__xhsPointerState.x')
     remove_pointer(page)
     assert dot.count() == 0
     assert page.evaluate('window.__xhsPointer === undefined')

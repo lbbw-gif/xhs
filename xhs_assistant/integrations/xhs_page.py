@@ -170,16 +170,56 @@ class XhsPage:
             raise FillError('拼音输入结果与原文不一致，已停止，请检查浏览器内容。')
 
     def _fill_topics(self, editor, names, writer):
-        from playwright.sync_api import expect
+        import time
+        from ..pinyin_input import SIGNATURE
+        from .topic_search import TopicSearch
         p = self.page
+        body = self.read_copy()['body']
         for index, name in enumerate(names, 1):
             self.guard(f'填写话题 {index}/{len(names)}：{name}')
-            writer.write(editor, (' ' if index>1 else '')+'#'+name, f'拼音填写话题 {index}/{len(names)}', position_end=True)
-            option = p.locator('#creator-editor-topic-container .name').filter(has_text=re.compile('^'+re.escape('#'+name)+'$'))
-            try: expect(option).to_be_visible(timeout=12000)
-            except Exception as exc: raise FillError(f'未找到完全匹配的话题“{name}”，请在浏览器核对；未替换为相似话题。') from exc
-            self.click(option, '选择匹配话题')
-            expect(editor.locator('a.tiptap-topic')).to_have_count(index)
+            previous = self.read_copy()
+            def check_tail(tail):
+                actual = self.read_copy()
+                if (actual['topics'] != names[:index-1] or actual['topic_ids'] != previous['topic_ids']
+                    or not actual['body'].endswith(tail)
+                    or actual['body'][:-len(tail)].rstrip() != body):
+                    raise FillError(f'话题“{name}”输入内容或已有文案不一致，已停止；未新建错误名称。')
+            # Finish dictionary composition before introducing the topic trigger.
+            # This avoids the popup re-rendering while a pinyin composition is active.
+            signature = writer.write(editor, (' ' if index>1 else '')+name,
+                                     f'拼音填写话题 {index}/{len(names)}', position_end=True)
+            check_tail(name)
+            self.guard('核对话题输入')
+            moved = editor.evaluate('''(el,args)=>{
+                const signature = '''+SIGNATURE+''';
+                if(JSON.stringify(signature(el))!==JSON.stringify(args.expected))return false;
+                const walk=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+                const nodes=[];let node;
+                while(node=walk.nextNode())if(!node.parentElement.closest('a.tiptap-topic'))nodes.push(node);
+                const text=nodes.map(n=>n.textContent).join('');
+                if(!text.endsWith(args.name))return false;
+                let offset=text.length-args.name.length;
+                for(const n of nodes){if(offset<n.length){const range=document.createRange();
+                    range.setStart(n,offset);range.collapse(true);const s=getSelection();
+                    s.removeAllRanges();s.addRange(range);return true;}offset-=n.length;}return false;
+            }''', {'name':name,'expected':signature})
+            if not moved: raise FillError('话题输入或光标已变化，已停止；未修改原有内容。')
+            writer.write(editor, '#', '触发完整话题搜索')
+            editor.press('Control+End')
+            check_tail('#'+name)
+            TopicSearch(p, self.guard, self.click).choose(name, lambda: check_tail('#'+name))
+            deadline = time.monotonic()+12
+            while True:
+                self.guard(f'回读话题 {index}/{len(names)}：{name}')
+                actual = self.read_copy()
+                if len(actual['topics']) >= index:
+                    if (actual['topics'] != names[:index] or actual['body'] != body
+                        or actual['topic_ids'][:-1] != previous['topic_ids'] or not actual['topic_ids'][-1]):
+                        raise FillError(f'话题“{name}”回读不一致，已停止；未重复新建。')
+                    break
+                if time.monotonic() >= deadline:
+                    raise FillError(f'话题“{name}”选择或新建后未确认成功，请检查浏览器；未重复新建。')
+                p.wait_for_timeout(100)
 
     def attach_product(self, product):
         from playwright.sync_api import expect
