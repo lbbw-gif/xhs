@@ -1,8 +1,6 @@
 """Exercise production CDP attachment, not just Playwright-launched pages."""
 from io import BytesIO
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import os
 from pathlib import Path
 
 from PIL import Image
@@ -10,19 +8,14 @@ import pytest
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout
 
 from test_xhs_page import chromium, page, HTML
-from xhs_assistant.integrations.bitbrowser import BitBrowser
-from xhs_assistant.integrations.xhs_page import XhsAdapter, XhsPage, PUBLISH, read_account
+from xhs_assistant.integrations.xhs_page import XhsPage, PUBLISH, read_account
 from xhs_assistant.browser_fill import FillError
 
 
-def test_production_cdp_connection_uploads_over_50_mib(chromium, tmp_path, monkeypatch):
-    executable = Path(os.environ.get('PROGRAMFILES', 'C:/Program Files'))/'Google/Chrome/Application/chrome.exe'
-    profile = tmp_path/'profile'
-    owner = chromium.browser_type.launch_persistent_context(str(profile), executable_path=str(executable),
-                headless=True, args=['--remote-debugging-port=0'])
-    try:
-        port = (profile/'DevToolsActivePort').read_text().splitlines()[0]
-        endpoint = f'http://127.0.0.1:{port}'
+def test_production_cdp_connection_uploads_over_50_mib(offline_test_boundary, tmp_path):
+    from offline_browser import serve_document
+    from xhs_assistant.integrations.local_cdp import connect_local_browser
+    with offline_test_boundary.owned_cdp(tmp_path) as owned:
         files = []
         for i in range(3):
             data = BytesIO()
@@ -30,37 +23,66 @@ def test_production_cdp_connection_uploads_over_50_mib(chromium, tmp_path, monke
             path = tmp_path/f'{i:02d}.png'; path.write_bytes(data.getvalue())
             files.append(dict(name=path.name, mimeType='image/png', buffer=data.getvalue(), source_path=str(path)))
         assert sum(len(f['buffer']) for f in files) > 50*1024**2
-        # Confirm the previous CDP defaults reproduce the actual failure.
-        legacy = chromium.browser_type.connect_over_cdp(endpoint)
-        probe = legacy.contexts[0].new_page()
-        probe.route('**/*', lambda r: r.fulfill(content_type='text/html', body=HTML))
-        probe.goto(PUBLISH)
+        legacy = owned.connect_over_cdp(owned.endpoint)
+        context = legacy.contexts[0]
+        serve_document(context, HTML)
+        probe = context.new_page(); probe.goto(PUBLISH)
         with pytest.raises(Error, match='not co-located'):
             probe.locator('input[type=file]').set_input_files([f['source_path'] for f in files])
         probe.close()
-        # Exercise the production adapter so removing is_local regresses this test.
-        monkeypatch.setattr(BitBrowser, 'open_profile', lambda self, identity: endpoint)
-        def run_adapter():
-            with XhsAdapter().browser('http://127.0.0.1:54345', 'isolated-profile') as context:
-                probe = context.new_page()
-                try:
-                    probe.route('**/*', lambda r: r.fulfill(content_type='text/html', body=HTML))
-                    probe.goto(PUBLISH)
-                    probe.evaluate("window.selections=0;document.querySelector('input[type=file]').addEventListener('change',()=>selections++)")
-                    adapter = XhsPage(probe, probe, read_account(probe))
-                    adapter.upload(files)
-                    assert probe.evaluate('selections') == 1
-                    assert adapter.image_hashes() == [hashlib.sha256(f['buffer']).hexdigest() for f in files]
-                    assert probe.evaluate('window.submitted===true') is False
-                finally:
-                    probe.close()
-        # The app owns its sync Playwright driver on a background thread too.
-        with ThreadPoolExecutor(max_workers=1) as worker:
-            worker.submit(run_adapter).result(timeout=30)
-        assert not owner.pages[0].is_closed()  # Disconnect must leave the owning browser alive.
+        # The real window-4 adapter calls this same production attachment helper.
+        browser = connect_local_browser(owned, owned.endpoint)
+        context = browser.contexts[0]
+        serve_document(context, HTML)
+        probe = context.new_page()
+        try:
+            probe.goto(PUBLISH)
+            probe.evaluate("window.selections=0;document.querySelector('input[type=file]').addEventListener('change',()=>selections++)")
+            adapter = XhsPage(probe, probe, read_account(probe))
+            adapter.upload(files)
+            assert probe.evaluate('selections') == 1
+            assert adapter.image_hashes() == [hashlib.sha256(f['buffer']).hexdigest() for f in files]
+            assert probe.evaluate('window.submitted===true') is False
+        finally:
+            probe.close()
+        assert not owned.owner.pages[0].is_closed()
         assert all(Path(f['source_path']).read_bytes() == f['buffer'] for f in files)
-    finally:
-        owner.close()  # Only this test's own isolated browser.
+
+
+def test_owned_cdp_rejects_other_endpoints_and_expired_owner(offline_test_boundary, tmp_path):
+    with offline_test_boundary.owned_cdp(tmp_path) as owned:
+        for endpoint in ('http://127.0.0.1:54345', 'http://127.0.0.1:9222',
+                         'https://example.com', owned.endpoint + '-changed'):
+            with pytest.raises(RuntimeError, match='not the live instance'):
+                owned.connect_over_cdp(endpoint)
+        with pytest.raises(FileExistsError):
+            with offline_test_boundary.owned_cdp(tmp_path):
+                pytest.fail('must not reuse a profile')
+    with pytest.raises(RuntimeError, match='not the live instance'):
+        owned.connect_over_cdp(owned.endpoint)
+
+
+def test_owned_cdp_proxy_blocks_own_canary_even_without_routes(offline_test_boundary, tmp_path):
+    import socket
+    with offline_test_boundary.owned_cdp(tmp_path) as owned, socket.socket() as canary:
+        canary.bind(('127.0.0.1', 0)); canary.listen(1); canary.settimeout(.2)
+        browser = owned.connect_over_cdp(owned.endpoint, is_local=True)
+        context = browser.contexts[0]
+        assert context.cookies() == []
+        assert context.service_workers == []
+        owned.owner.unroute_all()
+        context.unroute_all()
+        probe = context.new_page()
+        address = f'http://127.0.0.1:{canary.getsockname()[1]}/'
+        with pytest.raises(Error, match='ERR_INTERNET_DISCONNECTED'):
+            probe.goto(address, timeout=3000)
+        owned.owner.set_offline(False)
+        context.set_offline(False)
+        with pytest.raises(Error, match='ERR_PROXY_CONNECTION_FAILED'):
+            probe.goto(address, timeout=3000)
+        with pytest.raises(TimeoutError):
+            connection, _ = canary.accept()
+            connection.close()
 
 
 @pytest.mark.parametrize('error,message', [

@@ -62,16 +62,12 @@ def offline_test_boundary():
     from playwright.sync_api import BrowserType
     from playwright.async_api import BrowserType as AsyncBrowserType
     original_launch = BrowserType.launch
+    original_persistent = BrowserType.launch_persistent_context
+    original_cdp = BrowserType.connect_over_cdp
     for cls in (BrowserType, AsyncBrowserType):
         for method in ('launch', 'launch_persistent_context', 'connect', 'connect_over_cdp'):
             monkeypatch.setattr(cls, method, denied)
 
-    yield original_launch
+    from offline_browser import OfflineHarness
+    yield OfflineHarness(original_launch, original_persistent, original_cdp)
     monkeypatch.undo()
-
-
-def pytest_collection_modifyitems(items):
-    # This one test still requires a separately audited owned-CDP harness.
-    for item in items:
-        if item.name == 'test_production_cdp_connection_uploads_over_50_mib':
-            item.add_marker(pytest.mark.skip(reason='仅此生产适配器 CDP 测试待迁移；不解除真实连接门禁。'))

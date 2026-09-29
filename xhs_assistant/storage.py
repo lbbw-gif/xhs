@@ -122,8 +122,9 @@ class Database:
 
 
 class Runtime:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, settings_path: Path | None = None):
         from PySide6.QtCore import QLockFile
+        self.settings_path = settings_path
         self.root = data_root(root)
         if (self.root / "RESTORE_FAILED.txt").exists():
             raise ValueError("此目录有失败的恢复记录，请重新恢复到新目录。")

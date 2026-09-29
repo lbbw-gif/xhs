@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from .bitbrowser import BitBrowser
 from .xhs_page import XhsAdapter
+from .local_cdp import connect_local_browser
 from ..browser_fill import FillError
 
 BASE = 'http://127.0.0.1:54345'
@@ -30,7 +31,7 @@ class Window4Adapter(XhsAdapter):
         from playwright.sync_api import sync_playwright
         endpoint = Window4Client(base_url).open_profile(profile_id)
         with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(endpoint, timeout=30000, is_local=True)
+            browser = connect_local_browser(pw.chromium, endpoint)
             if len(browser.contexts) != 1: raise FillError('4 号窗口的浏览器上下文不唯一，已停止。')
             yield browser.contexts[0]
             # Disconnect driver only; retain user's browser and editor.

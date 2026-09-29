@@ -441,12 +441,16 @@ class LibraryWidget(QWidget):
         if not (Path(path)/'xhs.sqlite3').exists() and any(Path(path).iterdir()):
             QMessageBox.warning(self,'无法切换','请选择已有助手数据目录或空目录。');return
         def work():
-            new=Runtime(Path(path))
-            try:new.db.health().result()
+            new=Runtime(Path(path), settings_path=self.runtime.settings_path)
+            try:
+                new.db.health().result()
+                if new.settings_path is not None:
+                    from .storage import write_json
+                    write_json(new.settings_path, {'data_dir': str(new.root)})
             except Exception:new.close();raise
             return new
         def finish(new):
-            # Development directory selection is session-local; production settings stay untouched.
+            # Persisted successfully before replacing the active library; isolated launches stay session-local.
             self.production.processing.release_engine()
             old=self.runtime;self.runtime=new;self.service=Library(new)
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service

@@ -10,6 +10,7 @@ from ..title_policy import count_title
 from .pointer import move_click
 from .product_search import ProductSearch
 from .image_upload import ImageUpload, IMAGE_INPUT, PREVIEWS
+from .local_cdp import connect_local_browser
 
 ORIGIN = 'https://creator.xiaohongshu.com'
 HOME = ORIGIN + '/new/home'
@@ -71,7 +72,7 @@ class XhsAdapter:
         with sync_playwright() as pw:
             # BitBrowser validates a loopback endpoint. Both processes share
             # this host's files; otherwise CDP falls back to 50 MiB transfers.
-            browser = pw.chromium.connect_over_cdp(endpoint, timeout=30000, is_local=True)
+            browser = connect_local_browser(pw.chromium, endpoint)
             if len(browser.contexts) != 1: raise FillError('浏览器上下文不唯一，请检查所选窗口。')
             yield browser.contexts[0]
             # Stop only our CDP client. Never browser.close().

@@ -1,5 +1,88 @@
 """Audited synthetic DOM harness. No account/profile/CDP endpoints are accepted."""
 from urllib.parse import urlsplit
+from contextlib import contextmanager
+from pathlib import Path
+import os
+import socket
+import time
+import re
+
+
+class OfflineHarness:
+    """Keep the ordinary gate closed; own every profile and endpoint we attach."""
+    def __init__(self, launch, persistent, cdp):
+        self._launch = launch
+        self._persistent = persistent
+        self._cdp = cdp
+
+    def __call__(self, *args, **kwargs):
+        return self._launch(*args, **kwargs)
+
+    @contextmanager
+    def owned_cdp(self, directory):
+        from playwright.sync_api import sync_playwright
+        # Never accept an existing profile or caller-supplied CDP address.
+        profile = Path(directory).resolve() / 'owned-cdp-profile'
+        profile.mkdir(exist_ok=False)
+        executable = Path(os.environ.get('PROGRAMFILES', 'C:/Program Files')) / 'Google/Chrome/Application/chrome.exe'
+        with socket.socket() as proxy_guard, sync_playwright() as pw:
+            proxy_guard.bind(('127.0.0.1', 0))
+            owner = self._persistent(pw.chromium, str(profile), executable_path=str(executable),
+                headless=True, offline=True, service_workers='block', accept_downloads=False,
+                proxy={'server': f'http://127.0.0.1:{proxy_guard.getsockname()[1]}'},
+                args=offline_args() + ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1'])
+            active = [True]
+            try:
+                isolate_context(owner)
+                marker = profile / 'DevToolsActivePort'
+                deadline = time.monotonic() + 10
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                token = marker.read_text()
+                port, path = token.splitlines()
+                if not (port.isdigit() and 0 < int(port) < 65536 and
+                        re.fullmatch(r'/devtools/browser/[a-zA-Z0-9-]+', path)):
+                    raise RuntimeError('Invalid owned CDP endpoint')
+                endpoint = f'ws://127.0.0.1:{port}{path}'
+                original_cdp = self._cdp
+
+                class OwnedConnection:
+                    def connect_over_cdp(self, address, **kwargs):
+                        if (not active[0] or address != endpoint or marker.read_text() != token
+                                or not owner.pages or owner.pages[0].is_closed()):
+                            raise RuntimeError('CDP endpoint is not the live instance owned by this test')
+                        if set(kwargs) - {'is_local', 'timeout'}:
+                            raise RuntimeError('Unsupported test connection options')
+                        browser = original_cdp(pw.chromium, endpoint, **kwargs)
+                        if len(browser.contexts) != 1:
+                            raise RuntimeError('Owned context not unique')
+                        isolate_context(browser.contexts[0])
+                        return browser
+
+                connection = OwnedConnection()
+                connection.endpoint = endpoint
+                connection.owner = owner
+                yield connection
+            finally:
+                active[0] = False
+                owner.close()
+
+
+def offline_args():
+    return [
+        '--proxy-bypass-list=<-loopback>',
+        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+        '--disable-background-networking', '--disable-quic',
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--disable-features=MediaRouter',
+    ]
+
+
+def isolate_context(context):
+    context.set_offline(True)
+    context.route('**/*', lambda route: route.abort('blockedbyclient'))
+    context.route_web_socket('**/*', lambda ws: None)
+    context.add_init_script("window.WebSocket = class { constructor() { throw new Error('Offline test: WebSocket blocked'); } };")
 
 
 class OfflineBrowser:
@@ -34,10 +117,4 @@ def launch_offline(pw, launch, executable, proxy_port):
     # Playwright launch creates an ephemeral profile and talks through a pipe.
     # A reserved, non-listening loopback port makes the proxy fail closed.
     return launch(pw.chromium, executable_path=str(executable), headless=True,
-                  proxy={'server': f'http://127.0.0.1:{proxy_port}'}, args=[
-                      '--proxy-bypass-list=<-loopback>',
-                      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-                      '--disable-background-networking', '--disable-quic',
-                      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-                      '--disable-features=MediaRouter',
-                  ])
+                  proxy={'server': f'http://127.0.0.1:{proxy_port}'}, args=offline_args())

@@ -47,7 +47,7 @@ class MainWindow(QMainWindow):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="小红书助手 资料库")
-    parser.add_argument("--data-dir", type=Path, help="独立测试数据目录，默认 artifacts/gui-development/data")
+    parser.add_argument("--data-dir", type=Path, help="指定独立数据目录（本次不读取或修改目录记忆）；默认使用上次选择")
     parser.add_argument("--self-test", type=Path, help="仅在全新目录内执行隔离启动检查")
     args = parser.parse_args(argv)
     if args.self_test and args.data_dir:
@@ -59,13 +59,12 @@ def main(argv=None) -> int:
     runtime = None
     window = None
     try:
-        selected = args.data_dir
-        if not args.self_test and selected is None:
-            from .storage import program_dir
-            # Source/development runs never discover the user's production settings.
-            selected = program_dir() / 'artifacts' / 'gui-development' / 'data'
-        root = data_root(args.self_test / "data" if args.self_test else selected)
-        runtime = Runtime(root)
+        from .storage import program_dir
+        from .startup import select_data_directory
+        root, settings_path = select_data_directory(
+            program_dir(), frozen=getattr(sys, 'frozen', False),
+            explicit=args.data_dir, self_test=args.self_test)
+        runtime = Runtime(root, settings_path=settings_path)
         window = MainWindow(runtime)
         window.showMaximized()
         if args.self_test:
