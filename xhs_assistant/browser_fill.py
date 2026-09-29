@@ -82,7 +82,7 @@ class BrowserFill:
             snapshot['account'] = dict(account)
             identity = uuid4().hex
             c.execute('INSERT INTO browser_fill_attempts VALUES (?,?,?,?,?,?,?,?,?)',
-                      (identity, key, encode(snapshot), 'running', '准备检查', '', '{}', now(), now()))
+                      (identity, key, encode(snapshot), 'running', '准备检查', '【本地模拟】' if account.get('simulation') else '', '{}', now(), now()))
             return {'id': identity, 'snapshot': snapshot}
         return self.db.submit(work).result()
 
@@ -99,6 +99,12 @@ class BrowserFill:
 
     def run(self, attempt, adapter, stop, progress=lambda message: None):
         snapshot = attempt['snapshot']; identity = attempt['id']; stage = '准备检查'
+        simulated = snapshot['account'].get('simulation', False)
+        def update(state, stage, message='', evidence=None):
+            if simulated:
+                message = '【本地模拟】' + message
+                evidence = {**(evidence or {}), 'simulation': True}
+            self.update(identity, state, stage, message, evidence)
         def claim(c):
             return c.execute("UPDATE browser_fill_attempts SET stage='连接账号' WHERE id=? AND state='running' AND stage='准备检查'",
                              (identity,)).rowcount == 1
@@ -108,7 +114,7 @@ class BrowserFill:
             stage = value
             if stop.is_set(): raise FillError('已停止填写，请检查浏览器中已填写的内容。')
             if not self.unchanged(snapshot): raise FillError('任务图文、商品或清单已变化；已停止，请检查浏览器内容。')
-            self.update(identity, 'running', stage); progress(stage)
+            update('running', stage); progress(('本地模拟 · ' if simulated else '') + stage)
         page = None
         try:
             checkpoint('连接账号')
@@ -126,13 +132,14 @@ class BrowserFill:
                 checkpoint('回读核对'); evidence = page.verify(snapshot)
                 if not evidence.get('verified'): raise FillError('页面内容未通过回读核对，请在浏览器检查；未发布。')
                 checkpoint('已填写')
-                self.update(identity, 'filled', '已填写', '已填写，待浏览器检查；未发布。', evidence)
-                return '已填写，待浏览器检查；未发布。'
+                message = '模拟填写完成；未发布。' if simulated else '已填写，待浏览器检查；未发布。'
+                update('filled', '已填写', message, evidence)
+                return message
         except Exception as exc:
             changed = not self.unchanged(snapshot)
             message = str(exc) if isinstance(exc, FillError) else '浏览器操作未完成，请检查连接及页面已有内容；未自动重试。'
             state = 'stale' if changed else ('interrupted' if stop.is_set() else 'failed')
-            self.update(identity, state, stage, message,
+            update(state, stage, message,
                         {'product_search': getattr(page, 'product_diagnostics', [])})
             return message
 

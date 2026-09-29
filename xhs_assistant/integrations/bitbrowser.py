@@ -15,6 +15,11 @@ class BitBrowser:
         self.opener = build_opener(ProxyHandler({}))
 
     def _post(self, endpoint, payload):
+        from ..development_safety import reject_real_account
+        reject_real_account()
+        return self._request(endpoint, payload)
+
+    def _request(self, endpoint, payload):
         request = Request(self.base_url + endpoint, data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"})
         with self.opener.open(request, timeout=self.timeout) as response:

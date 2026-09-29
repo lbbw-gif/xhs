@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from ..browser_fill import FillError
 from .bitbrowser import BitBrowser
@@ -13,7 +13,7 @@ from .image_upload import ImageUpload, IMAGE_INPUT, PREVIEWS
 
 ORIGIN = 'https://creator.xiaohongshu.com'
 HOME = ORIGIN + '/new/home'
-PUBLISH = ORIGIN + '/publish/publish?from=homepage&target=image'
+PUBLISH = ORIGIN + '/publish/publish?from=menu&target=image'
 EDITOR = '.tiptap[contenteditable=true]'
 
 
@@ -44,6 +44,11 @@ def creator_page(page, path):
     return url.scheme == 'https' and url.netloc == 'creator.xiaohongshu.com' and url.path == path
 
 
+def image_publish_page(page):
+    return (creator_page(page, '/publish/publish')
+            and parse_qs(urlsplit(page.url).query).get('target') == ['image'])
+
+
 def read_account(page):
     from playwright.sync_api import expect
     name = page.locator('.user-info .name-box')
@@ -59,6 +64,8 @@ def read_account(page):
 class XhsAdapter:
     @contextmanager
     def browser(self, base_url, profile_id):
+        from ..development_safety import reject_real_account
+        reject_real_account()
         from playwright.sync_api import sync_playwright
         endpoint = BitBrowser(base_url).open_profile(profile_id)
         with sync_playwright() as pw:
@@ -85,8 +92,7 @@ class XhsAdapter:
                 home.goto(HOME, wait_until='domcontentloaded', timeout=30000)
                 if read_account(home)['account_id'] != account['account_id']:
                     raise FillError('所选窗口实际账号已变化，未填写。')
-                candidates = [p for p in context.pages if creator_page(p, '/publish/publish')]
-                if len(candidates) > 1: raise FillError('存在多个新建发布页，请保留一个目标发布页后重试。')
+                candidates = [p for p in context.pages if image_publish_page(p)]
                 if candidates: page = candidates[0]
                 else:
                     page = context.new_page()
@@ -112,7 +118,7 @@ class XhsPage:
 
     def guard(self, stage):
         self.checkpoint(stage)
-        if not creator_page(self.page, '/publish/publish'):
+        if not image_publish_page(self.page):
             raise FillError('发布页面已切换，停止填写。')
         if self.page.locator('.user-info .name-box').inner_text().strip() != self.account['account_name']:
             raise FillError('页面账号已变化，停止填写。')
@@ -146,6 +152,7 @@ class XhsPage:
                              lambda: self.guard('回读图片内容和顺序'))
 
     def upload(self, files):
+        self.uploaded_files = files
         ImageUpload(self.page, self.guard).upload(files)
 
     def fill_copy(self, copy):
@@ -160,14 +167,26 @@ class XhsPage:
         writer = CompositionWriter(p, self.guard)
         try:
             writer.write(p.get_by_placeholder('填写标题会有更多赞哦'), copy['title'], '拼音填写标题')
+            self.guard('核对标题')
+            self.check_text('标题', copy['title'], p.get_by_placeholder('填写标题会有更多赞哦').input_value())
             writer.write(editor, copy['body'] + ('\n\n' if names else ''), '拼音填写正文')
+            self.guard('核对正文')
+            self.check_text('正文', copy['body'].replace('\r\n','\n').replace('\r','\n').rstrip(), self.read_copy()['body'])
             self._fill_topics(editor, names, writer)
         finally: writer.close()
+        self.guard('核对完整文案')
         actual = self.read_copy()
-        if (p.get_by_placeholder('填写标题会有更多赞哦').input_value() != copy['title']
-            or actual['body'] != copy['body'].replace('\r\n','\n').replace('\r','\n').rstrip()
-            or actual['topics'] != names):
-            raise FillError('拼音输入结果与原文不一致，已停止，请检查浏览器内容。')
+        self.check_text('标题', copy['title'], p.get_by_placeholder('填写标题会有更多赞哦').input_value())
+        self.check_text('正文', copy['body'].replace('\r\n','\n').replace('\r','\n').rstrip(), actual['body'])
+        if actual['topics'] != names:
+            raise FillError('话题回读与任务不一致，已停止；页面内容保留。')
+
+    @staticmethod
+    def check_text(label, expected, actual):
+        if actual == expected: return
+        index = next((i for i,(a,b) in enumerate(zip(expected, actual)) if a != b), min(len(expected),len(actual)))
+        raise FillError(f'{label}输入结果与原文不一致，第 {index+1} 个字符起：'
+                        f'预期 {expected[index:index+8]!r}，实际 {actual[index:index+8]!r}；已停止，页面内容保留。')
 
     def _fill_topics(self, editor, names, writer):
         import time
@@ -274,6 +293,18 @@ class XhsPage:
             return {body:read(copy).replaceAll('\\u00a0',' ').trimEnd(),topics:topics.map(t=>t.name),topic_ids:topics.map(t=>t.id)};
         }''')
 
+    def images_match(self, snapshot):
+        import hashlib
+        import time
+        expected = [im['sha256'] for im in snapshot['images']]
+        files = getattr(self, 'uploaded_files', None)
+        if files is None:
+            return self.image_hashes() == expected
+        if [hashlib.sha256(f['buffer']).hexdigest() for f in files] != expected:
+            return False
+        return ImageUpload(self.page, self.guard).matches(files, time.monotonic()+60,
+                                                         lambda: self.guard('回读图片内容和顺序'))
+
     def verify(self, snapshot):
         self.guard('回读核对')
         p=self.page; self.home.reload(wait_until='domcontentloaded',timeout=30000)
@@ -284,7 +315,7 @@ class XhsPage:
         verified=(p.get_by_placeholder('填写标题会有更多赞哦').input_value()==expected['title']
                   and copy['body']==expected['body'].replace('\r\n','\n').rstrip()
                   and copy['topics']==topic_names(expected['topics'])
-                  and self.image_hashes()==[im['sha256'] for im in snapshot['images']]
+                  and self.images_match(snapshot)
                   and card.count()==1 and card.get_by_text('商品ID: '+product,exact=True).count()==1
                   and card.get_by_text('规格: '+self.selected_spec,exact=True).count()==1)
         return {'verified':verified,'account_id':snapshot['account']['account_id'],

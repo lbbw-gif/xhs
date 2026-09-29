@@ -1,0 +1,56 @@
+"""In-memory filling endpoint for GUI acceptance; no browser or network imports."""
+from contextlib import contextmanager
+import hashlib
+from .browser_fill import FillError
+
+SIMULATED_ACCOUNT = dict(base_url='http://127.0.0.1:54345', profile_id='local-simulation',
+                         sequence='', account_id='local-simulation', account_name='本地模拟账号',
+                         simulation=True)
+
+
+class LocalFillAdapter:
+    def __init__(self, stop, scenario='normal', delay=.45):
+        self.stop, self.scenario, self.delay = stop, scenario, delay
+        self.images = []; self.copy = {}; self.product = {}; self.checkpoint = lambda value: None
+
+    @contextmanager
+    def connect(self, account):
+        if account != SIMULATED_ACCOUNT:
+            raise FillError('本地模拟器不接受真实账号配置。')
+        yield self
+
+    def set_checkpoint(self, callback): self.checkpoint = callback
+
+    def step(self, stage):
+        self.stop.wait(self.delay)
+        self.checkpoint(stage)
+
+    def inspect(self):
+        self.step('检查页面')
+        return dict(account_id='local-simulation', empty=self.scenario != 'existing', ready=True)
+
+    def upload(self, files):
+        self.step('上传图片')
+        if self.scenario == 'upload_failed': raise FillError('模拟图片上传失败；未继续填写文案。')
+        self.images = [dict(name=f['name'], sha256=hashlib.sha256(f['buffer']).hexdigest()) for f in files]
+
+    def fill_copy(self, text):
+        self.step('填写文案'); self.copy = dict(text)
+
+    def attach_product(self, product):
+        self.step('挂载商品'); self.product = dict(product)
+
+    def verify(self, snapshot):
+        self.step('回读核对')
+        verified = (self.copy == snapshot['copy'] and self.product == snapshot['product']
+                    and [i['sha256'] for i in self.images] == [i['sha256'] for i in snapshot['images']])
+        return dict(verified=verified, simulation=True, image_count=len(self.images),
+                    product_id=self.product.get('external_id', ''))
+
+    def preview(self):
+        return ('【本地模拟结果 · 未发布】\n\n'
+                + '图片顺序：' + ('、'.join(i['name'] for i in self.images) or '未填写')
+                + '\n\n标题：' + self.copy.get('title', '')
+                + '\n\n正文：\n' + self.copy.get('body', '')
+                + '\n\n话题：' + self.copy.get('topics', '')
+                + '\n商品 ID：' + self.product.get('external_id', ''))

@@ -28,7 +28,8 @@ def test_switch_keeps_page_enabled_and_discards_outgoing_detail(tmp_path, monkey
         ui.tasks.setCurrentRow(row(keys[1]));assert entered.wait(2)
         assert host.tabs.isEnabled() and ui.tasks.isEnabled() and ui.copy.isEnabled()
         assert ui.upper.count()==2  # The input cover must not become another splitter pane.
-        assert ui.loading_cover.geometry().contains(ui.copy.mapTo(ui,ui.copy.rect().center()))
+        assert ui.loading_cover.geometry().contains(ui.editor_scroll.viewport().mapTo(ui,ui.editor_scroll.viewport().rect().center()))
+        assert not ui.loading_cover.geometry().intersects(ui.task_pane.geometry())
         assert ui.copy.editors['body'].toPlainText()==old and ui.loading_cover.isVisible()
         ui.tasks.setCurrentRow(row(keys[2])); release.set();settle(host)
         assert ui.detail['draft']['id']==keys[2] and ui.copy.key==keys[2]

@@ -154,10 +154,13 @@ class CopyWorkbench(QDialog):
         layout = QVBoxLayout(self); layout.setSpacing(4)
         if embedded: layout.setContentsMargins(0, 0, 0, 0)
         self.setStyleSheet('QPushButton { padding: 5px 8px; }')
+        if embedded:
+            heading=QLabel('文案');heading.setObjectName('sectionHeading');layout.addWidget(heading)
+            layout.setContentsMargins(16,16,16,16);layout.setSpacing(10)
         top = QHBoxLayout(); layout.addLayout(top)
         task_label = QLabel('当前任务'); top.addWidget(task_label); self.tasks = QComboBox(); top.addWidget(self.tasks, 1)
         if embedded: task_label.hide(); self.tasks.hide()
-        self.settings_button = button('改写要求 / 接口配置', self.settings, top)
+        self.settings_button = button('改写设置', self.settings, top)
         for key in keys: self.tasks.addItem(key[:8], key)
         split = QSplitter(); layout.addWidget(split, 1)
         media = QWidget(); mv = QVBoxLayout(media); mv.setContentsMargins(0, 0, 6, 0); split.addWidget(media)
@@ -169,26 +172,27 @@ class CopyWorkbench(QDialog):
         source_row = top if embedded else QHBoxLayout()
         if not embedded: tv.addLayout(source_row)
         self.random_button = button('随机勾选项', self.random_reference, source_row)
-        button('查看参考原文', self.view_sources, source_row)
+        button('查看原文', self.view_sources, source_row)
+        if embedded:source_row.addStretch()
         self.sources = QLabel(); self.sources.setWordWrap(True); tv.addWidget(self.sources)
         self.editors = {}; self.fields = {}; self.candidate_editors = {}
         if embedded:
             self.sources.hide()
             self.text_grid = QGridLayout(); self.text_grid.setContentsMargins(0, 0, 0, 0); self.text_grid.setSpacing(3)
             tv.addLayout(self.text_grid, 1)
-            self.current_heading = QLabel('当前文案 · 可直接修改'); self.text_grid.addWidget(self.current_heading, 0, 1)
-            self.candidate_title = QLabel('待采用文案'); self.text_grid.addWidget(self.candidate_title, 0, 2)
+            self.current_heading = QLabel('当前文案 · 可直接修改'); self.current_heading.setWordWrap(True); self.text_grid.addWidget(self.current_heading, 0, 1)
+            self.candidate_title = QLabel('待采用文案'); self.candidate_title.setWordWrap(True); self.text_grid.addWidget(self.candidate_title, 0, 2)
         for index, f in enumerate(FIELDS):
             check = QCheckBox(LABELS[f] if embedded else LABELS[f]+'（参与随机和 AI 改写）')
             check.setToolTip('勾选后参与随机和 AI 改写'); check.setChecked(f in self.preferences['fields']); self.fields[f] = check
-            editor = QPlainTextEdit(); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
+            editor = QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
             if f != 'body': editor.setMaximumHeight((32 if f == 'title' else 36) if embedded else 75)
             self.editors[f] = editor; editor.textChanged.connect(self.changed)
             if embedded:
                 row = 1 + index
                 self.text_grid.addWidget(check, row, 0, Qt.AlignTop)
                 self.text_grid.addWidget(editor, row, 1)
-                candidate = QPlainTextEdit(); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
+                candidate = QPlainTextEdit(); candidate.setTabChangesFocus(True); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
                 if f != 'body': candidate.setMaximumHeight(32 if f == 'title' else 36)
                 self.candidate_editors[f] = candidate; self.text_grid.addWidget(candidate, row, 2)
                 self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
@@ -209,6 +213,7 @@ class CopyWorkbench(QDialog):
         self.generate_button = button('AI 改写勾选项', self.generate, actions)
         self.adopt_button = button('采用所选结果', self.adopt_candidate if embedded else self.adopt, actions)
         self.save_button = button('保存草稿', self.flush, actions)
+        actions.addStretch()
         self.save_status = QLabel(); self.save_status.setWordWrap(True); layout.addWidget(self.save_status)
         self.ai_status = StatusHint(); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
         if not embedded:

@@ -10,14 +10,14 @@ from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
     QLineEdit,QPlainTextEdit,QListWidget,QListWidgetItem,QTabWidget,QSplitter,QDialog,
     QDialogButtonBox,QFormLayout,QFileDialog,QMessageBox,QInputDialog,QTableWidget,
-    QTableWidgetItem,QAbstractItemView,QHeaderView,QScrollArea)
+    QTableWidgetItem,QAbstractItemView,QHeaderView,QScrollArea,QSizePolicy)
 from .library import Library
 from .importers import ImageInput
 from .storage import Runtime
 
 
 def button(text, slot, layout):
-    b=QPushButton(text); b.clicked.connect(slot); layout.addWidget(b); return b
+    b=QPushButton(text); b.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed); b.clicked.connect(slot); layout.addWidget(b); return b
 
 class Gallery(QListWidget):
     def __init__(self):
@@ -112,15 +112,11 @@ class LibraryWidget(QWidget):
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='library-io'); self.future=None; self.callback=None
         self.timer=QTimer(self); self.timer.setInterval(40); self.timer.timeout.connect(self.poll)
         self.products=[];self.notes=[];self.product_paths={};self.versions=[];self.version_paths=[];self.detail_generation=0
-        layout=QVBoxLayout(self);layout.setContentsMargins(16,12,16,12);layout.setSpacing(8)
-        top=QHBoxLayout();layout.addLayout(top)
-        title=QLabel('小红书助手');title.setStyleSheet('font-size:24px;font-weight:600');top.addWidget(title);top.addStretch()
-        self.shop=QLabel();top.addWidget(self.shop);button('修改店铺名称',self.rename_shop,top)
-        bar=QHBoxLayout();layout.addLayout(bar);bar.addWidget(QLabel('当前赛道'))
-        self.tracks=QComboBox();self.tracks.setMinimumWidth(190);bar.addWidget(self.tracks)
-        button('新建赛道',self.add_track,bar);button('重命名赛道',self.rename_track,bar)
-        bar.addStretch();self.search=QLineEdit();self.search.setPlaceholderText('搜索当前赛道的名称、ID 或正文');bar.addWidget(self.search)
-        self.tabs=QTabWidget();layout.addWidget(self.tabs)
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0);layout.setSpacing(0)
+        self.shop=QLabel(); self.shop.setTextFormat(Qt.PlainText);self.shop.setMaximumWidth(180);self.shop.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        self.tracks=QComboBox()
+        self.search=QLineEdit();self.search.setPlaceholderText('名称、ID 或正文')
+        self.tabs=QTabWidget()
         product=QWidget();pv=QVBoxLayout(product);pt=QHBoxLayout();pv.addLayout(pt)
         button('新增商品',self.new_product,pt);button('编辑选中商品',self.edit_product,pt);button('导入商品 ID 文件夹',self.import_products,pt);pt.addStretch()
         split=QSplitter();pv.addWidget(split,1);self.product_list=QListWidget();self.product_list.setIconSize(QSize(80,80));split.addWidget(self.product_list)
@@ -131,7 +127,7 @@ class LibraryWidget(QWidget):
         ns=QSplitter();nv.addWidget(ns,1);self.note_list=QListWidget();ns.addWidget(self.note_list)
         nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
         self.note_text=QPlainTextEdit();self.note_text.setReadOnly(True);ndv.addWidget(self.note_text)
-        self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'参考笔记库')
+        self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'对标笔记')
         from .production_ui import ProductionWidget
         self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作与图文编排')
         from .operation_log_ui import OperationLogWidget
@@ -140,17 +136,113 @@ class LibraryWidget(QWidget):
         settings=QWidget();sv=QVBoxLayout(settings);self.path_label=QLabel();self.path_label.setWordWrap(True);sv.addWidget(self.path_label)
         sv.addWidget(QLabel('完整备份包含商品、笔记、图片及关联关系。恢复到新目录后可以切换使用。'))
         button('创建完整备份',self.backup,sv);button('从备份恢复到新目录',self.restore,sv);button('切换数据目录',self.switch_directory,sv);button('检查素材完整性',self.audit,sv);sv.addStretch();self.tabs.addTab(settings,'数据与备份')
+        self.build_navigation(layout, product, note, settings)
         self.status=StatusHint('正在读取资料…');self.status.setWordWrap(True);layout.addWidget(self.status)
         self.tracks.currentIndexChanged.connect(self.refresh);self.search.textChanged.connect(self.render_lists)
         self.product_list.currentRowChanged.connect(self.show_product);self.product_list.itemDoubleClicked.connect(self.edit_product)
         self.note_list.currentRowChanged.connect(self.show_note);self.version.currentIndexChanged.connect(self.show_version)
         self.refresh_all()
 
+    def build_navigation(self, layout, product, note, settings):
+        from .navigation_ui import WorkspaceNavigation
+        from .development_safety import BLOCKED_REASON
+        def page(text):
+            widget=QWidget(); box=QVBoxLayout(widget); box.setContentsMargins(20,20,20,20);box.setSpacing(16)
+            hint=QLabel(text);hint.setWordWrap(True);box.addWidget(hint)
+            return widget,box
+        tracks,tv=page('赛道用于区分商品、参考笔记和任务。切换入口始终保留在左侧。')
+        actions=QHBoxLayout();tv.addLayout(actions)
+        button('新建赛道',self.add_track,actions)
+        button('重命名当前赛道',self.rename_track,actions);actions.addStretch()
+        self.track_list=QListWidget();tv.addWidget(self.track_list,1)
+        button('切换到选中赛道',self.select_managed_track,tv)
+        self.track_list.itemDoubleClicked.connect(self.select_managed_track)
+        self.tabs.addTab(tracks,'管理赛道')
+        from .production_layout import ProductionPlanWidget
+        plan=ProductionPlanWidget(self.production);self.plan_form=plan
+        self.tabs.addTab(plan,'制作计划')
+        from .publish_workspace import PublishWorkspace
+        fill=PublishWorkspace(self.production);self.publish_workspace=fill
+        self.tabs.addTab(fill,'发布前填写')
+        account,av=page('填写仅限比特浏览器 4 号窗口。点击后读取账号；只填写，不点击发布。')
+        self.account_summary=QLabel('尚未连接。启动软件不会自动读取真实账号。')
+        self.account_summary.setTextFormat(Qt.PlainText);self.account_summary.setWordWrap(True);av.addWidget(self.account_summary)
+        self.account_connect=button('连接并读取 4 号窗口',self.production.browser.connect_window4,av)
+        button('返回发布前填写',lambda:self.navigate('发布前填写'),av);av.addStretch()
+        self.tabs.addTab(account,'账号连接')
+        general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
+        self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);gv.addWidget(self.shop_name)
+        button('修改店铺名称',self.rename_shop,gv);gv.addStretch();self.tabs.addTab(general,'通用设置')
+        ai,ai_v=page('配置文案改写与本地图片处理。AI 配置中的“测试连接”会请求真实模型服务。')
+        button('文案改写配置',self.production.copy.settings,ai_v)
+        button('图片处理配置',self.production.processing.settings_dialog,ai_v);ai_v.addStretch()
+        self.tabs.addTab(ai,'AI 与图片处理配置')
+        self.navigation=WorkspaceNavigation(self,{
+            '商品库':product,'对标笔记':note,'管理赛道':tracks,
+            '任务编排':self.production,'制作计划':plan,'发布前填写':fill,
+            '账号连接':account,'填写记录':self.operation_log,'通用设置':general,
+            'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
+        layout.addWidget(self.navigation,1)
+        self.processing_footer=QWidget();footer=QHBoxLayout(self.processing_footer)
+        footer.setContentsMargins(24,8,24,8)
+        self.processing_footer_text=QLabel();self.processing_footer_text.setWordWrap(True)
+        self.processing_footer_text.setTextFormat(Qt.PlainText);footer.addWidget(self.processing_footer_text,1)
+        button('返回图片处理',lambda:self.navigate('任务编排'),footer)
+        self.processing_footer_stop=button('停止后续',self.production.processing.stop_queue,footer)
+        layout.addWidget(self.processing_footer);self.processing_footer.hide()
+        self.browser_footer=QWidget();bf=QHBoxLayout(self.browser_footer);bf.setContentsMargins(24,8,24,8)
+        self.browser_footer_text=QLabel();self.browser_footer_text.setWordWrap(True);self.browser_footer_text.setTextFormat(Qt.PlainText)
+        bf.addWidget(self.browser_footer_text,1)
+        button('返回填写工作台',lambda:self.navigate('发布前填写'),bf)
+        self.browser_footer_stop=button('停止填写',self.production.browser.request_stop,bf)
+        layout.addWidget(self.browser_footer);self.browser_footer.hide()
+
+    def refresh_account_panel(self):
+        if not hasattr(self,'account_summary'): return
+        panel=self.production.browser;account=panel.bound_account
+        self.account_connect.setEnabled(not panel.running)
+        self.account_summary.setText(('4 号窗口 · '+account['account_name']+'\n账号标识：'+account['account_id'])
+                                     if account else panel.status.text())
+
+    def update_browser_footer(self):
+        if not hasattr(self,'browser_footer'):return
+        panel=self.production.browser
+        self.browser_footer.setVisible(panel.running)
+        self.browser_footer_text.setText(panel.status.text())
+        self.browser_footer_stop.setEnabled(panel.cancel.isEnabled())
+
+    def update_processing_footer(self):
+        if not hasattr(self,'processing_footer'):return
+        panel=self.production.processing
+        self.processing_footer.setVisible(panel.running)
+        self.processing_footer_text.setText(panel.progress.text() or '图片处理中…')
+        self.processing_footer_stop.setEnabled(panel.stop_button.isEnabled())
+        self.processing_footer_stop.setText(panel.stop_button.text())
+
+    def navigate(self, name):
+        return self.navigation.navigate(name)
+
+    def set_navigation_enabled(self, enabled):
+        for widget in self.navigation.controls: widget.setEnabled(enabled)
+
+    def sync_track_list(self):
+        for i in range(self.track_list.count()):
+            if self.track_list.item(i).data(Qt.UserRole)==self.current_track():
+                self.track_list.setCurrentRow(i);break
+
+    def select_managed_track(self,*_):
+        if self.future is not None:return
+        item=self.track_list.currentItem()
+        if item:self.tracks.setCurrentIndex(self.tracks.findData(item.data(Qt.UserRole)))
+
+    def open_plan(self):
+        if self.navigate('任务编排'):self.production.new_plan()
+
     def busy(self,work,callback=None,on_error=None,controls=None,operation=''):
         if self.future is not None: return False
         if not self.production.flush_copy(): return False
         self.busy_controls = [(widget, widget.isEnabled()) for widget in controls] if controls is not None else []
-        if controls is None: self.tabs.setEnabled(False);self.tracks.setEnabled(False)
+        if controls is None: self.set_navigation_enabled(False);self.tabs.setEnabled(False);self.tracks.setEnabled(False)
         else:
             for widget, _ in self.busy_controls: widget.setEnabled(False)
         self.status.setText('正在处理，请稍候…');self.callback=callback;self.error_callback=on_error
@@ -178,7 +270,7 @@ class LibraryWidget(QWidget):
             else:QMessageBox.warning(self,'操作未完成',str(exc))
         finally:
             if self.future is None:
-                self.tabs.setEnabled(True);self.tracks.setEnabled(True)
+                self.tabs.setEnabled(True);self.tracks.setEnabled(True);self.set_navigation_enabled(True)
     def current_track(self): return self.tracks.currentData()
     def require_track(self):
         track=self.current_track()
@@ -186,22 +278,27 @@ class LibraryWidget(QWidget):
         return track
     def refresh_all(self,selected=None):
         def finish(data):
-            old=selected or self.current_track();self.shop.setText(data['shop']['name'])
+            old=selected or self.current_track();self.shop.setText(data['shop']['name']);self.shop.setToolTip(data['shop']['name'])
             self.tracks.blockSignals(True);self.tracks.clear()
             for track in data['tracks']: self.tracks.addItem(track['name'],track['id'])
+            self.track_list.clear()
+            for track in data['tracks']:
+                item=QListWidgetItem(track['name']); item.setData(Qt.UserRole,track['id']); self.track_list.addItem(item)
+            self.shop_name.setText(data['shop']['name'])
             i=self.tracks.findData(old)
             if i>=0:self.tracks.setCurrentIndex(i)
-            self.tracks.blockSignals(False);self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
+            self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
     def refresh(self,*args):
         if not self.production.flush_copy():
             with QSignalBlocker(self.tracks): self.tracks.setCurrentIndex(self.tracks.findData(self.production.copy.track))
             return
         track=self.current_track()
+        self.sync_track_list()
         self.production.clear()
         self.products=[];self.notes=[];self.product_paths={};self.render_lists()
         if not track:
-            self.status.setText('先点击“新建赛道”，例如耳饰或项链。');return
+            self.status.setText('请到“资料管理 → 管理赛道”新建赛道，例如耳饰或项链。');return
         def load():
             products=self.service.list_products(track);notes=self.service.list_notes(track)
             return products,notes,{p['id']:self.service.paths(p['images']) for p in products}
@@ -349,12 +446,7 @@ class LibraryWidget(QWidget):
             except Exception:new.close();raise
             return new
         def finish(new):
-            from .storage import program_dir,write_json
-            try:
-                write_json(program_dir()/'settings.json',{'data_dir':str(new.root)})
-            except Exception:
-                new.close()
-                raise
+            # Development directory selection is session-local; production settings stay untouched.
             self.production.processing.release_engine()
             old=self.runtime;self.runtime=new;self.service=Library(new)
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
@@ -364,6 +456,8 @@ class LibraryWidget(QWidget):
             copy.service=Copywriting(self.service);copy.production=Production(self.service);copy.store=AISettings(new.root)
             old.close()
             self.refresh_all()
+            self.publish_workspace.refresh()
+            self.refresh_account_panel()
         self.busy(work,finish)
     def audit(self):
         def finish(report):

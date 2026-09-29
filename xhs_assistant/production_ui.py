@@ -200,88 +200,27 @@ class ProductionWidget(QWidget):
     def __init__(self, host):
         super().__init__(); self.host = host; self.records = []; self.stats = {}; self.detail = None; self.generation = 0; self.pending_slot = None
         self.active_product = None; self.active_filter = '未发布'
-        layout = QVBoxLayout(self); layout.setSpacing(4)
-        self.setStyleSheet('QPushButton { padding: 4px 7px; }')
-        top = QHBoxLayout(); layout.addLayout(top)
-        top.addWidget(QLabel('商品')); self.products = QComboBox(); self.products.setMinimumWidth(180); top.addWidget(self.products, 1)
-        button('历史发布数', self.baseline, top); button('新建制作计划', self.new_plan, top)
-        self.review_button = QPushButton(self); self.review_button.hide()
+        from .production_layout import build_workspace
+        build_workspace(self)
 
-        self.summary = QLabel(); self.summary.setWordWrap(True); layout.addWidget(self.summary)
-        self.workspace = QSplitter(Qt.Vertical); self.workspace.setMinimumHeight(460); self.workspace.setChildrenCollapsible(False); layout.addWidget(self.workspace, 1)
-        self.upper = QSplitter(); self.upper.setChildrenCollapsible(False); self.upper.setMinimumHeight(280); self.workspace.addWidget(self.upper)
-        pane = QWidget(); rv = QVBoxLayout(pane); rv.setContentsMargins(0, 0, 6, 0); rv.setSpacing(3)
-        self.image_scroll = QScrollArea(); self.image_scroll.setWidgetResizable(True)
-        self.image_scroll.setFrameShape(QScrollArea.NoFrame); self.image_scroll.setMinimumWidth(340)
-        rv.setSizeConstraint(QLayout.SetMinimumSize)
-        self.image_scroll.setWidget(pane); self.upper.addWidget(self.image_scroll)
-        self.info = QLabel('选择任务继续制作。'); self.info.setTextFormat(Qt.PlainText); rv.addWidget(self.info)
-        self.info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.large_preview = ImagePreview(); rv.addWidget(self.large_preview, 1)
-        self.gallery = Gallery(); self.gallery.setIconSize(QSize(52, 56)); self.gallery.setSpacing(3)
-        self.gallery.setMinimumHeight(82); self.gallery.setMaximumHeight(90)
-        self.gallery.setWrapping(False); rv.addWidget(self.gallery)
-        actions = QHBoxLayout(); rv.addLayout(actions)
-        button('导入成品', self.import_images, actions); button('换参考组', self.change_reference, actions); button('替换单张', self.replace_one, actions)
-        edits = QHBoxLayout(); rv.addLayout(edits)
-        button('前移', lambda: self.move(-1), edits); button('后移', lambda: self.move(1), edits)
-        button('首图', lambda: self.move(first=True), edits); button('移除', self.remove, edits)
-        button('恢复移除图片', lambda: self.restore_dialog.exec(), edits)
-        self.version_dialog = QDialog(self); self.version_dialog.setWindowTitle('图片版本与恢复'); self.version_dialog.resize(650, 170)
-        vv = QVBoxLayout(self.version_dialog)
-        version_row = QHBoxLayout(); vv.addLayout(version_row)
-        self.versions = QComboBox(); version_row.addWidget(self.versions, 1)
-        button('预览版本', self.preview_version, version_row); button('设为当前图片', self.adopt, version_row)
-        self.restore_dialog = QDialog(self); self.restore_dialog.setWindowTitle('恢复移除的图片')
-        restore_layout = QVBoxLayout(self.restore_dialog)
-        removed_row = QHBoxLayout(); restore_layout.addLayout(removed_row)
-        self.removed = QComboBox(); removed_row.addWidget(self.removed, 1)
-        button('预览移除图', self.preview_removed, removed_row); button('恢复图片', self.restore_slot, removed_row)
-        button('关闭', self.version_dialog.reject, vv)
-        self.saved = StatusHint(); self.saved.setWordWrap(True); rv.addWidget(self.saved)
-        self.image_pane = pane
-        from .image_processing_ui import ProcessingPanel
-        self.processing = ProcessingPanel(self); rv.addWidget(self.processing)
-        from .copy_ui import CopyWorkbench
-        self.copy = CopyWorkbench(self, host.service, None, [], None, embedded=True)
-        self.upper.addWidget(self.copy); self.upper.setSizes([340, 740])
-        self.loading_cover = QWidget(self); self.loading_cover.setFocusPolicy(Qt.StrongFocus)
-        self.loading_cover.setStyleSheet('background: transparent;'); self.loading_cover.hide()
-        self.upper.installEventFilter(self)
-        task_pane = QWidget(); task_layout = QVBoxLayout(task_pane); task_layout.setContentsMargins(0, 0, 0, 0); task_layout.setSpacing(2)
-        filters = QHBoxLayout(); task_layout.addLayout(filters)
-        filters.addWidget(QLabel('任务清单'))
-        self.task_filter = QComboBox()
-        for label, value in [('未发布', '未发布'), ('已发布', '已发布'), ('本次清单', 'queue'), ('全部', 'all'), ('待核实', '待核实')]: self.task_filter.addItem(label, value)
-        filters.addWidget(self.task_filter)
-        button('加入本次清单', self.add_to_queue, filters)
-        button('移出本次清单', self.remove_from_queue, filters)
-        self.queue_hint = StatusHint(); filters.addWidget(self.queue_hint, 1)
-        self.task_filter.currentIndexChanged.connect(self.filter_product)
-        from .browser_fill_ui import BrowserPanel
-        self.browser = BrowserPanel(self); task_layout.addWidget(self.browser)
-        queue_row = QHBoxLayout(); task_layout.addLayout(queue_row)
-        self.processing.start.setParent(task_pane); queue_row.addWidget(self.processing.start)
-        queue_row.addWidget(self.processing.retry)
-        queue_row.addWidget(self.processing.configure)
-        queue_row.addWidget(self.processing.stop_button)
-        self.check_all = QPushButton('全选当前列表'); queue_row.addWidget(self.check_all)
-        self.uncheck_all = QPushButton('清空勾选'); queue_row.addWidget(self.uncheck_all)
-        self.check_all.clicked.connect(lambda: self.check_tasks(True))
-        self.uncheck_all.clicked.connect(lambda: self.check_tasks(False))
-        queue_row.addStretch()
-        layout.insertWidget(2, self.processing.progress)
-        layout.insertWidget(3, self.processing.progress_bar)
-        self.tasks = TaskTable(); self.tasks.setMinimumHeight(100); task_layout.addWidget(self.tasks)
-        self.workspace.addWidget(task_pane); self.workspace.setSizes([440, 150])
-        self.products.currentIndexChanged.connect(self.filter_product)
-        self.tasks.itemChanged.connect(lambda _: self.processing.update_checked())
-        self.processing.update_checked()
-        self.tasks.currentRowChanged.connect(self.show_task); self.gallery.currentRowChanged.connect(self.show_versions)
+    def adapt_workspace(self):
+        if not hasattr(self, 'editor_scroll'): return
+        narrow = self.editor_scroll.viewport().width() < 960
+        orientation = Qt.Vertical if narrow else Qt.Horizontal
+        changed = self.upper.orientation() != orientation
+        self.upper.setOrientation(orientation)
+        image_height=max(620,self.image_pane.minimumSizeHint().height()+8)
+        self.image_scroll.setMinimumHeight(image_height if narrow else 0)
+        self.copy.setMinimumHeight(520 if narrow else 0)
+        self.upper.setMinimumHeight(image_height+528 if narrow else image_height)
+        if changed:self.upper.setSizes([image_height, 520] if narrow else [520, 760])
+        self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self,QPoint(0,0)),self.editor_scroll.viewport().size()))
 
     def eventFilter(self, watched, event):
-        if watched is self.upper and event.type() == QEvent.Resize:
-            self.loading_cover.setGeometry(QRect(self.upper.mapTo(self, QPoint(0, 0)), self.upper.size()))
+        if event.type() == QEvent.Resize:
+            if watched is self.editor_scroll.viewport(): self.adapt_workspace()
+            elif watched is self.upper:
+                self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self,QPoint(0,0)),self.editor_scroll.viewport().size()))
         return super().eventFilter(watched, event)
 
     def add_to_queue(self):
@@ -393,6 +332,7 @@ class ProductionWidget(QWidget):
         with QSignalBlocker(self.tasks): self.tasks.clear()
         self.processing.update_checked()
         self.summary.clear()
+        self.empty_tasks.show()
 
     def reload(self, selected=None):
         if not self.flush_copy(): return
@@ -414,6 +354,7 @@ class ProductionWidget(QWidget):
                     if paths[p['id']]: self.products.setItemIcon(self.products.count()-1, QIcon(QPixmap(str(paths[p['id']][0]))))
                 i = self.products.findData(product)
                 if i >= 0: self.products.setCurrentIndex(i)
+            self.host.plan_form.sync()
             self.filter_product(select=False)
             if selected:
                 for i in range(self.tasks.count()):
@@ -447,6 +388,7 @@ class ProductionWidget(QWidget):
             self.tasks.setCurrentRow(index)
 
     def render_summary(self):
+        self.empty_tasks.setVisible(self.tasks.count() == 0)
         s = self.stats.get(self.products.currentData())
         if s:
             published = '未知（历史未录入）' if s['published'] is None else str(s['published'])+' 篇（手动历史基线）'
@@ -462,8 +404,8 @@ class ProductionWidget(QWidget):
                 self.summary.setText(self.summary.text()+f'　最近目标：{target} 篇；建议补量：{suggestion}')
         else: self.summary.setText('先在商品库添加当前赛道的商品。')
 
-    def baseline(self):
-        track = self.host.current_track(); key = self.products.currentData()
+    def baseline(self, *, key=None):
+        track = self.host.current_track(); key = key or self.products.currentData()
         if not key: return
         old = self.stats[key]['published']
         value, ok = QInputDialog.getText(self, '历史已发布篇数', '当前单账号累计成功发布篇数。留空表示未知。', text='' if old is None else str(old))
@@ -475,35 +417,18 @@ class ProductionWidget(QWidget):
         if ok: self.host.busy(lambda: self.service.save_baseline(track, key, count, as_of), lambda _: self.reload())
 
     def new_plan(self):
-        track = self.host.current_track(); key = self.products.currentData()
-        if not key: return
-        dialog = QDialog(self); dialog.setWindowTitle('制作计划 · '+self.products.currentText()); layout = QVBoxLayout(dialog)
-        form = QFormLayout(); layout.addLayout(form)
-        mode = QComboBox(); mode.addItem('铺品：设置累计发布目标', 'spread'); mode.addItem('怼款：本轮追加制作', 'boost')
-        target = QSpinBox(); target.setRange(1, 1000000); target.setValue(5)
-        quantity = QSpinBox(); quantity.setRange(1, 1000000); quantity.setValue(1)
-        form.addRow('方式', mode); form.addRow('铺品目标', target); form.addRow('本次制作 / 追加篇数', quantity)
-        message = QLabel(); message.setWordWrap(True); layout.addWidget(message)
-        s = self.stats[key]
-        def suggestion():
-            target.setEnabled(mode.currentData() == 'spread')
-            if mode.currentData() == 'boost': message.setText('按本轮追加数制作，不受当天发布容量限制。'); return
-            if s['published'] is None: message.setText(f"历史已发布数未知；已有制作中 {s['making']} 篇。请手动指定本次制作数。"); return
-            gap = max(0, target.value()-s['published']); existing = s['making']+s.get('pending', 0)+s['available']; suggested = max(0, gap-existing)
-            message.setText(f"距离发布目标差 {gap} 篇；扣除制作中、待审核及可用成稿共 {existing} 篇，建议再制作 {suggested} 篇。可手动调整。")
-        mode.currentIndexChanged.connect(suggestion); target.valueChanged.connect(suggestion); suggestion()
-        box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        box.button(QDialogButtonBox.Ok).setText('预览参考组'); box.button(QDialogButtonBox.Cancel).setText('取消')
-        box.accepted.connect(dialog.accept); box.rejected.connect(dialog.reject); layout.addWidget(box)
-        if dialog.exec() != QDialog.Accepted: return
-        m, t, q = mode.currentData(), target.value(), quantity.value()
-        self.host.busy(lambda: self.service.preview(track, key, m, t, q), self.confirm_plan)
+        self.host.plan_form.sync()
+        self.host.plan_form.products.setCurrentIndex(self.host.plan_form.products.findData(self.products.currentData()))
+        self.host.navigate('制作计划')
 
     def confirm_plan(self, preview):
         dialog = PlanPreview(self, preview)
         def save(payload):
             dialog.setEnabled(False)
-            def success(keys): dialog.setEnabled(True); dialog.accept(); self.reload(keys[0])
+            def success(keys):
+                dialog.setEnabled(True); dialog.accept()
+                self.host.plan_form.result.setText(f'已创建 {len(keys)} 篇任务，可返回任务编排继续编辑。')
+                self.reload(keys[0])
             def failed(exc): dialog.setEnabled(True); dialog.error.setText('保存失败：'+str(exc))
             self.host.busy(lambda: self.service.create_plan(payload), success, failed)
         dialog.on_save = save; dialog.exec()
@@ -518,7 +443,7 @@ class ProductionWidget(QWidget):
         self.generation += 1; generation = self.generation; self.detail = None
         key = item.data(Qt.UserRole)['id']; track = self.host.current_track()
         self.info.setText('正在读取所选任务…')
-        self.loading_cover.setGeometry(QRect(self.upper.mapTo(self, QPoint(0, 0)), self.upper.size())); self.loading_cover.show(); self.loading_cover.raise_(); self.loading_cover.setFocus()
+        self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self, QPoint(0, 0)), self.editor_scroll.viewport().size())); self.loading_cover.show(); self.loading_cover.raise_(); self.loading_cover.setFocus()
         def finish(value):
             item = self.tasks.currentItem()
             if generation != self.generation or track != self.host.current_track() or not item or item.data(Qt.UserRole)['id'] != key:
@@ -571,7 +496,7 @@ class ProductionWidget(QWidget):
 
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.
-        return [self.tasks, self.products, self.host.tracks, self.host.search, self.host.tabs.tabBar(),
+        return [self.tasks, self.products, self.host.tracks, self.host.search, *self.host.navigation.controls,
                 *self.image_pane.findChildren(QPushButton), self.version_dialog,
                 self.processing.start, self.processing.retry, self.processing.configure, self.review_button]
 

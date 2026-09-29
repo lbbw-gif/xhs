@@ -66,6 +66,7 @@ class ProcessingPanel(QWidget):
         if not self.running: return
         self.engine.request_stop(); self.stop_button.setEnabled(False)
         self.stop_button.setText('正在停止（等当前图完成）')
+        self.ui.host.update_processing_footer()
 
     def release_engine(self):
         self.engine.close(); self.queue_ids = []; self.skipped = 0
@@ -78,6 +79,7 @@ class ProcessingPanel(QWidget):
         self.stop_button.setVisible(self.running)
         self.start.setText(f'处理勾选任务（{len(checked)} 篇 / {count} 张）')
         self.start.setEnabled(bool(checked) and count > 0 and not self.running)
+        self.ui.host.update_processing_footer()
 
     def update_progress(self):
         if not self.queue_ids or not hasattr(self.ui, 'tasks'): return
@@ -101,6 +103,7 @@ class ProcessingPanel(QWidget):
                 self.progress.setText(f'处理已停止或未完成 · 失败 {failed} 张 · 停止 {cancelled} 张；详情见操作日志。')
             else:self.progress.clear()
         self.update_task_states()
+        self.ui.host.update_processing_footer()
 
     def update_task_states(self):
         if not hasattr(self.ui, 'tasks'): return

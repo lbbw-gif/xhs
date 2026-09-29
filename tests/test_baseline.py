@@ -66,7 +66,11 @@ def test_newer_schema_is_not_downgraded(tmp_path):
 def test_runtime_exclusive_lock_and_reopen(tmp_path):
     runtime = Runtime(tmp_path / "独立数据")
     try:
-        with pytest.raises(RuntimeError): Runtime(runtime.root)
+        with pytest.raises(RuntimeError) as caught: Runtime(runtime.root)
+        assert str(runtime.root) in str(caught.value)
+        import os
+        assert str(os.getpid()) in str(caught.value)
+        assert 'pythonw.exe' in str(caught.value)
         assert runtime.db.get("launch_count") == "1"
     finally: runtime.close()
     second = Runtime(runtime.root)

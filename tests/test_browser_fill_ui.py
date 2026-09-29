@@ -39,6 +39,7 @@ def test_fill_locks_only_active_copy_and_restores_on_every_exit(tmp_path,monkeyp
         p.copy.editors['title'].setPlainText('本次最新标题')
         if outcome=='preflight':
             monkeypatch.setattr(BrowserFill,'prepare',lambda *args: (_ for _ in ()).throw(ValueError('测试前置检查失败')))
+        p.browser.local_scenario = 'normal'
         p.browser.fill()
         assert all(e.isReadOnly() for e in p.copy.editors.values())
         assert not p.copy.random_button.isEnabled() and not p.copy.save_button.isEnabled()

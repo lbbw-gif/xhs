@@ -34,28 +34,36 @@ class ImageUpload:
             };
         }''', PREVIEWS)
 
-    def hashes(self, sources, deadline, checkpoint):
+    def hashes(self, sources, deadline, checkpoint, expected=None):
         # Start the async work without blocking Python on an unbounded fetch.
         # Only this readback job is aborted/removed; platform uploads are untouched.
         key = '__xhsImageHash_' + uuid4().hex
-        self.page.evaluate('''({key, sources}) => {
+        self.page.evaluate('''({key, sources, expected}) => {
             const job = {controller: new AbortController(), done: false};
             window[key] = job;
             (async () => {
                 try {
-                    job.hashes = [];
+                    job.hashes = []; job.contents = [];
                     for (const source of sources) {
                         if (job.controller.signal.aborted) return;
                         const response = await fetch(source, {signal: job.controller.signal});
                         if (!response.ok) throw new Error('image unavailable');
-                        const hash = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
-                        job.hashes.push(Array.from(new Uint8Array(hash))
-                            .map(v => v.toString(16).padStart(2, '0')).join(''));
+                        const buffer = await response.arrayBuffer();
+                        if (buffer.byteLength > 32 * 1024 * 1024) throw new Error('preview too large');
+                        const hash = await crypto.subtle.digest('SHA-256', buffer);
+                        const hex = Array.from(new Uint8Array(hash)).map(v => v.toString(16).padStart(2, '0')).join('');
+                        let content = null;
+                        if (expected && hex !== expected[job.hashes.length]) {
+                            const bytes = new Uint8Array(buffer); let binary = '';
+                            for (let i=0; i<bytes.length; i+=32768) binary += String.fromCharCode(...bytes.subarray(i,i+32768));
+                            content = btoa(binary);
+                        }
+                        job.hashes.push(hex); job.contents.push(content);
                     }
                 } catch (_) {job.failed = true;}
                 finally {job.done = true;}
             })();
-        }''', {'key': key, 'sources': sources})
+        }''', {'key': key, 'sources': sources, 'expected': expected})
         try:
             while True:
                 checkpoint()
@@ -63,14 +71,14 @@ class ImageUpload:
                     raise FillError('图片内容核对超时，请检查浏览器；已保留页面，未自动重传。')
                 result = self.page.evaluate('''key => {
                     const job = window[key];
-                    return job ? {done: job.done, failed: job.failed, hashes: job.done ? job.hashes : null} : null;
+                    return job ? {done: job.done, failed: job.failed, hashes: job.done ? job.hashes : null, contents: job.done ? job.contents : null} : null;
                 }''', key)
                 if not result or result.get('failed'):
                     raise FillError('无法读取图片内容，请检查浏览器；已保留页面，未自动重传。')
                 if result['done']:
                     if self.state()['sources'] != sources:
                         raise FillError('核对期间页面图片内容或顺序已变化，请检查浏览器。')
-                    return result['hashes']
+                    return (result['hashes'], result['contents']) if expected is not None else result['hashes']
                 self.page.wait_for_timeout(200)
         finally:
             try:
@@ -79,6 +87,19 @@ class ImageUpload:
                 }''', key)
             except Exception:
                 pass  # A closed/navigated document has already discarded the job.
+
+    def matches(self, files, deadline, checkpoint):
+        import base64
+        sources = self.state()['sources']
+        if len(sources) != len(files): return False
+        expected = [hashlib.sha256(f['buffer']).hexdigest() for f in files]
+        hashes, contents = self.hashes(sources, deadline, checkpoint, expected)
+        for index, (actual, wanted) in enumerate(zip(hashes, expected)):
+            if actual == wanted: continue
+            checkpoint()
+            if not contents[index] or not identical_pixels(files[index]['buffer'], base64.b64decode(contents[index])):
+                return False
+        return self.state()['sources'] == sources
 
     def upload(self, files, *, timeout=None, quiet=.6):
         # Buffer lists have a 50 MiB aggregate limit in Playwright. Production
@@ -191,10 +212,25 @@ class ImageUpload:
                 stable_at = None
             previous = state
             self.page.wait_for_timeout(200)
-        hashes = self.hashes(state['sources'], deadline,
-                             lambda: self.guard(f'核对整组图片内容和顺序，共 {len(files)} 张'))
-        if hashes != expected:
+        if not self.matches(files, deadline, lambda: self.guard(f'核对整组图片内容和顺序，共 {len(files)} 张')):
             raise FillError('图片内容或顺序不一致，请在浏览器检查；已保留页面，未自动重传。')
         self.guard(f'整组图片核对完成，共 {len(files)} 张')
         if self.state() != state:
             raise FillError('核对后页面图片状态已变化，请在浏览器检查。')
+
+
+def identical_pixels(original, preview):
+    """Allow metadata-only changes; never accept perceptual/approximate similarity."""
+    from io import BytesIO
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(BytesIO(original)) as left, Image.open(BytesIO(preview)) as right:
+            if left.size != right.size or left.info.get('icc_profile', b'') != right.info.get('icc_profile', b''):
+                return False
+            if getattr(left, 'n_frames', 1) != 1 or getattr(right, 'n_frames', 1) != 1:
+                return False
+            a = ImageOps.exif_transpose(left).convert('RGBA')
+            b = ImageOps.exif_transpose(right).convert('RGBA')
+            return a.size == b.size and a.tobytes() == b.tobytes()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False

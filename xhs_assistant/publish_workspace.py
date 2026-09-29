@@ -1,0 +1,46 @@
+"""Publish workspace: real local task data, explicit account connection and execution results."""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QPlainTextEdit
+
+
+class PublishWorkspace(QWidget):
+    def __init__(self, production):
+        super().__init__(); self.production = production; self.loaded_root = production.host.service.root
+        layout = QVBoxLayout(self);layout.setContentsMargins(20,20,20,20);layout.setSpacing(16)
+        hint = QLabel()
+        hint.setTextFormat(Qt.PlainText);hint.setWordWrap(True);layout.addWidget(hint);self.hint=hint
+        self.task = QLabel();self.task.setTextFormat(Qt.PlainText);self.task.setWordWrap(True);layout.addWidget(self.task)
+        row=QHBoxLayout();layout.addLayout(row)
+        back=QPushButton('返回任务编排');back.clicked.connect(lambda:production.host.navigate('任务编排'))
+        row.addWidget(back);row.addStretch()
+        panel=production.browser;panel.setParent(self);layout.addWidget(panel);panel.show()
+        self.result_title = QLabel('填写结果');self.result_title.setWordWrap(True);layout.addWidget(self.result_title)
+        self.preview = QPlainTextEdit();self.preview.setReadOnly(True)
+        self.preview.setPlaceholderText('运行后在这里查看填写结果；图片、文案和商品请在浏览器核对，详细过程见填写记录。')
+        layout.addWidget(self.preview,1)
+        self.refresh()
+
+    def showEvent(self, event):
+        self.refresh();super().showEvent(event)
+
+    def refresh(self):
+        p=self.production;panel=p.browser
+        if self.loaded_root != p.host.service.root and not panel.running:
+            self.loaded_root = p.host.service.root
+            panel.active_key = panel.last_key = panel.current_adapter = panel.bound_account = None
+            panel.last_preview = ''
+            panel.status.setText('已切换资料目录，请选择任务并重新连接 4 号窗口。')
+        real=panel.real_mode
+        account = panel.bound_account
+        account_text = ('当前账号：' + account['account_name']) if account else '尚未连接账号，请先到账号连接页连接 4 号窗口。'
+        self.hint.setText((account_text + '\n仅填写到 4 号窗口，停在发布前；页面已有内容时停止。') if real else
+                          '本地模拟填写 · 不连接平台，不发布内容。\n沿用任务的成品图片、标题、正文和商品信息，检查填写步骤及失败处理。')
+        if panel.running:
+            self.task.setText(f'正在执行：{panel.active_key or "账号读取"}\n切换页面不会重启流程；可在底部随时停止。')
+        elif p.detail:
+            key=p.detail['draft']['id']
+            self.task.setText(f'当前任务：{key}\n开始前会保存文案，检查本次清单、成品图片和商品 ID。')
+        else:self.task.setText('尚未选择任务，请先返回任务编排。')
+        panel.start.setEnabled(not panel.running and bool(p.detail) and p.host.future is None and (not real or bool(panel.bound_account)))
+        self.result_title.setText(('填写结果' if real else '模拟结果') + (f' · 任务 {panel.last_key}' if panel.last_key else ''))
+        if self.preview.toPlainText() != panel.last_preview:self.preview.setPlainText(panel.last_preview)

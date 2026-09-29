@@ -77,6 +77,7 @@ HTML = '''<!doctype html><meta charset="utf-8"><title>拼音组合输入原型</
 
 
 def run(endpoint: str, output: Path, text: str, delay_ms: int = 100):
+    raise RuntimeError('真实浏览器探测已停用。请改用自行创建临时浏览器的隔离测试。')
     from playwright.sync_api import sync_playwright
     from PIL import Image
     from io import BytesIO

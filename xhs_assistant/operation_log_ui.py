@@ -42,7 +42,7 @@ class OperationLogWidget(QWidget):
         self.more=QPushButton('加载更早记录');self.more.clicked.connect(lambda:self.refresh(more=True));actions.addWidget(self.more)
         refresh=QPushButton('刷新');refresh.clicked.connect(lambda:self.refresh());actions.addWidget(refresh)
         copy=QPushButton('复制选中记录');copy.clicked.connect(self.copy_selected);actions.addWidget(copy)
-        export=QPushButton('导出已加载记录');export.clicked.connect(self.export);actions.addWidget(export)
+        export=QPushButton('导出已加载记录');export.clicked.connect(self.export);actions.addWidget(export);actions.addStretch()
         self.status=QLabel();self.status.setWordWrap(True);layout.addWidget(self.status)
         self.table.itemSelectionChanged.connect(self.show_detail)
         self.source.currentIndexChanged.connect(self.changed);self.level.currentIndexChanged.connect(self.changed)

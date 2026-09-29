@@ -4,11 +4,11 @@ from queue import SimpleQueue, Empty
 from threading import Event
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QDialog,
-    QLineEdit, QComboBox, QFormLayout, QPushButton, QPlainTextEdit)
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel,
+    QPushButton)
 
 from .browser_fill import BrowserFill, BrowserSettings, FillError
-from .integrations.bitbrowser import BitBrowser
+from .development_safety import BLOCKED_REASON
 
 
 class BrowserPanel(QWidget):
@@ -16,14 +16,22 @@ class BrowserPanel(QWidget):
         super().__init__(); self.production = production
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='browser-fill')
         self.future = None; self.stop = Event(); self.events = SimpleQueue(); self.callback = None
-        row = QHBoxLayout(self); row.setContentsMargins(0,0,0,0)
-        self.configure = QPushButton('发布账号'); self.configure.clicked.connect(self.settings); row.addWidget(self.configure)
-        self.start = QPushButton('填写当前任务'); self.start.clicked.connect(self.fill); row.addWidget(self.start)
+        box = QVBoxLayout(self); box.setContentsMargins(0,0,0,0); box.setSpacing(12)
+        self.bound_account = None
+        # Explicit injection for offline tests only; no simulation controls in the GUI.
+        self.local_scenario = None
+        row = QHBoxLayout();row.setSpacing(12);box.addLayout(row)
+        self.active_key = None; self.last_key = None; self.last_preview = ''; self.current_adapter = None
+        self.configure = QPushButton('账号连接'); self.configure.clicked.connect(self.settings); row.addWidget(self.configure)
+        self.start = QPushButton('填写到 4 号窗口'); self.start.clicked.connect(self.fill); row.addWidget(self.start)
         self.cancel = QPushButton('停止填写'); self.cancel.setEnabled(False)
         self.cancel.clicked.connect(self.request_stop); row.addWidget(self.cancel)
         self.history_button = QPushButton('查看日志'); self.history_button.clicked.connect(self.history); row.addWidget(self.history_button)
-        self.status = QLabel('单篇填写到提交前；不会发布'); self.status.setWordWrap(True)
-        self.status.setTextFormat(Qt.PlainText); row.addWidget(self.status,1)
+        self.status = QLabel(BLOCKED_REASON); self.status.setWordWrap(True)
+        self.start.setToolTip('请先连接 4 号窗口；只填写，停在发布前。')
+        self.start.setEnabled(False)
+        self.status.setText('请先选择任务，并到账号连接页连接 4 号窗口。')
+        self.status.setTextFormat(Qt.PlainText); row.addStretch(); box.addWidget(self.status)
         self.timer = QTimer(self); self.timer.setInterval(100); self.timer.timeout.connect(self.poll)
 
     @property
@@ -33,89 +41,93 @@ class BrowserPanel(QWidget):
     def library(self): return self.production.host.service
 
     def adapter(self):
-        from .integrations.xhs_page import XhsAdapter
-        return XhsAdapter()
+        return self.current_adapter
 
     def launch(self, work, callback):
         if self.running: return False
         self.stop.clear(); self.callback = callback
         self.configure.setEnabled(False); self.start.setEnabled(False); self.cancel.setEnabled(True)
-        self.status.setText('正在连接浏览器…'); self.future = self.pool.submit(work); self.timer.start()
+        self.status.setText('4 号窗口 · 准备检查' if self.real_mode else '本地模拟 · 准备检查'); self.future = self.pool.submit(work); self.timer.start(); self.notify_workspace()
         return True
 
     def poll(self):
         try:
             while True: self.status.setText(self.events.get_nowait())
         except Empty: pass
+        self.notify_workspace()
         if self.future is None or not self.future.done(): return
         future = self.future; callback = self.callback; self.future = None; self.callback = None
-        self.timer.stop(); self.configure.setEnabled(True); self.start.setEnabled(True); self.cancel.setEnabled(False)
+        self.timer.stop(); self.configure.setEnabled(True); self.cancel.setEnabled(False)
+        self.start.setEnabled(not self.real_mode or bool(self.bound_account))
         try: callback(future.result())
         except FillError as exc:
             self.status.setText(str(exc))
         except Exception:
-            self.status.setText('连接或读取未完成，请检查比特浏览器本地 API、所选窗口及登录状态。')
+            self.status.setText('操作未完成，请查看记录并检查连接或任务素材；未自动重试。')
         finally:
             self.production.copy.lock_for_fill(None)
+            if hasattr(self.current_adapter, 'preview'):
+                self.last_preview = self.current_adapter.preview()
+            elif self.active_key:
+                self.last_preview = '【4 号窗口 · 未发布】\n' + self.status.text() + '\n请在浏览器核对已填写内容；详细过程见填写记录。'
+            self.active_key = None
+            self.notify_workspace()
 
     def request_stop(self):
-        self.stop.set(); self.status.setText('正在停止；当前浏览器操作返回后停止，不继续下一步。')
+        self.stop.set(); self.cancel.setEnabled(False); self.status.setText('正在停止填写，不继续下一步。'); self.notify_workspace()
+
+    @property
+    def real_mode(self): return self.local_scenario is None
 
     def settings(self):
+        self.production.host.navigate('账号连接')
+
+    def connect_window4(self):
         if self.running: return
-        store = BrowserSettings(self.library.root); value = store.load()
-        dialog = QDialog(self); dialog.setWindowTitle('单账号连接'); dialog.resize(580,300)
-        layout = QVBoxLayout(dialog); form = QFormLayout(); layout.addLayout(form)
-        base = QLineEdit(value['base_url']); profiles = QComboBox(); profiles.setMinimumWidth(220)
-        form.addRow('本地 API',base); form.addRow('比特窗口',profiles)
-        info = QLabel('读取环境后选择一个窗口，连接并核对实际账号。'); info.setWordWrap(True); info.setTextFormat(Qt.PlainText); layout.addWidget(info)
-        buttons = QHBoxLayout(); layout.addLayout(buttons)
-        load = QPushButton('读取环境'); connect = QPushButton('连接并读取账号'); save = QPushButton('确认此账号并保存')
-        for b in (load,connect,save): buttons.addWidget(b)
-        save.setEnabled(False); bound = {}
-        def invalidate(*_): bound.clear(); save.setEnabled(False)
-        base.textChanged.connect(invalidate); profiles.currentIndexChanged.connect(invalidate)
-        def load_profiles():
-            api = base.text().strip()
-            def finish(items):
-                if base.text().strip()!=api: return
-                profiles.clear()
-                for item in items: profiles.addItem(f"{item['seq']} 号窗口",item)
-                for i in range(profiles.count()):
-                    if profiles.itemData(i)['id']==value['profile_id']:profiles.setCurrentIndex(i);break
-                info.setText('请选择目标窗口，再连接读取账号。')
-            self.launch(lambda: BitBrowser(api).profiles(),finish)
-        def inspect():
-            selected=profiles.currentData()
-            if not selected:info.setText('请先读取并选择环境。');return
-            api=base.text().strip(); profile=dict(selected)
-            def finish(account):
-                if base.text().strip()!=api or profiles.currentData()!=profile:return
-                bound.update(base_url=api,profile_id=profile['id'],sequence=profile['seq'],**account)
-                info.setText(f"当前账号：{account['account_name']}\n账号标识：{account['account_id']}\n确认无误后保存。")
-                save.setEnabled(True); self.status.setText('账号已读取，等待保存。')
-            self.launch(lambda:self.adapter().account(api,profile['id']),finish)
-        def commit():
-            try:store.save(bound)
-            except ValueError as exc:info.setText(str(exc));return
-            self.status.setText(f"已绑定 {bound['sequence']} 号窗口 · {bound['account_name']}");dialog.accept()
-        load.clicked.connect(load_profiles); connect.clicked.connect(inspect); save.clicked.connect(commit)
-        # A callback must not access deleted controls after the user closes this dialog.
-        dialog.finished.connect(lambda _: setattr(self,'callback',lambda result: None) if self.running else None)
-        dialog.exec()
+        from .integrations.window4 import Window4Adapter
+        self.local_scenario = None
+        self.bound_account = None
+        def finish(account):
+            if self.stop.is_set():
+                self.status.setText('已停止账号读取，本次未绑定。');return
+            self.bound_account = account
+            self.status.setText('已连接 4 号窗口 · ' + account['account_name'])
+        self.launch(lambda:Window4Adapter().bind(), finish)
+
+    def notify_workspace(self):
+        host = self.production.host
+        if hasattr(host, 'publish_workspace'): host.publish_workspace.refresh()
+        if hasattr(host, 'update_browser_footer'): host.update_browser_footer()
+        if hasattr(host, 'refresh_account_panel'): host.refresh_account_panel()
 
     def fill(self):
+        if self.running: return
+        from .local_fill import LocalFillAdapter, SIMULATED_ACCOUNT
+        from .integrations.window4 import Window4Adapter
+        if self.real_mode and not self.bound_account:
+            self.status.setText('请先到账号连接页读取 4 号窗口账号。');return
+        self.current_adapter = Window4Adapter() if self.real_mode else LocalFillAdapter(self.stop, self.local_scenario)
+        from .integrations.xhs_page import XhsAdapter
+        if type(self.adapter()) is XhsAdapter:
+            self.status.setText(BLOCKED_REASON)
+            return
         p=self.production
-        if self.running or p.host.future is not None or not p.detail or not p.flush_copy():return
+        if p.host.future is not None or not p.detail:
+            self.status.setText('请先在任务编排选择任务，等待资料加载完成。'); return
+        if not p.flush_copy(): return
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
-        account=BrowserSettings(library.root).load();service=BrowserFill(library)
+        adapter = self.adapter()
+        account = (dict(self.bound_account) if self.real_mode else
+                   (dict(SIMULATED_ACCOUNT) if isinstance(adapter, LocalFillAdapter) else BrowserSettings(library.root).load()))
+        service=BrowserFill(library)
+        self.active_key = key; self.last_key = key; self.last_preview = ''
         def work():
             try:attempt=service.prepare(track,key,account)
             except ValueError as exc:
                 from .operation_log import OperationLog
-                OperationLog(library.db).record('浏览器填写','未开始',str(exc),key,'错误').result()
+                OperationLog(library.db).record('浏览器填写','未开始',('【4 号窗口】' if account.get('sequence')==4 else '【本地模拟】')+str(exc),key,'错误').result()
                 return str(exc)
-            return service.run(attempt,self.adapter(),self.stop,self.events.put)
+            return service.run(attempt,adapter,self.stop,self.events.put)
         p.copy.lock_for_fill(key)
         try:
             if not self.launch(work,lambda message:self.status.setText(message)):
@@ -126,11 +138,12 @@ class BrowserPanel(QWidget):
 
     def history(self):
         p=self.production
-        if not p.detail:return
+        key = self.active_key or self.last_key or (p.detail['draft']['id'] if p.detail else None)
+        if not key:return
         log=p.host.operation_log
-        p.host.tabs.setCurrentWidget(log)
+        p.host.navigate('填写记录')
         log.source.setCurrentText('浏览器填写')
-        log.task.setText(p.detail['draft']['id']);log.changed()
+        log.task.setText(key);log.changed()
 
     def shutdown(self):
         self.stop.set();self.pool.shutdown(wait=True);self.timer.stop()

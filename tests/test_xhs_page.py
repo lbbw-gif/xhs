@@ -9,6 +9,7 @@ from test_image_processing import scene
 from PIL import Image
 from xhs_assistant.integrations.xhs_page import XhsPage, PUBLISH, read_account
 from xhs_assistant.browser_fill import FillError
+from offline_browser import OfflineBrowser, launch_offline, serve_document
 
 HTML = '''<meta charset="utf-8"><div class="user-info"><span class="name-box">测试账号</span></div>
 <div class="others description-text"><div>小红书账号: account-1</div></div>
@@ -34,20 +35,24 @@ save.onclick=()=>{goods.style.display='none';selected.innerHTML='<div class="dra
 
 
 @pytest.fixture(scope='module')
-def chromium():
+def chromium(offline_test_boundary):
+    import socket
     from playwright.sync_api import sync_playwright
     executable=Path(os.environ.get('PROGRAMFILES','C:/Program Files'))/'Google/Chrome/Application/chrome.exe'
-    if not executable.exists(): pytest.skip('Local Chrome required for isolated DOM tests')
-    with sync_playwright() as pw:
-        browser=pw.chromium.launch(executable_path=str(executable),headless=True)
-        yield browser
-        browser.close()
+    if not executable.exists(): pytest.fail('Local Chrome required for isolated DOM tests')
+    with socket.socket() as proxy_guard, sync_playwright() as pw:
+        proxy_guard.bind(('127.0.0.1', 0))
+        browser = launch_offline(pw, offline_test_boundary, executable, proxy_guard.getsockname()[1])
+        try:
+            yield OfflineBrowser(browser)
+        finally:
+            browser.close()
 
 
 @pytest.fixture
 def page(chromium):
     context=chromium.new_context()
-    context.route('**/*',lambda route:route.fulfill(content_type='text/html',body=HTML))
+    serve_document(context, HTML)
     p=context.new_page();p.goto(PUBLISH);p.set_default_timeout(1000)
     yield p
     context.close()
@@ -362,7 +367,7 @@ def test_full_service_fill_and_log_on_isolated_dom(chromium, scene, monkeypatch)
     service,attempt=ready(scene)
     context=chromium.new_context()
     # Fixture starts with an empty editor; no user's logged-in profile is used.
-    context.route('**/*',lambda route:route.fulfill(content_type='text/html',body=HTML.replace('exact-id','1')))
+    serve_document(context, HTML.replace('exact-id','1'))
     page=context.new_page();page.goto(PUBLISH)
     home=context.new_page();home.goto('https://creator.xiaohongshu.com/new/home')
     class Adapter:

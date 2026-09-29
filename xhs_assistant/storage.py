@@ -131,7 +131,18 @@ class Runtime:
         self.lock = QLockFile(str(self.root / ".instance.lock"))
         self.lock.setStaleLockTime(0)
         if not self.lock.tryLock(0):
-            raise RuntimeError("此数据目录已被另一个助手占用，或目录无法写入。请检查后重试。")
+            error = self.lock.error()
+            if error == QLockFile.LockError.LockFailedError:
+                pid, hostname, application = self.lock.getLockInfo()
+                owner = f"锁记录进程：{pid}（{application}，{hostname}）\n" if pid > 0 else "暂时无法读取占用进程信息。\n"
+                raise RuntimeError(
+                    "此数据目录已被另一个助手实例锁定。\n" + owner +
+                    f"数据目录：{self.root}\n"
+                    "请先正常关闭已打开的助手窗口，再重新启动。源码启动的进程可能显示为 pythonw.exe。\n"
+                    "若仍无法启动，请提供上述进程信息；不要删除锁文件或批量结束 Python 进程。")
+            if error == QLockFile.LockError.PermissionError:
+                raise RuntimeError(f"无法在数据目录创建锁文件，请检查目录写入权限或安全软件限制。\n数据目录：{self.root}")
+            raise RuntimeError(f"无法锁定数据目录（{error.name}），请检查磁盘及目录状态。\n数据目录：{self.root}")
         self.db: Database | None = None
         self.logger = logging.getLogger("xhs." + str(self.root))
         self.handler = None

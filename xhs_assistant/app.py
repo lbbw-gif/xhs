@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFrame, QLabel, QMainWindow,
-                               QMessageBox, QPushButton, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QVBoxLayout, QWidget, QSizePolicy)
 
 from . import __version__
 from .storage import Runtime, data_root, write_json
@@ -17,22 +17,15 @@ class MainWindow(QMainWindow):
     def __init__(self, runtime):
         super().__init__()
         from .library_ui import LibraryWidget
-        self.setWindowTitle(f"小红书助手 · 图文编排版 {__version__}")
-        self.resize(1180, 800)
-        self.setMinimumSize(940, 760)
+        self.setWindowTitle(f"小红书助手 {__version__}")
+        self.resize(1440, 900)
+        self.setMinimumSize(1180, 800)
         self.library = LibraryWidget(runtime)
         self.setCentralWidget(self.library)
-        self.setStyleSheet("""
-            QMainWindow { background: #f6f7f9; }
-            QWidget { font-family: 'Microsoft YaHei UI'; font-size: 14px; color: #253449; }
-            QPushButton { padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 5px; background: white; }
-            QPushButton:hover { background: #e8f0fa; }
-            QPushButton:disabled { color: #94a3b8; }
-            QLineEdit,QComboBox { padding: 6px; }
-            QListWidget,QPlainTextEdit { background: white; border: 1px solid #dce2e9; }
-            QTabBar::tab { padding: 12px 25px; }
-            QTabBar::tab:selected { background: #dceafd; }
-        """)
+        from .navigation_ui import STYLE
+        self.setStyleSheet(STYLE)
+        for button in self.findChildren(QPushButton):
+            button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.last_health = runtime.db.health().result()
 
     def closeEvent(self, event):
@@ -54,7 +47,7 @@ class MainWindow(QMainWindow):
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="小红书助手 资料库")
-    parser.add_argument("--data-dir", type=Path, help="独立数据目录，默认程序旁 data")
+    parser.add_argument("--data-dir", type=Path, help="独立测试数据目录，默认 artifacts/gui-development/data")
     parser.add_argument("--self-test", type=Path, help="仅在全新目录内执行隔离启动检查")
     args = parser.parse_args(argv)
     if args.self_test and args.data_dir:
@@ -68,10 +61,9 @@ def main(argv=None) -> int:
     try:
         selected = args.data_dir
         if not args.self_test and selected is None:
-            import json
             from .storage import program_dir
-            settings = program_dir() / 'settings.json'
-            if settings.exists(): selected = Path(json.loads(settings.read_text(encoding='utf-8'))['data_dir'])
+            # Source/development runs never discover the user's production settings.
+            selected = program_dir() / 'artifacts' / 'gui-development' / 'data'
         root = data_root(args.self_test / "data" if args.self_test else selected)
         runtime = Runtime(root)
         window = MainWindow(runtime)
