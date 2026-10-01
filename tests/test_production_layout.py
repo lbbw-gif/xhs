@@ -47,8 +47,8 @@ def test_responsive_candidate_and_global_stop(tmp_path):
         candidate=p.copy.candidate_editors['title']
         original=p.copy.editors['title'].toPlainText()
         w.resize(1180,800);APP.processEvents();APP.processEvents()
-        assert p.upper.orientation()==Qt.Horizontal and candidate.isVisible()
-        assert not p.content_flow.copy_preview.isVisible()
+        assert p.upper.orientation()==Qt.Vertical and candidate.isVisible()
+        assert p.content_flow.copy_preview.isVisible()
         assert p.copy.editors['title'].toPlainText()==original
         p.editor_scroll.ensureWidgetVisible(p.copy.save_button);APP.processEvents()
         point=p.copy.save_button.mapTo(p.editor_scroll.viewport(),p.copy.save_button.rect().center())

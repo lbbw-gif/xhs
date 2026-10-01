@@ -63,19 +63,29 @@ class ContentWorkspace:
         ui.copy.candidate_editors['title'].setMinimumHeight(48);ui.copy.candidate_editors['title'].setMaximumHeight(48)
         ui.upper.setMinimumHeight(470)
         ui.editor_scroll.setMinimumWidth(420)
-        self.copy_preview = QFrame(); self.copy_preview.setObjectName('flowPreview')
-        pv = QVBoxLayout(self.copy_preview); pv.setContentsMargins(18, 18, 18, 18)
+        self.copy_preview = QScrollArea(); self.copy_preview.setObjectName('flowPreview')
+        self.copy_preview.setWidgetResizable(True); self.copy_preview.setFrameShape(QFrame.NoFrame)
+        preview_content = QWidget(); self.copy_preview.setWidget(preview_content)
+        pv = QVBoxLayout(preview_content); pv.setContentsMargins(16, 16, 16, 16)
+        pv.setAlignment(Qt.AlignTop)
         pv.addWidget(label('笔记预览'))
         from .production_ui import ImagePreview
-        self.preview_image = ImagePreview(); self.preview_image.setMinimumHeight(220)
-        pv.addWidget(self.preview_image, 1)
+        self.preview_image = ImagePreview(); self.preview_image.setFixedHeight(230)
+        self.preview_image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        pv.addWidget(self.preview_image)
         self.preview_title = label(); self.preview_title.setObjectName('sectionHeading'); pv.addWidget(self.preview_title)
-        self.preview_body = label(); self.preview_body.setMaximumHeight(140); pv.addWidget(self.preview_body)
-        self.preview_topics = label(); pv.addWidget(self.preview_topics)
+        self.preview_body = label(); pv.addWidget(self.preview_body)
+        self.preview_topics = label(); self.preview_topics.setStyleSheet('color: #2578a0;'); pv.addWidget(self.preview_topics)
+        for text in (self.preview_title, self.preview_body, self.preview_topics):
+            text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
+            text.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.copy_preview.setMinimumWidth(210); self.copy_preview.setMaximumWidth(320)
         ui.upper.addWidget(self.copy_preview); ui.upper.setSizes([740, 280])
         # Image editing and cleaning share the same selected image and version controls.
         self.images_page = QWidget(); iv = QVBoxLayout(self.images_page); iv.setContentsMargins(0, 0, 0, 0)
+        self.image_manager = QPushButton('图片管理 · 导入 / 排序 / 版本恢复')
+        self.image_manager.setCheckable(True); header.addWidget(self.image_manager)
+        self.image_manager.toggled.connect(lambda shown: ui.image_scroll.setVisible(shown and self.index == 1))
         self.image_split = QSplitter(Qt.Horizontal); self.image_split.setChildrenCollapsible(False)
         iv.addWidget(self.image_split)
         ui.image_scroll.setMinimumWidth(360); self.image_split.addWidget(ui.image_scroll)
@@ -138,7 +148,7 @@ class ContentWorkspace:
             self.clean_layout.addWidget(ui.image_scroll, 1)
         else:
             self.image_split.insertWidget(0, ui.image_scroll)
-        ui.image_scroll.show()
+        ui.image_scroll.setVisible(index == 2 or (index == 1 and self.image_manager.isChecked()))
         ui.single_processing.setVisible(index == 2)
         ui.processing.setVisible(index == 2)
         self.refresh()
@@ -167,6 +177,7 @@ class ContentWorkspace:
             ui.workspaces.setCurrentIndex(4 if batch else self.index)
             self.primary.setVisible(not batch)
             self.history_button.setVisible(not batch and self.index == 0)
+            self.image_manager.setVisible(not batch and self.index == 1)
             ui.resample_button.setVisible(not batch and self.index in (0, 1))
             if batch:
                 self.heading.setText('批量工作区')
@@ -217,7 +228,9 @@ class ContentWorkspace:
                 self.message.setText(messages[self.index] if detail else '选择商品并新建笔记，或选择左侧已有笔记。')
             if detail:
                 values = ui.copy.values()
-                self.preview_title.setText(values['title']); self.preview_body.setText(values['body']); self.preview_topics.setText(values['topics'])
+                from .topics import parse_topics
+                self.preview_title.setText(values['title']); self.preview_body.setText(values['body'])
+                self.preview_topics.setText('  '.join('#'+topic for topic in parse_topics(values['topics'])) or '暂无话题')
                 slots = ui.active_slots()
                 self.preview_image.display(slots[0]['path'] if slots else None)
                 if self.index == 3 and not batch:
@@ -232,9 +245,14 @@ class ContentWorkspace:
     def adapt(self):
         ui = self.ui
         narrow = ui.editor_scroll.viewport().width() < 850
-        self.copy_preview.setVisible(not narrow)
-        ui.upper.setOrientation(Qt.Horizontal)
-        ui.upper.setMinimumHeight(470)
+        self.copy_preview.setVisible(True)
+        orientation = Qt.Vertical if narrow else Qt.Horizontal
+        changed = ui.upper.orientation() != orientation
+        ui.upper.setOrientation(orientation)
+        self.copy_preview.setMaximumWidth(16777215 if narrow else 340)
+        self.copy_preview.setMinimumHeight(360 if narrow else 0)
+        ui.upper.setMinimumHeight(810 if narrow else 470)
+        if changed: ui.upper.setSizes([440, 360] if narrow else [740, 320])
         ui.copy.setMinimumHeight(430)
         ui.image_scroll.setMinimumHeight(0)
         self.progress_label.setVisible(ui.width() >= 1050)

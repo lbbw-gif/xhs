@@ -19,6 +19,7 @@ class TopicEditor(QWidget):
         super().__init__(parent)
         self.allow_add=allow_add;self.inline_add=inline_add and allow_add;self.suggestions=[]
         self.names=[]; self.value=''; self.readonly=False; self.expanded=False; self.placeholder='暂无话题'
+        self.diff_topics = set(); self.diff_color = ''
         layout=QVBoxLayout(self); layout.setContentsMargins(4,4,4,4); layout.setSpacing(4)
         self.chips=QWidget(); self.buttons=[];layout.addWidget(self.chips)
         self.hint=QLabel(self.placeholder); layout.addWidget(self.hint)
@@ -40,6 +41,9 @@ class TopicEditor(QWidget):
         self.suggestion_model.setStringList(self.suggestions)
 
     def toPlainText(self): return self.value
+    def set_diff_topics(self, names, color):
+        if self.diff_topics == names and self.diff_color == color: return
+        self.diff_topics = set(names); self.diff_color = color; self.rebuild()
     def setPlainText(self, text):
         names=parse_topics(text)
         if text==self.value: return
@@ -78,6 +82,9 @@ class TopicEditor(QWidget):
             chip=QPushButton(label+(' ×' if not self.readonly else ''),self.chips)
             chip.setToolTip(name); chip.setAccessibleName(('移除话题 ' if not self.readonly else '话题 ')+name)
             chip.setStyleSheet('QPushButton {background:#eaf1fd;color:#245dc1;border:1px solid #ceddf5;border-radius:12px;padding:4px 8px;}')
+            if name in self.diff_topics:
+                chip.setStyleSheet('QPushButton {background:'+self.diff_color+';color:#253332;border:1px solid #b8c4bb;border-radius:12px;padding:4px 8px;}')
+                chip.setToolTip(name+' · 对比中新增或移除的话题')
             chip.setFixedWidth(w)
             if self.readonly: chip.setFocusPolicy(Qt.NoFocus)
             else: chip.clicked.connect(lambda checked=False,n=name:self.remove(n))

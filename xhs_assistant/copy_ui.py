@@ -13,6 +13,7 @@ from .ai_settings import AISettings
 from .copywriting import Copywriting, FIELDS, LABELS
 from .library_ui import Gallery, button
 from .production import Production
+from .copy_diff import paint_pair, LEGEND
 
 
 class CompareDialog(QDialog):
@@ -30,6 +31,9 @@ class CompareDialog(QDialog):
                 if field != 'body': editor.setMaximumHeight(110)
                 grid.addWidget(editor, row, col)
         grid.setRowStretch(2, 1)
+        for field in FIELDS:
+            paint_pair(self.columns[0][field], self.columns[1][field], field in result)
+        legend = QLabel(LEGEND); legend.setWordWrap(True); layout.addWidget(legend)
         if hint:
             message = QLabel(hint); message.setWordWrap(True); layout.addWidget(message)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel if accept_label else QDialogButtonBox.Close)
@@ -177,6 +181,9 @@ class CopyWorkbench(QDialog):
         button('查看原文', self.view_sources, source_row)
         if embedded:source_row.addStretch()
         self.sources = QLabel(); self.sources.setWordWrap(True); tv.addWidget(self.sources)
+        self.diff_values = {}
+        self.diff_legend = QLabel(LEGEND); self.diff_legend.setWordWrap(True)
+        self.diff_legend.hide(); tv.addWidget(self.diff_legend)
         self.editors = {}; self.fields = {}; self.candidate_editors = {}
         if embedded:
             self.sources.hide()
@@ -266,6 +273,7 @@ class CopyWorkbench(QDialog):
 
     def changed(self):
         if self.loading or not self.key: return
+        if self.embedded: self.paint_candidate_diff()
         self.dirty = True; self.save_status.setText('有修改，正在等待自动保存…'); self.autosave.start()
 
     def flush(self):
@@ -460,6 +468,8 @@ class CopyWorkbench(QDialog):
 
     def hide_candidate(self):
         if not self.embedded: return
+        self.diff_values = {}; self.diff_legend.hide()
+        for f in FIELDS: paint_pair(self.editors[f], self.candidate_editors[f], False)
         self.random_candidate = None; self.candidate_title.hide()
         self.text_grid.setColumnStretch(2, 0)
         for editor in self.candidate_editors.values(): editor.hide()
@@ -468,14 +478,20 @@ class CopyWorkbench(QDialog):
         self.candidate_toggle.setText('查看候选')
 
     def show_candidate(self, values, title, adoptable):
+        self.diff_values = dict(values); self.diff_legend.show()
         self.candidate_title.setText(title); self.candidate_title.show()
         self.text_grid.setColumnStretch(2, 1)
         self.candidate_toggle.setText('收起候选')
         for f, editor in self.candidate_editors.items():
             editor.setPlainText(values.get(f, '')); editor.setPlaceholderText(LABELS[f]+'：本次不变'); editor.show()
+        self.paint_candidate_diff()
         self.adopt_button.setText('采用'+'、'.join(LABELS[f] for f in FIELDS if f in values))
         self.candidate_adoptable = adoptable
         self.adopt_button.setEnabled(adoptable and not self.fill_locked)
+
+    def paint_candidate_diff(self):
+        for f in FIELDS:
+            paint_pair(self.editors[f], self.candidate_editors[f], f in self.diff_values)
 
     def show_job_candidate(self, *args):
         if not self.embedded: return
