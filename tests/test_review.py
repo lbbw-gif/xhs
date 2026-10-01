@@ -18,6 +18,18 @@ def ready(scene):
     return Review(lib), track, key
 
 
+def test_delete_completed_task_with_review_and_image_history(scene):
+    review,track,key=ready(scene);_,lib,p,*_=scene
+    review.approve(track,key,review.preview(track,key)['snapshot'])
+    assert lib.query('SELECT * FROM image_jobs') and lib.query('SELECT * FROM reviews')
+    assets=lib.query('SELECT * FROM assets')
+    p.delete_tasks(track,[key])
+    for table in ('image_jobs','reviews','image_versions','image_slots'):
+        assert lib.query('SELECT * FROM '+table)==[]
+    assert lib.query('SELECT * FROM assets')==assets
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
 def test_requires_successful_adoption_and_complete_copy(scene):
     _, lib, p, processing, track, key, settings = scene
     review = Review(lib)
@@ -101,14 +113,16 @@ def test_schema5_upgrade_keeps_content_and_creates_backup(scene):
     root = lib.root; before = p.detail(track, key); runtime.close()
     c = sqlite3.connect(root/'xhs.sqlite3')
     for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
-    c.execute('DROP TABLE operation_events')
+    c.execute('DROP TABLE track_browser_bindings');c.execute('DROP TABLE operation_events')
+    for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
     c.execute('DROP TABLE browser_fill_attempts'); c.execute('DROP TABLE publication_queue'); c.execute('DROP TABLE publication_records'); c.execute('DROP TABLE reviews'); c.execute('PRAGMA user_version=5'); c.commit(); c.close()
     reopened = Runtime(root)
     try:
         service = Review(Library(reopened))
         assert service.history(track, key) == []
         assert service.preview(track, key)['snapshot']['image_revision'] == before['draft']['revision']
-        assert len(list((root/'backups').glob('before-v9-*.sqlite3'))) == 1
+        from xhs_assistant.schema import VERSION
+        assert len(list((root/'backups').glob(f'before-v{VERSION}-*.sqlite3'))) == 1
     finally: reopened.close()
 
 

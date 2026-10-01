@@ -29,6 +29,58 @@ def create(service, track, product, count=1):
     return service.create_plan(service.preview(track, product, 'spread', 5, count))
 
 
+def test_delete_tasks_cleans_plan_and_unlocks_product_preserving_files(setup):
+    lib,s,track,other,product,photos=setup
+    keys=create(s,track,product,2)
+    detail=s.detail(track,keys[0])
+    s.import_images(track,keys[0],detail['draft']['revision'],photos[:1])
+    from xhs_assistant.publication_plan import PublicationPlan
+    PublicationPlan(lib).add(track,keys)
+    assets=lib.query('SELECT * FROM assets');notes=lib.list_notes(track)
+    files={str(p):p.read_bytes() for p in lib.paths([a['id'] for a in assets])}
+    with pytest.raises(ValueError):s.delete_tasks(other,keys)
+    with pytest.raises(ValueError):s.delete_tasks(track,[keys[0],'missing'])
+    assert len(s.list_drafts(track))==2
+    assert s.delete_tasks(track,[keys[0]])==1
+    assert len(lib.query('SELECT * FROM plan_items'))==1
+    assert len(s.list_drafts(track))==1
+    assert s.delete_tasks(track,[keys[1]])==1
+    lib.delete_product(track,product)
+    for table in ('drafts','plan_items','production_plans','image_slots','image_versions',
+                  'copy_drafts','copy_history','draft_revisions','publication_queue'):
+        assert lib.query('SELECT * FROM '+table)==[]
+    assert lib.list_notes(track)==notes and lib.query('SELECT * FROM assets')==assets
+    from pathlib import Path
+    assert all(Path(p).read_bytes()==data for p,data in files.items())
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+@pytest.mark.parametrize('state',['succeeded','uncertain'])
+def test_delete_tasks_refuses_publication_and_rolls_back_batch(setup,state):
+    lib,s,track,_,product,_=setup;keys=create(s,track,product,2)
+    lib.db.submit(lambda c:c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
+                                    ('receipt',keys[1],state,'{}','now'))).result()
+    with pytest.raises(ValueError,match='已发布或发布结果待核实'):s.delete_tasks(track,keys)
+    assert len(s.list_drafts(track))==2
+
+
+@pytest.mark.parametrize('kind',['copy','browser','image'])
+def test_delete_tasks_refuses_active_jobs(setup,kind):
+    lib,s,track,_,product,_=setup;keys=create(s,track,product,2)
+    key=keys[1]
+    def seed(c):
+        if kind=='copy':
+            c.execute("INSERT INTO copy_jobs VALUES ('job',?,'{}','{}','running','','now','now')",(key,))
+        elif kind=='browser':
+            c.execute("INSERT INTO browser_fill_attempts VALUES ('job',?,'{}','running','','','{}','now','now')",(key,))
+        else:
+            slot=c.execute('SELECT id,source_asset_id FROM image_slots WHERE draft_id=? LIMIT 1',(key,)).fetchone()
+            c.execute("INSERT INTO image_jobs VALUES ('job',?,?,?,NULL,NULL,'queued','','{}','now','now')",(key,*slot))
+    lib.db.submit(seed).result()
+    with pytest.raises(ValueError,match='正在处理或填写'):s.delete_tasks(track,keys)
+    assert len(s.list_drafts(track))==2
+
+
 def test_unknown_baseline_zero_and_suggestions_are_distinct(setup):
     lib, s, track, _, product, _ = setup
     unknown = s.statistics(track, product, 5)
@@ -142,9 +194,10 @@ def test_m1_backup_restore_and_upgrade_preserve_original(setup, tmp_path):
     dbpath = tmp_path/'old.sqlite3'; dbpath.write_bytes(content['xhs.sqlite3'])
     c = sqlite3.connect(dbpath)
     for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
-    c.execute('DROP TABLE operation_events')
+    c.execute('DROP TABLE track_browser_bindings');c.execute('DROP TABLE operation_events')
     for table in ['browser_fill_attempts','publication_queue','publication_records','reviews','image_jobs','copy_jobs','copy_history','copy_drafts','copy_preferences','draft_revisions','image_versions','image_slots','drafts','plan_items','production_plans','publication_baselines']:
         c.execute('DROP TABLE '+table)
+    for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
     c.execute('PRAGMA user_version=2'); c.commit(); c.close()
     content['xhs.sqlite3'] = dbpath.read_bytes()
     manifest = json.loads(content['manifest.json']); manifest['schema'] = 2; manifest['files']['xhs.sqlite3'] = sha(dbpath)

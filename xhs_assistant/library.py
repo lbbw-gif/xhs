@@ -11,7 +11,7 @@ import sqlite3
 from contextlib import closing
 from zipfile import ZipFile, ZIP_DEFLATED
 from PIL import Image
-from .importers import ImageInput, preview_notes, preview_products, sha, zip_entries
+from .importers import ImageInput, preview_notes, preview_products, preview_product_workbook, sha, zip_entries
 from .storage import write_json, APP_ID, SCHEMA_VERSION
 
 
@@ -35,7 +35,56 @@ class Library:
 
     def overview(self):
         return {'shop':self.query('SELECT * FROM shops')[0],
-                'tracks':self.query('SELECT * FROM tracks ORDER BY name')}
+                'tracks':self.track_overview()}
+
+    def track_overview(self):
+        return self.query('''SELECT t.*,
+            (SELECT group_concat(sequence,'、') FROM
+                (SELECT sequence FROM track_browser_bindings b WHERE b.track_id=t.id ORDER BY sequence)) AS browser_sequence,
+            (SELECT count(*) FROM products p WHERE p.track_id=t.id) AS products,
+            (SELECT count(*) FROM notes n WHERE n.track_id=t.id) AS notes,
+            (SELECT count(*) FROM drafts d WHERE d.track_id=t.id) AS tasks
+            FROM tracks t ORDER BY t.name''')
+
+    def delete_track(self, track):
+        def delete(c):
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute('SELECT 1 FROM tracks WHERE id=?',(track,)).fetchone():
+                raise ValueError('赛道不存在，请刷新后重试。')
+            counts=[(label,c.execute(f'SELECT count(*) FROM {table} WHERE track_id=?',(track,)).fetchone()[0])
+                    for table,label in (('products','商品'),('notes','对标笔记'),('drafts','任务'))]
+            if any(count for _,count in counts):
+                raise ValueError('该赛道还有'+ '、'.join(f'{count} 条{label}' for label,count in counts if count)+
+                                 '，不能删除。请到内容制作删除不需要的任务，再到商品库、对标笔记清理资料。')
+            c.execute('DELETE FROM production_plans WHERE track_id=? AND NOT EXISTS '
+                      '(SELECT 1 FROM plan_items WHERE plan_id=production_plans.id)',(track,))
+            c.execute('DELETE FROM copy_preferences WHERE track_id=?',(track,))
+            c.execute('DELETE FROM track_browser_bindings WHERE track_id=?',(track,))
+            c.execute('DELETE FROM tracks WHERE id=?',(track,))
+        with self.lock:self.db.submit(delete).result()
+
+    def bind_track_browser(self, track, sequence):
+        if sequence is not None and (type(sequence) is not int or not 0<sequence<=2147483647):
+            raise ValueError('浏览器序号必须是正整数。')
+        self.bind_track_browsers(track, [] if sequence is None else [sequence])
+
+    def bind_track_browsers(self, track, sequences):
+        if any(type(v) is not int or not 0<v<=2147483647 for v in sequences) or len(sequences)>100:
+            raise ValueError('请输入最多 100 个正整数窗口序号。')
+        sequences=sorted(set(sequences))
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute('SELECT 1 FROM tracks WHERE id=?',(track,)).fetchone():raise ValueError('赛道不存在。')
+            c.execute('DELETE FROM track_browser_bindings WHERE track_id=?',(track,))
+            c.executemany('INSERT INTO track_browser_bindings VALUES (?,?)',[(track,v) for v in sequences])
+        self.db.submit(save).result()
+
+    def track_browser_sequences(self, track):
+        return [r['sequence'] for r in self.query('SELECT sequence FROM track_browser_bindings WHERE track_id=? ORDER BY sequence',(track,))]
+
+    def track_browser_sequence(self, track):
+        found=self.query('SELECT sequence FROM track_browser_bindings WHERE track_id=?',(track,))
+        return found[0]['sequence'] if found else None
 
     def save_shop(self, name):
         if not name.strip(): raise ValueError('请输入店铺名称。')
@@ -63,11 +112,56 @@ class Library:
     def list_products(self, track):
         return self.query('SELECT * FROM products WHERE track_id=? ORDER BY updated DESC,id',(track,))
 
+    def delete_product(self, track, product_id):
+        """Remove an unused local product, retaining all original/shared assets."""
+        def delete(c):
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute('SELECT 1 FROM products WHERE id=? AND track_id=?',
+                             (product_id, track)).fetchone():
+                raise ValueError('商品不存在或不属于当前赛道。')
+            for table, label in (('drafts', '制作任务'),):
+                count = c.execute(f'SELECT count(*) FROM {table} WHERE product_id=?',
+                                  (product_id,)).fetchone()[0]
+                if count:
+                    raise ValueError(f'该商品关联 {count} 条{label}，暂不能删除。请到内容制作选择此商品，将任务筛选设为“全部”并清空搜索后查看。')
+            plans=[r[0] for r in c.execute('SELECT plan_id FROM plan_items WHERE product_id=?',(product_id,))]
+            c.execute('DELETE FROM plan_items WHERE product_id=? AND NOT EXISTS '
+                      '(SELECT 1 FROM drafts WHERE item_id=plan_items.id)',(product_id,))
+            for plan in plans:
+                c.execute('DELETE FROM production_plans WHERE id=? AND NOT EXISTS '
+                          '(SELECT 1 FROM plan_items WHERE plan_id=?)',(plan,plan))
+            c.execute('DELETE FROM publication_baselines WHERE product_id=?', (product_id,))
+            c.execute('DELETE FROM products WHERE id=? AND track_id=?', (product_id, track))
+        with self.lock:
+            self.db.submit(delete).result()
+
     def list_notes(self, track):
         return self.query('''SELECT n.*,v.title,v.body,v.topics,v.images,v.warnings,v.created,
             (SELECT count(*) FROM note_versions z WHERE z.note_id=n.id) AS versions
             FROM notes n JOIN note_versions v ON v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id)
             WHERE n.track_id=? ORDER BY v.rowid DESC''',(track,))
+
+    def delete_notes(self, track, keys):
+        """Delete confirmed unused notes and all versions; never remove image files."""
+        keys=list(dict.fromkeys(keys))
+        if not keys:raise ValueError('请先勾选对标笔记。')
+        def delete(c):
+            c.execute('BEGIN IMMEDIATE')
+            for key in keys:
+                if not c.execute('SELECT 1 FROM notes WHERE id=? AND track_id=?',(key,track)).fetchone():
+                    raise ValueError('笔记不存在或不属于当前赛道，请刷新后重试。')
+                linked=c.execute('SELECT d.id FROM drafts d JOIN note_versions v ON v.id=d.source_version_id '
+                                 'WHERE v.note_id=?',(key,)).fetchall()
+                linked += c.execute('SELECT s.draft_id FROM draft_sources s JOIN note_versions v ON v.id=s.version_id WHERE v.note_id=?',(key,)).fetchall()
+                if linked:
+                    raise ValueError(f'所勾选笔记仍被 {len(linked)} 个任务引用（'+
+                                     '、'.join(r[0][:8] for r in linked[:5])+ '）。整批未删除。'
+                                     '请到内容制作将筛选设为“全部”、清空搜索，先处理这些任务；已发布或待核实任务的来源资料需保留。')
+            for key in keys:
+                c.execute('DELETE FROM note_versions WHERE note_id=?',(key,))
+                c.execute('DELETE FROM notes WHERE id=?',(key,))
+            return len(keys)
+        with self.lock:return self.db.submit(delete).result()
 
     def note_versions(self, note_id):
         return self.query('SELECT * FROM note_versions WHERE note_id=? ORDER BY rowid DESC',(note_id,))
@@ -137,7 +231,8 @@ class Library:
 
     def preview(self, track, kind, source, attachments=None):
         self.require_track(track)
-        items=preview_notes(source,attachments) if kind=='note' else preview_products(source)
+        items=(preview_notes(source,attachments) if kind=='note' else
+               preview_product_workbook(source) if Path(source).is_file() else preview_products(source))
         seen=set()
         for item in items:
             if kind=='product':
@@ -177,6 +272,8 @@ class Library:
                         c.execute('INSERT INTO note_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                                   (uuid4().hex,note_id,item.fingerprint,item.title,item.body,item.topics,item.link,
                                    encode([a['id'] for a in assets]),encode(item.warnings),item.source,now()))
+                        from .topics import sync
+                        sync(c, track)
                     self.db.submit(commit).result()
                     report['versions' if existing else 'added']+=1
                 except Exception as exc:

@@ -46,7 +46,7 @@ def test_track_manager_persists_identity_and_navigation_guard(tmp_path,monkeypat
         assert h.current_track()==first and h.track_list.currentItem().text()=='新名称'
         monkeypatch.setattr(QInputDialog,'getText',lambda *a,**k:('项链',True))
         h.add_track();settle(h);second=h.current_track();assert second!=first
-        h.track_list.setCurrentRow(0);h.select_managed_track();settle(h)
+        h.track_list.setCurrentCell(0,0);h.select_managed_track();settle(h)
         assert h.current_track()==h.track_list.currentItem().data(Qt.UserRole)
         h.navigate('商品库')
         monkeypatch.setattr(h.production,'flush_copy',lambda:False)
@@ -75,13 +75,13 @@ def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypat
         monkeypatch.setattr(BrowserSettings,'load',load)
         panel=h.production.browser
         panel.settings()
-        assert '连接 4 号窗口' in panel.status.text()
+        assert '绑定浏览器窗口' in panel.status.text()
         panel.fill()
         assert panel.current_adapter is None
         assert not panel.running
         panel.fill()
         assert not panel.running and not panel.start.isEnabled()
-        assert '读取 4 号窗口账号' in panel.status.text();load.assert_not_called()
+        assert '连接赛道所选窗口' in panel.status.text();load.assert_not_called()
         h.navigate('填写记录');settle_log(h.operation_log)
         assert h.operation_log.source.currentText()=='浏览器填写'
         h.navigate('操作日志');settle_log(h.operation_log)

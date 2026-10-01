@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 9
+VERSION = 12
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -108,6 +108,20 @@ def migrate(conn, path, version):
             conn.execute('CREATE INDEX browser_fill_draft ON browser_fill_attempts(draft_id)')
         if version < 9:
             from .operation_log import install
+            install(conn)
+        if version < 10:
+            conn.execute('''CREATE TABLE track_browser_bindings (
+                track_id TEXT PRIMARY KEY REFERENCES tracks(id),
+                sequence INTEGER NOT NULL CHECK(sequence>0))''')
+        if version < 11:
+            conn.execute('ALTER TABLE track_browser_bindings RENAME TO track_browser_bindings_old')
+            conn.execute('''CREATE TABLE track_browser_bindings (
+                track_id TEXT NOT NULL REFERENCES tracks(id),
+                sequence INTEGER NOT NULL CHECK(sequence>0), PRIMARY KEY(track_id,sequence))''')
+            conn.execute('INSERT INTO track_browser_bindings SELECT * FROM track_browser_bindings_old')
+            conn.execute('DROP TABLE track_browser_bindings_old')
+        if version < 12:
+            from .topics import install
             install(conn)
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

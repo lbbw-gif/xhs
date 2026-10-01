@@ -17,6 +17,60 @@ def lib(tmp_path):
 def picture(path,color='red'):
     path.parent.mkdir(parents=True,exist_ok=True);Image.new('RGB',(20,30),color).save(path);return path
 
+
+def test_delete_product_preserves_shared_assets_and_track_boundary(lib,tmp_path):
+    track=lib.save_track('耳饰');other=lib.save_track('项链')
+    photo=picture(tmp_path/'original.png');original=photo.read_bytes()
+    product=lib.save_product(track,'delete-me',images=[ImageInput(str(photo))])
+    survivor=lib.save_product(track,'keep-me',images=[ImageInput(str(photo))])
+    assets=lib.query('SELECT * FROM assets')
+    paths=lib.paths(lib.list_products(track)[0]['images'])
+    with pytest.raises(ValueError,match='当前赛道'):lib.delete_product(other,product)
+    lib.delete_product(track,product)
+    assert [p['id'] for p in lib.list_products(track)]==[survivor]
+    assert lib.query('SELECT * FROM assets')==assets
+    assert photo.read_bytes()==original and all(p.read_bytes()==original for p in paths)
+    with pytest.raises(ValueError,match='不存在'):lib.delete_product(track,product)
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+def test_delete_product_clears_only_its_manual_baselines(lib):
+    from xhs_assistant.production import Production
+    track=lib.save_track('耳饰');product=lib.save_product(track,'delete');keep=lib.save_product(track,'keep')
+    service=Production(lib)
+    service.save_baseline(track,product,3,'2026-09-30')
+    service.save_baseline(track,product,4,'2026-09-30')
+    service.save_baseline(track,keep,8,'2026-09-30')
+    lib.delete_product(track,product)
+    baseline=lib.query('SELECT * FROM publication_baselines')
+    assert len(baseline)==1 and baseline[0]['product_id']==keep
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+@pytest.mark.parametrize('reference',['plan','draft'])
+def test_delete_product_refuses_related_records(lib,reference):
+    from xhs_assistant.production import Production
+    track=lib.save_track('耳饰');product=lib.save_product(track,'protected')
+    service=Production(lib)
+    service.save_baseline(track,product,3,'2026-09-30')
+    if reference=='plan':
+        def seed(c):
+            c.execute("INSERT INTO production_plans VALUES ('plan',?,'spread','now')",(track,))
+            c.execute("INSERT INTO plan_items VALUES ('item','plan',?,5,1,'{}','{}')",(product,))
+        lib.db.submit(seed).result()
+    else:
+        lib.import_items(track,[Candidate('note','n','标题','正文',source_key='n',fingerprint='n')])
+        service.create_plan(service.preview(track,product,'spread',5,1))
+    tables=('products','publication_baselines','plan_items','drafts')
+    before={t:lib.query('SELECT * FROM '+t) for t in tables}
+    if reference=='plan':
+        lib.delete_product(track,product)
+        assert all(lib.query('SELECT * FROM '+t)==[] for t in tables)
+        assert lib.query('SELECT * FROM production_plans')==[]
+        return
+    with pytest.raises(ValueError,match='暂不能删除'):lib.delete_product(track,product)
+    assert before=={t:lib.query('SELECT * FROM '+t) for t in tables}
+
 def book(path,rows,dimension='A1:A1'):
     from xml.sax.saxutils import escape
     headers=['笔记ID','笔记标题','笔记内容','笔记话题','笔记图片','笔记链接']
@@ -53,6 +107,8 @@ def test_notes_missing_dimension_duplicate_and_versions(lib,tmp_path):
     workbook=book(tmp_path/'notes.xlsx',[['n1','标题','正文','话题','a.png',''],['n2','无图','','','missing.png','']])
     items=lib.preview(track,'note',workbook,folder)
     assert len(items)==2 and len(items[0].images)==1 and items[1].warnings
+    assert not items[1].selected
+    items[1].selected=True  # Explicit user choice may import an incomplete reference.
     report=lib.import_items(track,items);assert report['added']==2 and not report['failed']
     assert lib.list_notes(other)==[]
     again=lib.preview(track,'note',workbook,folder)
@@ -129,3 +185,142 @@ def test_m0_upgrade_creates_backup_and_preserves_data(tmp_path):
     finally:r.close()
     backups=list((directory/'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'));assert len(backups)==1
     c=sqlite3.connect(backups[0]);assert c.execute('PRAGMA user_version').fetchone()[0]==1;c.close()
+
+
+def test_track_overview_and_delete_guards(lib):
+    from xhs_assistant.production import Production
+    empty=lib.save_track('空赛道');used=lib.save_track('有资料')
+    product=lib.save_product(used,'product')
+    lib.import_items(used,[Candidate('note','n','标题','正文',source_key='n',fingerprint='n')])
+    p=Production(lib);p.create_plan(p.preview(used,product,'spread',5,2))
+    overview={r['id']:r for r in lib.track_overview()}
+    assert tuple(overview[used][k] for k in ('products','notes','tasks'))==(1,1,2)
+    with pytest.raises(ValueError,match='1 条商品.*1 条对标笔记.*2 条任务'):lib.delete_track(used)
+    lib.db.submit(lambda c:c.execute('INSERT INTO copy_preferences VALUES (?,?)',(empty,'{}'))).result()
+    lib.delete_track(empty)
+    assert lib.query('SELECT * FROM copy_preferences')==[]
+    assert [r['id'] for r in lib.track_overview()]==[used]
+    with pytest.raises(ValueError,match='不存在'):lib.delete_track(empty)
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+def test_full_cleanup_notes_versions_assets_and_track(lib,tmp_path):
+    from xhs_assistant.production import Production
+    track=lib.save_track('待清理');other=lib.save_track('保留')
+    photo=picture(tmp_path/'source.png');original=photo.read_bytes()
+    candidate=lambda version:Candidate('note','n','标题'+version,'正文',images=[ImageInput(str(photo))],source_key='n',fingerprint=version)
+    lib.import_items(track,[candidate('v1')]);lib.import_items(other,[candidate('v1')])
+    note=lib.list_notes(track)[0]['id'];product=lib.save_product(track,'p')
+    p=Production(lib);keys=p.create_plan(p.preview(track,product,'spread',5,2))
+    lib.import_items(track,[candidate('v2')])
+    unused=Candidate('note','unused','未引用','正文',source_key='unused',fingerprint='1')
+    lib.import_items(track,[unused]);unused_id=next(n['id'] for n in lib.list_notes(track) if n['external_id']=='unused')
+    with pytest.raises(ValueError,match='整批未删除'):lib.delete_notes(track,[unused_id,note])
+    assert len(lib.list_notes(track))==2 and len(lib.note_versions(note))==2
+    with pytest.raises(ValueError):lib.delete_notes(other,[note])
+    with pytest.raises(ValueError):lib.delete_notes(track,[unused_id,'missing'])
+    p.save_baseline(track,product,3,'2026-09-30')
+    p.delete_tasks(track,keys)
+    lib.delete_notes(track,[note,unused_id]);lib.delete_product(track,product)
+    lib.db.submit(lambda c:c.execute("INSERT INTO production_plans VALUES ('orphan',?,'spread','now')",(track,))).result()
+    lib.delete_track(track)
+    assert [t['id'] for t in lib.track_overview()]==[other]
+    assert len(lib.list_notes(other))==1 and lib.note_versions(note)==[]
+    assert photo.read_bytes()==original
+    for asset in lib.query('SELECT id FROM assets'):
+        assert lib.paths([asset['id']])[0].read_bytes()==original
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+def test_track_browser_binding_shared_persistent_and_deleted_with_track(lib):
+    first=lib.save_track('第一');second=lib.save_track('第二')
+    lib.bind_track_browser(first,7);lib.bind_track_browser(second,7)
+    assert lib.track_browser_sequence(first)==lib.track_browser_sequence(second)==7
+    assert {r['browser_sequence'] for r in lib.track_overview()}=={'7'}
+    for value in (0,-1,True,'7',2147483648):
+        with pytest.raises(ValueError):lib.bind_track_browser(first,value)
+    lib.bind_track_browser(first,None)
+    assert lib.track_browser_sequence(first) is None
+    lib.delete_track(second)
+    assert lib.query('SELECT * FROM track_browser_bindings')==[]
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+def test_browser_binding_schema_upgrade_and_backup_restore(tmp_path):
+    runtime=Runtime(tmp_path/'old');lib=Library(runtime)
+    track=lib.save_track('保留赛道')
+    lib.db.submit(lambda c:c.execute('DROP TABLE track_browser_bindings')).result()
+    for table in ('topic_sources','topics','topic_preferences','draft_sources'):
+        lib.db.submit(lambda c,t=table:c.execute('DROP TABLE '+t)).result()
+    lib.db.submit(lambda c:c.execute('PRAGMA user_version=9')).result()
+    runtime.close()
+    runtime=Runtime(tmp_path/'old');lib=Library(runtime)
+    try:
+        assert lib.track_browser_sequence(track) is None
+        lib.bind_track_browser(track,12)
+        backup=tmp_path/'binding.zip';lib.backup(backup)
+        Library.restore(backup,tmp_path/'restored')
+    finally:runtime.close()
+    runtime=Runtime(tmp_path/'restored')
+    try:assert Library(runtime).track_browser_sequence(track)==12
+    finally:runtime.close()
+
+
+def test_product_excel_export_preview_import_and_duplicates(lib,tmp_path):
+    source=book(tmp_path/'products.xlsx',[['0000123','耳饰'],['6aa121a9c0b0790015a4377e','项链'],['0000123','重复'],['','缺ID']])
+    with ZipFile(source) as z:entries={n:z.read(n) for n in z.namelist()}
+    key='xl/worksheets/sheet3.xml'
+    entries[key]=entries[key].replace('笔记ID'.encode(),'itemId'.encode()).replace('笔记标题'.encode(),'商品标题'.encode())
+    with ZipFile(source,'w') as z:
+        for n,data in entries.items():z.writestr(n,data)
+    original=source.read_bytes();track=lib.save_track('Excel')
+    items=lib.preview(track,'product',source)
+    assert len(items)==4 and [i.selected for i in items]==[True,True,False,False]
+    report=lib.import_items(track,items)
+    assert report['added']==2 and report['failed']==[]
+    products=lib.list_products(track)
+    assert {p['external_id'] for p in products}=={'0000123','6aa121a9c0b0790015a4377e'}
+    assert {p['name'] for p in products}=={'耳饰','项链'}
+    assert all(p['images']=='[]' for p in products)
+    assert not any(i.selected for i in lib.preview(track,'product',source))
+    assert source.read_bytes()==original
+
+
+def test_note_zip_id_numeric_order_and_mismatch(tmp_path):
+    photo=picture(tmp_path/'sample.jpg').read_bytes()
+    archive=tmp_path/'attachments.zip'
+    with ZipFile(archive,'w') as z:
+        for suffix in ['(10)','(2)','',*['('+str(i)+')' for i in range(1,10) if i!=2]]:
+            z.writestr('nested/n1'+suffix+'.jpg',photo)
+        z.writestr('n2.jpg',photo);z.writestr('n2(2).jpg',photo)
+        z.writestr('n3.jpg',photo);z.writestr('n3(1).jpg',photo)
+    workbook=book(tmp_path/'notes.xlsx',[
+        ['n1','标题','正文','',','.join('old'+str(i)+'.jpg' for i in range(11)),''],
+        ['n2','缺号','正文','','a.jpg,b.jpg',''],
+        ['n3','数量不符','正文','','a.jpg','']])
+    items=preview_notes(workbook,archive)
+    assert [i.name for i in items[0].images]==['n1.jpg']+['n1('+str(i)+').jpg' for i in range(1,11)]
+    assert items[0].selected and not items[0].warnings and '数字顺序' in items[0].image_match
+    assert all(not i.selected and not i.images and i.warnings for i in items[1:])
+
+
+def test_attachment_name_header_and_exact_match_priority(tmp_path):
+    photo=picture(tmp_path/'sample.jpg').read_bytes();archive=tmp_path/'images.zip'
+    with ZipFile(archive,'w') as z:
+        z.writestr('exact.jpg',photo);z.writestr('n1.jpg',photo)
+    workbook=book(tmp_path/'notes.xlsx',[['n1','标题','正文','','exact.jpg','']])
+    with ZipFile(workbook) as z:entries={n:z.read(n) for n in z.namelist()}
+    entries['xl/worksheets/sheet3.xml']=entries['xl/worksheets/sheet3.xml'].replace('笔记图片'.encode(),'附件名称'.encode())
+    with ZipFile(workbook,'w') as z:
+        for name,data in entries.items():z.writestr(name,data)
+    item=preview_notes(workbook,archive)[0]
+    assert [i.name for i in item.images]==['exact.jpg'] and item.selected
+
+
+def test_attachment_names_preserve_commas_in_filename(tmp_path):
+    folder=tmp_path/'images'
+    picture(folder/'耳饰，日常,推荐-图1.jpg');picture(folder/'第二张.jpg')
+    workbook=book(tmp_path/'notes.xlsx',[['n1','标题','正文','','耳饰，日常,推荐-图1.jpg,第二张.jpg','']])
+    item=preview_notes(workbook,folder)[0]
+    assert [i.name for i in item.images]==['耳饰，日常,推荐-图1.jpg','第二张.jpg']
+    assert not item.warnings and item.selected

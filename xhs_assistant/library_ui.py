@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButto
 from .library import Library
 from .importers import ImageInput
 from .storage import Runtime
+from .product_widgets import ProductDelegate, PRODUCT_ROLE
 
 
 def button(text, slot, layout):
@@ -50,10 +51,10 @@ class ProductEditor(QDialog):
         self.specs=QLineEdit(self.record.get('specs',''))
         form.addRow('商品 ID（必填）',self.identifier); form.addRow('名称',self.name)
         form.addRow('特征 / 卖点',self.features); form.addRow('规格',self.specs)
-        layout.addWidget(QLabel('图片可逐步补充。第一张作为列表主图；双击可放大。'))
+        layout.addWidget(QLabel('可按 Ctrl / Shift 一次选择多张图片。第一张用于商品选择器；双击图片可放大。'))
         self.gallery=Gallery(); layout.addWidget(self.gallery); self.refresh()
         tools=QHBoxLayout(); layout.addLayout(tools)
-        button('添加图片',self.add,tools); button('移除选中',self.remove,tools)
+        button('添加图片（可多选）',self.add,tools); button('移除选中',self.remove,tools)
         button('前移',lambda:self.move(-1),tools); button('后移',lambda:self.move(1),tools)
         self.error=QLabel(); self.error.setWordWrap(True); layout.addWidget(self.error)
         self.box=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel)
@@ -61,7 +62,7 @@ class ProductEditor(QDialog):
         self.box.accepted.connect(self.submit); self.box.rejected.connect(self.reject); layout.addWidget(self.box)
     def refresh(self): self.gallery.set_images(self.paths)
     def add(self):
-        paths,_=QFileDialog.getOpenFileNames(self,'选择商品图片','','图片 (*.png *.jpg *.jpeg *.webp *.bmp)')
+        paths,_=QFileDialog.getOpenFileNames(self,'选择商品图片（Ctrl / Shift 多选）','','图片 (*.png *.jpg *.jpeg *.webp *.bmp)')
         for p in paths: self.images.append(ImageInput(p)); self.paths.append(Path(p))
         self.refresh()
     def remove(self):
@@ -93,10 +94,19 @@ class ImportPreview(QDialog):
             check.setCheckState(Qt.Checked if item.selected else Qt.Unchecked); self.table.setItem(r,0,check)
             for col,text in enumerate([item.external_id,item.title,str(len(item.images)),item.status,'；'.join(item.warnings)],1):
                 cell=QTableWidgetItem(text)
+                cell.setToolTip(item.image_match if col==3 and item.image_match else text)
                 if not (item.kind=='product' and col in (1,2)): cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
                 self.table.setItem(r,col,cell)
+        products=bool(items) and all(item.kind=='product' for item in items)
+        if products:
+            self.table.setColumnHidden(3,True)
+            self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.Stretch)
+            self.table.horizontalHeader().setSectionResizeMode(5,QHeaderView.Interactive)
+        if products:self.table.setColumnHidden(5,not any(item.warnings for item in items))
+        if any(item.warnings for item in items):self.table.setColumnWidth(5,280)
         layout.addWidget(self.table)
-        layout.addWidget(QLabel(f'共 {len(items)} 条；相同笔记自动跳过，变化内容保留新来源版本。已有商品不自动覆盖。'))
+        summary='已有商品自动跳过，不覆盖；图片可在商品编辑中手动添加。' if products else '相同笔记自动跳过，变化内容保留新来源版本。'
+        layout.addWidget(QLabel(f'共 {len(items)} 条；'+summary))
         box=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel)
         box.button(QDialogButtonBox.Ok).setText('确认导入'); box.button(QDialogButtonBox.Cancel).setText('取消')
         box.accepted.connect(self.accept);box.rejected.connect(self.reject);layout.addWidget(box)
@@ -118,12 +128,23 @@ class LibraryWidget(QWidget):
         self.search=QLineEdit();self.search.setPlaceholderText('名称、ID 或正文')
         self.tabs=QTabWidget()
         product=QWidget();pv=QVBoxLayout(product);pt=QHBoxLayout();pv.addLayout(pt)
-        button('新增商品',self.new_product,pt);button('编辑选中商品',self.edit_product,pt);button('导入商品 ID 文件夹',self.import_products,pt);pt.addStretch()
+        button('新增商品',self.new_product,pt);button('编辑选中商品',self.edit_product,pt)
+        self.delete_product_button=button('删除选中商品',self.delete_product,pt)
+        self.delete_product_button.setEnabled(False)
+        button('导入商品 Excel',self.import_product_excel,pt)
+        pt.addStretch()
+        self.product_count=QLabel('当前赛道共 0 件商品');pt.addWidget(self.product_count)
         split=QSplitter();pv.addWidget(split,1);self.product_list=QListWidget();self.product_list.setIconSize(QSize(80,80));split.addWidget(self.product_list)
+        self.product_list.setItemDelegate(ProductDelegate(self.product_list, strip=True))
+        self.product_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         detail=QWidget();dv=QVBoxLayout(detail);self.product_detail=QLabel('先创建赛道，再添加商品。');self.product_detail.setWordWrap(True);self.product_detail.setTextFormat(Qt.PlainText);dv.addWidget(self.product_detail)
         self.product_gallery=Gallery();dv.addWidget(self.product_gallery);split.addWidget(detail);split.setSizes([470,570]);self.tabs.addTab(product,'商品库')
         note=QWidget();nv=QVBoxLayout(note);nt=QHBoxLayout();nv.addLayout(nt)
-        button('导入飞书表格与附件',self.import_notes,nt);nt.addStretch();nv.addWidget(QLabel('参考笔记长期保留，可重复使用。这里只显示当前赛道的资料。'))
+        button('导入对标笔记（Excel + ZIP）',self.import_notes,nt)
+        button('全选当前列表',lambda:self.check_notes(True),nt)
+        button('清空勾选',lambda:self.check_notes(False),nt)
+        self.delete_notes_button=button('删除勾选笔记',self.delete_notes,nt);nt.addStretch()
+        nv.addWidget(QLabel('对标笔记可重复使用；勾选后可删除未被任务引用的笔记。这里只显示当前赛道的资料。'))
         ns=QSplitter();nv.addWidget(ns,1);self.note_list=QListWidget();ns.addWidget(self.note_list)
         nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
         self.note_text=QPlainTextEdit();self.note_text.setReadOnly(True);ndv.addWidget(self.note_text)
@@ -153,21 +174,41 @@ class LibraryWidget(QWidget):
         tracks,tv=page('赛道用于区分商品、参考笔记和任务。切换入口始终保留在左侧。')
         actions=QHBoxLayout();tv.addLayout(actions)
         button('新建赛道',self.add_track,actions)
-        button('重命名当前赛道',self.rename_track,actions);actions.addStretch()
-        self.track_list=QListWidget();tv.addWidget(self.track_list,1)
-        button('切换到选中赛道',self.select_managed_track,tv)
+        self.rename_track_button=button('重命名',self.rename_track,actions)
+        self.delete_track_button=button('删除赛道',self.delete_track,actions)
+        self.bind_track_button=button('绑定浏览器序号',self.bind_track_browser,actions)
+        self.switch_track_button=button('切换赛道',self.select_managed_track,actions);actions.addStretch()
+        self.track_list=QTableWidget(0,6);self.track_list.setHorizontalHeaderLabels(['赛道名称','商品数','对标笔记数','任务数','状态','比特序号'])
+        self.track_list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.track_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.track_list.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.track_list.verticalHeader().hide();self.track_list.verticalHeader().setDefaultSectionSize(44)
+        self.track_list.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.track_list.horizontalHeader().setMinimumSectionSize(100)
+        self.track_list.horizontalHeaderItem(0).setTextAlignment(Qt.AlignLeft|Qt.AlignVCenter)
+        for col in range(1,6):self.track_list.horizontalHeader().setSectionResizeMode(col,QHeaderView.ResizeToContents)
+        self.track_list.setShowGrid(False);self.track_list.setAlternatingRowColors(True)
+        self.track_list.setStyleSheet('QTableWidget { border: 1px solid #dce3ed; } QTableWidget::item:selected { background: #e8f0ff; color: #172b4d; }')
+        tv.addWidget(self.track_list,1)
+        self.track_hint=QLabel('选中一行后可重命名、删除或切换；只有空赛道可以删除。');tv.addWidget(self.track_hint)
+        self.track_list.itemSelectionChanged.connect(self.update_track_actions)
         self.track_list.itemDoubleClicked.connect(self.select_managed_track)
         self.tabs.addTab(tracks,'管理赛道')
         from .production_layout import ProductionPlanWidget
+        from .topic_ui import TopicLibrary
+        self.topic_library=TopicLibrary(self);self.tabs.addTab(self.topic_library,'话题库')
         plan=ProductionPlanWidget(self.production);self.plan_form=plan
         self.tabs.addTab(plan,'制作计划')
         from .publish_workspace import PublishWorkspace
         fill=PublishWorkspace(self.production);self.publish_workspace=fill
         self.tabs.addTab(fill,'发布前填写')
-        account,av=page('填写仅限比特浏览器 4 号窗口。点击后读取账号；只填写，不点击发布。')
+        account,av=page('选择当前赛道绑定的一个窗口并连接。每次只填写到所选窗口，停在发布前。')
+        av.addWidget(QLabel('本次使用的比特浏览器窗口'))
+        self.browser_choice=QComboBox();av.addWidget(self.browser_choice)
+        self.browser_choice.currentIndexChanged.connect(self.production.browser.selection_changed)
         self.account_summary=QLabel('尚未连接。启动软件不会自动读取真实账号。')
         self.account_summary.setTextFormat(Qt.PlainText);self.account_summary.setWordWrap(True);av.addWidget(self.account_summary)
-        self.account_connect=button('连接并读取 4 号窗口',self.production.browser.connect_window4,av)
+        self.account_connect=button('连接所选窗口',self.production.browser.connect_selected,av)
         button('返回发布前填写',lambda:self.navigate('发布前填写'),av);av.addStretch()
         self.tabs.addTab(account,'账号连接')
         general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
@@ -178,7 +219,7 @@ class LibraryWidget(QWidget):
         button('图片处理配置',self.production.processing.settings_dialog,ai_v);ai_v.addStretch()
         self.tabs.addTab(ai,'AI 与图片处理配置')
         self.navigation=WorkspaceNavigation(self,{
-            '商品库':product,'对标笔记':note,'管理赛道':tracks,
+            '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
             '任务编排':self.production,'制作计划':plan,'发布前填写':fill,
             '账号连接':account,'填写记录':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
@@ -200,8 +241,11 @@ class LibraryWidget(QWidget):
     def refresh_account_panel(self):
         if not hasattr(self,'account_summary'): return
         panel=self.production.browser;account=panel.bound_account
-        self.account_connect.setEnabled(not panel.running)
-        self.account_summary.setText(('4 号窗口 · '+account['account_name']+'\n账号标识：'+account['account_id'])
+        panel.sync_binding()
+        self.browser_choice.setEnabled(not panel.running)
+        self.account_connect.setEnabled(not panel.running and self.browser_choice.currentData() is not None)
+        account=panel.bound_account
+        self.account_summary.setText((str(account['sequence'])+' 号窗口 · '+account['account_name']+'\n账号标识：'+account['account_id'])
                                      if account else panel.status.text())
 
     def update_browser_footer(self):
@@ -226,13 +270,45 @@ class LibraryWidget(QWidget):
         for widget in self.navigation.controls: widget.setEnabled(enabled)
 
     def sync_track_list(self):
-        for i in range(self.track_list.count()):
-            if self.track_list.item(i).data(Qt.UserRole)==self.current_track():
-                self.track_list.setCurrentRow(i);break
+        for i in range(self.track_list.rowCount()):
+            active=self.track_list.item(i,0).data(Qt.UserRole)==self.current_track()
+            self.track_list.item(i,4).setText('当前使用' if active else '—')
+        self.update_track_actions()
+
+    def selected_managed_track(self):
+        row=self.track_list.currentRow()
+        return self.track_list.item(row,0) if row>=0 else None
+
+    def update_track_actions(self):
+        item=self.selected_managed_track()
+        self.rename_track_button.setEnabled(item is not None)
+        self.delete_track_button.setEnabled(item is not None)
+        self.bind_track_button.setEnabled(item is not None)
+        self.switch_track_button.setEnabled(item is not None and item.data(Qt.UserRole)!=self.current_track())
+
+    def render_tracks(self, records):
+        old=self.selected_managed_track()
+        selected=old.data(Qt.UserRole) if old else self.current_track()
+        self.track_list.setRowCount(0)
+        for record in records:
+            row=self.track_list.rowCount();self.track_list.insertRow(row)
+            for col,value in enumerate((record['name'],record['products'],record['notes'],record['tasks'],'',record['browser_sequence'] or '未绑定')):
+                item=QTableWidgetItem(str(value));self.track_list.setItem(row,col,item)
+                if col in (1,2,3):item.setTextAlignment(Qt.AlignCenter)
+            self.track_list.item(row,0).setData(Qt.UserRole,record['id'])
+            if record['id']==selected:self.track_list.setCurrentCell(row,0)
+        self.sync_track_list()
+        if self.track_list.currentRow()<0 and records:
+            row=next((i for i,r in enumerate(records) if r['id']==self.current_track()),0)
+            self.track_list.setCurrentCell(row,0)
+        self.track_hint.setText('选中一行后可重命名、删除或切换；只有空赛道可以删除。' if records else '暂无赛道，请点击“新建赛道”。')
+
+    def refresh_managed_tracks(self):
+        if self.future is None:self.render_tracks(self.service.track_overview())
 
     def select_managed_track(self,*_):
         if self.future is not None:return
-        item=self.track_list.currentItem()
+        item=self.selected_managed_track()
         if item:self.tracks.setCurrentIndex(self.tracks.findData(item.data(Qt.UserRole)))
 
     def open_plan(self):
@@ -281,12 +357,10 @@ class LibraryWidget(QWidget):
             old=selected or self.current_track();self.shop.setText(data['shop']['name']);self.shop.setToolTip(data['shop']['name'])
             self.tracks.blockSignals(True);self.tracks.clear()
             for track in data['tracks']: self.tracks.addItem(track['name'],track['id'])
-            self.track_list.clear()
-            for track in data['tracks']:
-                item=QListWidgetItem(track['name']); item.setData(Qt.UserRole,track['id']); self.track_list.addItem(item)
             self.shop_name.setText(data['shop']['name'])
             i=self.tracks.findData(old)
             if i>=0:self.tracks.setCurrentIndex(i)
+            self.render_tracks(data['tracks'])
             self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
     def refresh(self,*args):
@@ -294,6 +368,8 @@ class LibraryWidget(QWidget):
             with QSignalBlocker(self.tracks): self.tracks.setCurrentIndex(self.tracks.findData(self.production.copy.track))
             return
         track=self.current_track()
+        if hasattr(self,'topic_library'):self.topic_library.refresh()
+        self.production.browser.sync_binding()
         self.sync_track_list()
         self.production.clear()
         self.products=[];self.notes=[];self.product_paths={};self.render_lists()
@@ -312,21 +388,26 @@ class LibraryWidget(QWidget):
         product_blocker=QSignalBlocker(self.product_list)
         note_blocker=QSignalBlocker(self.note_list)
         text=self.search.text().strip().casefold(); self.product_list.clear();self.note_list.clear()
+        self.delete_product_button.setEnabled(False)
         self.product_detail.setText('选择商品查看资料。');self.product_gallery.clear()
         self.clear_note_detail()
         for p in self.products:
             if text and text not in (p['external_id']+' '+p['name']+' '+p['features']).casefold():continue
             item=QListWidgetItem((p['name'] or '未命名商品')+'\nID：'+p['external_id'])
             paths=self.product_paths.get(p['id'],[])
-            if paths:item.setIcon(QIcon(QPixmap(str(paths[0])).scaled(90,90,Qt.KeepAspectRatio,Qt.SmoothTransformation)))
+            item.setData(PRODUCT_ROLE, dict(name=p['name'],external_id=p['external_id'],paths=[str(path) for path in paths]))
+            item.setToolTip((p['name'] or '未命名商品')+'\nID：'+p['external_id']+f'\n共 {len(paths)} 张图片；选中后在右侧查看全部图片')
             item.setData(Qt.UserRole,p);self.product_list.addItem(item)
+        self.product_count.setText(f'当前赛道共 {len(self.products)} 件商品'+(f' · 搜索结果 {self.product_list.count()} 件' if text else ''))
         for n in self.notes:
             if text and text not in (n['external_id']+' '+n['title']+' '+n['body']).casefold():continue
             warnings=json.loads(n['warnings']);label=n['title'] or '无标题'
             item=QListWidgetItem(label+'\n'+str(len(json.loads(n['images'])))+' 张图片'+(' · 有缺失项' if warnings else ''))
-            item.setData(Qt.UserRole,n);self.note_list.addItem(item)
+            item.setData(Qt.UserRole,n);item.setFlags(item.flags()|Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked);self.note_list.addItem(item)
     def show_product(self,*args):
         item=self.product_list.currentItem()
+        self.delete_product_button.setEnabled(item is not None)
         if not item:return
         p=item.data(Qt.UserRole);self.product_detail.setText((p['name'] or '未命名商品')+'\n商品 ID：'+p['external_id']+'\n\n特征：'+p['features']+'\n规格：'+p['specs'])
         self.product_gallery.set_images(self.product_paths.get(p['id'],[]))
@@ -335,6 +416,30 @@ class LibraryWidget(QWidget):
         self.versions=[];self.version_paths=[]
         blocker=QSignalBlocker(self.version)
         self.version.clear();self.note_text.clear();self.note_gallery.clear()
+
+    def check_notes(self, checked):
+        for i in range(self.note_list.count()):
+            self.note_list.item(i).setCheckState(Qt.Checked if checked else Qt.Unchecked)
+
+    def delete_notes(self):
+        if self.future is not None:return
+        records=[self.note_list.item(i).data(Qt.UserRole) for i in range(self.note_list.count())
+                 if self.note_list.item(i).checkState()==Qt.Checked]
+        if not records:self.status.setText('请先勾选要删除的对标笔记。');return
+        track=self.current_track();keys=[r['id'] for r in records]
+        prompt=QMessageBox(self);prompt.setWindowTitle('删除对标笔记');prompt.setIcon(QMessageBox.Warning)
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setText(f'确定删除 {len(keys)} 篇对标笔记及全部历史版本？\n\n'+
+                       '\n'.join((r['title'] or '无标题') for r in records[:8])+
+                       '\n\n图片文件和原始导入文件保留。仍被任务引用时整批不删除。删除后无法直接撤销。')
+        prompt.setDetailedText('\n'.join(r['external_id']+' · '+(r['title'] or '无标题') for r in records))
+        yes=prompt.addButton('删除笔记',QMessageBox.AcceptRole);cancel=prompt.addButton('取消',QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel);prompt.exec()
+        if prompt.clickedButton()!=yes:return
+        def success(count):
+            self.refresh()
+            QMessageBox.information(self,'删除完成',f'已删除 {count} 篇对标笔记，图片文件已保留。')
+        self.busy(lambda:self.service.delete_notes(track,keys),success,operation='删除对标笔记')
 
     def show_note(self,*args):
         self.clear_note_detail()
@@ -369,10 +474,68 @@ class LibraryWidget(QWidget):
         name,ok=QInputDialog.getText(self,'新建赛道','例如：耳饰、项链')
         if ok:self.busy(lambda:self.service.save_track(name),lambda key:self.refresh_all(key))
     def rename_track(self):
-        track=self.require_track()
-        if not track or self.future is not None:return
-        name,ok=QInputDialog.getText(self,'重命名赛道','名称',text=self.tracks.currentText())
-        if ok:self.busy(lambda:self.service.save_track(name,track),lambda _:self.refresh_all(track))
+        item=self.selected_managed_track()
+        if item is None or self.future is not None:return
+        track=item.data(Qt.UserRole)
+        name,ok=QInputDialog.getText(self,'重命名赛道','名称',text=item.text())
+        if ok:self.busy(lambda:self.service.save_track(name,track),lambda _:self.refresh_all())
+
+    def bind_track_browser(self):
+        item=self.selected_managed_track()
+        if item is None or self.future is not None:return
+        if self.production.browser.running:
+            self.status.setText('请等待浏览器操作结束后修改绑定。');return
+        from .browser_sequences import parse_sequences, format_sequences
+        track=item.data(Qt.UserRole);old=self.service.track_browser_sequences(track)
+        value,ok=QInputDialog.getText(self,'绑定浏览器序号',
+            '赛道：'+item.text()+'\n窗口序号：1 或 1~4 或 1,3,4，可混用范围和列表。\n同一窗口可绑定多个赛道；留空解除绑定。保存不会连接浏览器。',text=format_sequences(old))
+        if not ok:return
+        try:sequences=parse_sequences(value)
+        except ValueError as exc:
+            QMessageBox.warning(self,'无法保存',str(exc));return
+        def success(_):
+            self.refresh_managed_tracks();self.production.browser.notify_workspace()
+        self.busy(lambda:self.service.bind_track_browsers(track,sequences),success,operation='保存赛道浏览器绑定')
+
+    def delete_track(self):
+        item=self.selected_managed_track()
+        if item is None or self.future is not None:return
+        track=item.data(Qt.UserRole);name=item.text()
+        prompt=QMessageBox(self);prompt.setWindowTitle('删除赛道');prompt.setIcon(QMessageBox.Warning)
+        prompt.setTextFormat(Qt.PlainText);prompt.setText('确定删除赛道“'+name+'”？\n仅空赛道可删除；已有商品、对标笔记或任务会阻止删除。此操作无法直接撤销。')
+        yes=prompt.addButton('删除赛道',QMessageBox.AcceptRole);cancel=prompt.addButton('取消',QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel);prompt.exec()
+        if prompt.clickedButton()==yes:
+            def success(_):
+                if self.production.copy.track==track:
+                    self.production.copy.clear_view();self.production.copy.track=None
+                self.refresh_all()
+            self.busy(lambda:self.service.delete_track(track),success,operation='删除赛道 '+name)
+    def delete_product(self):
+        if self.future is not None:return
+        item=self.product_list.currentItem()
+        if item is None:return
+        record=item.data(Qt.UserRole);track=self.current_track()
+        if record['track_id']!=track:return
+        prompt=QMessageBox(self)
+        prompt.setWindowTitle('删除商品');prompt.setIcon(QMessageBox.Warning)
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setText('确定删除以下本地商品资料？\n\n'+(record['name'] or '未命名商品')+
+                       '\n商品 ID：'+record['external_id']+
+                       '\n\n将删除本软件中的商品记录及手动录入的历史发布数量。'
+                       '\n不操作店铺商品，不删除图片文件。'
+                       '\n有关联任务时将阻止删除，无任务的空制作计划会一并清理。删除后无法直接撤销。')
+        confirm=prompt.addButton('删除商品',QMessageBox.AcceptRole)
+        cancel=prompt.addButton('取消',QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel)
+        prompt.exec()
+        if prompt.clickedButton()!=confirm:return
+        def success(_):
+            self.refresh()
+            QMessageBox.information(self,'删除完成','商品已从本地商品库删除，图片文件已保留。')
+        self.busy(lambda:self.service.delete_product(track,record['id']),success,
+                  operation='删除商品 '+record['external_id'])
+
     def new_product(self):self.edit_product(new=True)
     def edit_product(self,*args,new=False):
         track=self.require_track()
@@ -394,15 +557,18 @@ class LibraryWidget(QWidget):
         if not track:return
         path=QFileDialog.getExistingDirectory(self,'选择包含商品 ID 子文件夹的目录（也可选单个商品文件夹）')
         if path:self.busy(lambda:self.service.preview(track,'product',path),lambda items:self.confirm_import(track,items))
+
+    def import_product_excel(self):
+        track=self.require_track()
+        if not track or self.future is not None:return
+        path,_=QFileDialog.getOpenFileName(self,'选择商品表格（itemId、商品标题）','','Excel (*.xlsx)')
+        if path:self.busy(lambda:self.service.preview(track,'product',path),lambda items:self.confirm_import(track,items))
     def import_notes(self):
         track=self.require_track()
         if not track:return
-        workbook,_=QFileDialog.getOpenFileName(self,'选择飞书导出表格','','Excel (*.xlsx)')
+        workbook,_=QFileDialog.getOpenFileName(self,'第 1 步：选择对标笔记 Excel 表格','','Excel (*.xlsx)')
         if not workbook:return
-        choice,ok=QInputDialog.getItem(self,'附件来源','请选择附件形式',['解压后的文件夹','附件 ZIP'],0,False)
-        if not ok:return
-        if choice=='附件 ZIP':attachments,_=QFileDialog.getOpenFileName(self,'选择附件 ZIP',str(Path(workbook).parent),'ZIP (*.zip)')
-        else:attachments=QFileDialog.getExistingDirectory(self,'选择附件图片目录',str(Path(workbook).parent))
+        attachments,_=QFileDialog.getOpenFileName(self,'第 2 步：选择图片附件 ZIP（无需解压）',str(Path(workbook).parent),'ZIP (*.zip)')
         if attachments:self.busy(lambda:self.service.preview(track,'note',workbook,attachments),lambda items:self.confirm_import(track,items))
     def confirm_import(self,track,items):
         name=self.tracks.itemText(self.tracks.findData(track));dialog=ImportPreview(self,items,name)

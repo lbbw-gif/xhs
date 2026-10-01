@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $pythonPath = Join-Path $projectRoot '.venv\Scripts\python.exe'
@@ -32,7 +32,7 @@ try {
     $zipPath = $releasePath + '.zip'
     Compress-Archive -LiteralPath $releasePath -DestinationPath $zipPath
     $manifest = @{
-        version='0.8.17'; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
+        version='0.8.30'; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
         archive_sha256=(Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash;
         packaged_self_test=(Join-Path $checkPath 'self-test.json')
     }

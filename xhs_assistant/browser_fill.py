@@ -131,6 +131,9 @@ class BrowserFill:
                 checkpoint('挂载商品'); page.attach_product(dict(snapshot['product']))
                 checkpoint('回读核对'); evidence = page.verify(snapshot)
                 if not evidence.get('verified'): raise FillError('页面内容未通过回读核对，请在浏览器检查；未发布。')
+                result = self.complete(page, attempt, checkpoint, update, stop)
+                if result is not None:
+                    return result
                 checkpoint('已填写')
                 message = '模拟填写完成；未发布。' if simulated else '已填写，待浏览器检查；未发布。'
                 update('filled', '已填写', message, evidence)
@@ -142,6 +145,10 @@ class BrowserFill:
             update(state, stage, message,
                         {'product_search': getattr(page, 'product_diagnostics', [])})
             return message
+
+    def complete(self, page, attempt, checkpoint, update, stop):
+        """The developer fill-only path stops here; publishing overrides this hook."""
+        return None
 
     def history(self, track, key):
         return self.library.query('''SELECT a.* FROM browser_fill_attempts a JOIN drafts d ON d.id=a.draft_id

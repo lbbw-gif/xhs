@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QSignalBlocker, QSize, QTimer, QEvent, QPoint, QRect
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QSpinBox, QFormLayout, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
+    QSpinBox, QLineEdit, QFormLayout, QDialog, QDialogButtonBox, QListWidget, QListWidgetItem,
     QSplitter, QScrollArea, QLayout, QFileDialog, QMessageBox, QPlainTextEdit, QInputDialog, QSizePolicy, QPushButton)
 
 from .library_ui import Gallery, button
@@ -31,22 +31,47 @@ class PlanPreview(SavingDialog):
     def __init__(self, parent, preview):
         super().__init__(parent)
         self.preview = preview
+        self.media_only = 'track' not in preview
         self.refs = {r['id']: r for r in preview['references']}
         self.on_save = None
-        self.setWindowTitle('创建前预览：逐篇选择参考组'); self.resize(1000, 680)
+        self.setWindowTitle('创建前预览：逐篇选择参考组'); self.resize(1100, 800)
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel(f"本次 {len(preview['entries'])} 篇；参考组可重复使用。图片只作参考，导入成品后仍需后续审核。"))
-        split = QSplitter(); layout.addWidget(split)
+        split = QSplitter(); layout.addWidget(split,1)
         self.tasks = QListWidget(); split.addWidget(self.tasks)
         right = QWidget(); rv = QVBoxLayout(right); split.addWidget(right); split.setSizes([220, 730])
-        self.reference = QComboBox(); self.reference.addItem('无来源（直接导入已有成品）', None)
+        self.reference = QComboBox(self); self.reference.addItem('无来源（直接导入已有成品）', None)
         for ref in preview['references']:
             self.reference.addItem((ref['title'] or '无标题') + ' · ' + ref['id'][:6], ref['id'])
-        rv.addWidget(self.reference)
-        button('随机更换当前篇的参考组', self.randomize, rv)
-        self.text = QPlainTextEdit(); self.text.setReadOnly(True); self.text.setMaximumHeight(130); rv.addWidget(self.text)
-        self.gallery = Gallery(); rv.addWidget(self.gallery)
-        toolbar = QHBoxLayout(); rv.addLayout(toolbar)
+        if self.media_only:
+            rv.addWidget(QLabel('图片参考来源'));rv.addWidget(self.reference)
+        else:self.reference.hide()
+        actions=QHBoxLayout();rv.addLayout(actions)
+        button('整篇换参考' if not self.media_only else '换参考图片组', self.randomize, actions)
+        if not self.media_only:button('混合随机',lambda:self.random_fields(['title','body','images','topics']),actions)
+        if not self.media_only:
+            fields=actions
+            for f,label in [('title','换标题'),('body','换正文'),('images','换图片'),('topics','换话题')]:
+                button(label,lambda checked=False,key=f:self.random_fields([key]),fields)
+            from .topic_ui import TopicCount
+            fields.addWidget(QLabel('话题数量'));self.topic_quantity=TopicCount()
+            self.topic_quantity.setValue(preview.get('topic_quantity',5));self.topic_quantity.setFixedWidth(64);fields.addWidget(self.topic_quantity)
+        actions.addStretch()
+        rv.addWidget(QLabel('标题'))
+        self.title_preview=QLineEdit();self.title_preview.setReadOnly(True);self.title_preview.setAccessibleName('当前预览标题');rv.addWidget(self.title_preview)
+        from .topic_ui import TopicEditor
+        rv.addWidget(QLabel('话题（点击 × 移除，点击 ＋ 添加）'))
+        self.topic_tags=TopicEditor(inline_add=True);self.topic_tags.setReadOnly(self.media_only)
+        self.topic_tags.set_suggestions([t['name'] for t in preview.get('topic_pool',[])])
+        self.topic_tags.textChanged.connect(self.edit_topics);rv.addWidget(self.topic_tags)
+        rv.addWidget(QLabel('正文'))
+        self.content_split=QSplitter(Qt.Vertical);self.content_split.setChildrenCollapsible(False);rv.addWidget(self.content_split,1)
+        self.text=QPlainTextEdit();self.text.setReadOnly(True);self.text.setMinimumHeight(220)
+        self.content_split.addWidget(self.text)
+        image_area=QWidget();image_layout=QVBoxLayout(image_area);image_layout.setContentsMargins(0,0,0,0)
+        self.gallery=Gallery();self.gallery.setMinimumHeight(140);image_layout.addWidget(self.gallery,1)
+        toolbar=QHBoxLayout();image_layout.addLayout(toolbar)
+        self.content_split.addWidget(image_area);self.content_split.setSizes([330,240])
         button('移除选中参考图', self.remove, toolbar)
         button('前移', lambda: self.move(-1), toolbar); button('后移', lambda: self.move(1), toolbar)
         button('设为首图', lambda: self.move(first=True), toolbar)
@@ -62,6 +87,57 @@ class PlanPreview(SavingDialog):
         for i in range(len(preview['entries'])): self.tasks.addItem(f'第 {i+1} 篇')
         self.tasks.setCurrentRow(0)
 
+    def edit_topics(self):
+        entry=self.entry()
+        if self.media_only or entry is None:return
+        from .topics import parse_topics
+        entry['values']['topics']=', '.join(parse_topics(self.topic_tags.toPlainText()))
+        entry['sources']['topics']={'manual':True}
+
+    def seed_entry(self, entry):
+        from .topics import clean_body,parse_topics,body_topics
+        ref=self.refs.get(entry['source_version_id'])
+        entry['values']={f:ref[f] if ref else '' for f in ('title','body','topics')}
+        if ref:
+            entry['values']['body']=clean_body(ref['body'])
+            entry['values']['topics']=', '.join(dict.fromkeys(parse_topics(ref['topics'])+body_topics(ref['body'])))
+        entry['sources']={f:ref['id'] if ref else None for f in ('title','body','topics')}
+
+    def random_fields(self, fields):
+        from .sampling import choose_sources
+        from .topics import clean_body,parse_topics
+        import copy
+        entry=self.entry()
+        if not entry:return
+        try:
+            updated=copy.deepcopy(entry)
+            if 'values' not in updated:self.seed_entry(updated)
+            previous={**updated['sources'],'images':updated['source_version_id']}
+            references=list(self.refs.values())
+            references=[r for r in references if 'images' not in fields or r.get('paths') or any(f in fields for f in ('title','body'))]
+            chosen=choose_sources(references,[f for f in fields if f!='topics'],previous)
+            if len(fields)==1 and fields[0] in chosen and chosen[fields[0]]['id']==previous.get(fields[0]):
+                self.error.setText('当前只有这一份可用参考，本次未更换。');return
+            for f,r in chosen.items():
+                if f=='images':updated['source_version_id']=r['id'];updated['images']=json.loads(r['images'])
+                else:updated['values'][f]=clean_body(r[f]) if f=='body' else r[f];updated['sources'][f]=r['id']
+            message='已更新预览，点击创建并保存后生效。'
+            if 'topics' in fields:
+                pool=self.preview.get('topic_pool',[]);number=self.topic_quantity.value()
+                if not pool:raise ValueError('当前赛道没有可用话题，请到话题库添加。')
+                items=random.sample(pool,min(number,len(pool)))
+                old=set(parse_topics(updated['values']['topics']))
+                if {t['name'] for t in items}==old and len(items)<len(pool):
+                    alternatives=[t for t in pool if t['name'] not in old]
+                    if alternatives:items[-1]=random.choice(alternatives)
+                updated['values']['topics']=', '.join(t['name'] for t in items)
+                updated['sources']['topics']={'items':items,'requested':number,'available':len(pool)}
+                self.preview['topic_quantity']=number
+                message+=f' 话题池 {len(pool)} 个，本次 {len(items)} 个。'
+                if {t['name'] for t in items}==old and len(items)==len(pool):message+=' 已包含全部可用话题，无法再换新组合。'
+            entry.clear();entry.update(updated);self.show_entry();self.error.setText(message)
+        except Exception as exc:self.error.setText(str(exc))
+
     def entry(self):
         i = self.tasks.currentRow()
         return self.preview['entries'][i] if i >= 0 else None
@@ -72,17 +148,22 @@ class PlanPreview(SavingDialog):
         blocker = QSignalBlocker(self.reference)
         self.reference.setCurrentIndex(self.reference.findData(entry['source_version_id']))
         ref = self.refs.get(entry['source_version_id'])
-        self.text.setPlainText((ref['title'] + '\n' + ref['body'] + '\n' + '；'.join(json.loads(ref['warnings']))) if ref else '来源未知，不根据文件名推测。')
+        if 'values' not in entry:self.seed_entry(entry)
+        values=entry['values']
+        self.title_preview.setText(values['title']);self.title_preview.setToolTip(values['title'])
+        self.text.setPlainText(values['body'])
+        with QSignalBlocker(self.topic_tags):self.topic_tags.setPlainText(values['topics'])
         paths = dict(zip(json.loads(ref['images']), ref['paths'])) if ref else {}
         self.gallery.set_images([paths[i] for i in entry['images']])
         from .title_policy import title_hint, count_title, RULE
         warnings=[]
         for i,item in enumerate(self.preview['entries']):
-            source=self.refs.get(item['source_version_id']); title=source['title'] if source else ''
+            if 'values' not in item:self.seed_entry(item)
+            title=item['values']['title']
             over=count_title(title)>20
             self.tasks.item(i).setText(f'第 {i+1} 篇'+(' · 标题超限' if over else ''))
             if over:warnings.append(str(i+1))
-        self.title_warning.setText(title_hint(ref['title'] if ref else '')+'\n'+
+        self.title_warning.setText(title_hint(values['title'])+'\n'+
             ('第 '+ '、'.join(warnings)+' 篇标题超限，创建后请修改；当前只保存制作草稿，不可直接填写发布。' if warnings else '创建时已检查参考标题，后续编辑会继续实时检查。'))
         self.title_warning.setToolTip(RULE)
         self.title_warning.setStyleSheet('color: #b42318;' if warnings else '')
@@ -92,11 +173,13 @@ class PlanPreview(SavingDialog):
         if entry is None: return
         key = self.reference.currentData(); ref = self.refs.get(key)
         entry['source_version_id'] = key; entry['images'] = json.loads(ref['images']) if ref else []
+        self.seed_entry(entry)
         self.show_entry()
 
     def randomize(self):
         choices = [i for i in range(1, self.reference.count()) if i != self.reference.currentIndex()]
         if choices: self.reference.setCurrentIndex(random.choice(choices))
+        else:self.error.setText('没有其他可用参考，本次未更换。')
 
     def remove(self):
         i = self.gallery.currentRow()
@@ -245,6 +328,35 @@ class ProductionWidget(QWidget):
         return [self.tasks.item(i).data(Qt.UserRole) for i in range(self.tasks.count())
                 if self.tasks.item(i).checkState() == Qt.Checked]
 
+    def delete_checked_tasks(self):
+        self.delete_tasks(self.checked_tasks())
+
+    def delete_tasks(self, records):
+        if self.host.future is not None:return
+        if self.processing.running or self.browser.running or not self.copy.can_leave():
+            self.queue_hint.setText('请等待图片处理、AI 请求或浏览器填写结束后再删除任务。');return
+        if not records:
+            self.queue_hint.setText('请先勾选要删除的任务。');return
+        if not self.flush_copy():return
+        track=self.host.current_track();keys=[r['id'] for r in records]
+        prompt=QMessageBox(self);prompt.setWindowTitle('删除任务');prompt.setIcon(QMessageBox.Warning)
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setText(f'确定删除 {len(keys)} 个本地任务？\n\n'+
+                       '\n'.join((r.get('copy_title') or '未填写标题')+' · '+r['id'][:8] for r in records[:8])+
+                       ('\n其余任务见详细信息。' if len(records)>8 else '')+
+                       '\n\n将删除这些任务的文案、图文版本、处理及填写记录，并移出本次清单。'
+                       '\n原始笔记、商品和图片文件保留。此操作无法直接撤销。'
+                       '\n已发布、待核实或正在处理的任务不能删除。')
+        prompt.setDetailedText('\n'.join(r['id']+' · '+(r.get('copy_title') or '未填写标题') for r in records))
+        yes=prompt.addButton('删除任务',QMessageBox.AcceptRole)
+        cancel=prompt.addButton('取消',QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel);prompt.exec()
+        if prompt.clickedButton()!=yes:return
+        def success(count):
+            self.clear();self.reload()
+            self.queue_hint.success(f'已删除 {count} 个任务，图片文件已保留。')
+        self.host.busy(lambda:self.service.delete_tasks(track,keys),success,operation='删除任务')
+
     def check_tasks(self, checked):
         with QSignalBlocker(self.tasks):
             for i in range(self.tasks.count()):
@@ -351,7 +463,9 @@ class ProductionWidget(QWidget):
             with QSignalBlocker(self.products):
                 for p in products:
                     self.products.addItem((p['name'] or '未命名商品')+' · '+p['external_id'], p['id'])
-                    if paths[p['id']]: self.products.setItemIcon(self.products.count()-1, QIcon(QPixmap(str(paths[p['id']][0]))))
+                    from .product_widgets import PRODUCT_ROLE
+                    self.products.setItemData(self.products.count()-1, dict(name=p['name'],external_id=p['external_id'],paths=[str(path) for path in paths[p['id']]]), PRODUCT_ROLE)
+                    self.products.setItemData(self.products.count()-1, p['name']+'\nID：'+p['external_id'], Qt.ToolTipRole)
                 i = self.products.findData(product)
                 if i >= 0: self.products.setCurrentIndex(i)
             self.host.plan_form.sync()

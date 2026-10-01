@@ -35,6 +35,34 @@ def seed(w, tmp_path):
     return track, other, product, photos
 
 
+def test_delete_task_buttons_cancel_batch_and_product_cleanup(tmp_path,monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    window=MainWindow(Runtime(tmp_path/'data'));w=window.library;ui=w.production
+    try:
+        track,_,product,_=seed(w,tmp_path)
+        keys=ui.service.create_plan(ui.service.preview(track,product,'spread',5,2))
+        ui.reload(keys[0]);settle(w)
+        ui.delete_checked_button.click();settle(w)
+        assert '请先勾选' in ui.queue_hint.text()
+        ui.tasks.currentItem().setCheckState(Qt.Checked)
+        accepted=False
+        def confirm(dialog):
+            assert dialog.defaultButton().text()=='取消'
+            next(b for b in dialog.buttons() if b.text()==('删除任务' if accepted else '取消')).click()
+            return 0
+        monkeypatch.setattr(QMessageBox,'exec',confirm)
+        ui.delete_checked_button.click();settle(w)
+        assert len(ui.service.list_drafts(track))==2
+        accepted=True;ui.copy.editors['title'].setPlainText('删除前尚未自动保存')
+        ui.delete_checked_button.click();settle(w)
+        assert len(ui.service.list_drafts(track))==1 and ui.tasks.count()==1
+        ui.check_tasks(True);ui.delete_checked_button.click();settle(w)
+        assert ui.tasks.count()==0 and ui.copy.key is None and ui.detail is None
+        w.service.delete_product(track,product)
+        assert w.service.list_products(track)==[]
+    finally:window.close();w.close_service()
+
+
 def test_plan_preview_import_single_replace_versions_and_switch(tmp_path, monkeypatch):
     window = MainWindow(Runtime(tmp_path/'data')); w = window.library; ui = w.production
     try:

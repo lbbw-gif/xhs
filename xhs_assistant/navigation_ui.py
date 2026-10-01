@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
 )
 
 GROUPS = {
-    '资料管理': ('商品库', '对标笔记', '管理赛道'),
+    '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道'),
     '内容制作': ('任务编排', '制作计划'),
     '发布工作台': ('发布前填写', '账号连接', '填写记录'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
@@ -40,7 +40,7 @@ class WorkspaceNavigation(QWidget):
         self.section = QLabel(); self.section.setObjectName('muted'); side.addWidget(self.section)
         self.items = QListWidget(); self.items.setObjectName('secondaryNav'); self.items.setSpacing(3)
         self.items.currentTextChanged.connect(self.navigate); side.addWidget(self.items, 1)
-        hint = QLabel('填写仅限 4 号窗口'); hint.setWordWrap(True); hint.setObjectName('muted'); side.addWidget(hint)
+        hint = QLabel('填写使用赛道绑定窗口'); hint.setWordWrap(True); hint.setObjectName('muted'); side.addWidget(hint)
         body.addWidget(self.sidebar)
         content = QWidget(); cv = QVBoxLayout(content); cv.setContentsMargins(24, 20, 24, 12); cv.setSpacing(12)
         row = QHBoxLayout(); self.title = QLabel(); self.title.setObjectName('pageTitle')
@@ -52,7 +52,7 @@ class WorkspaceNavigation(QWidget):
         host.tabs.tabBar().hide(); host.tabs.setObjectName('businessPages'); cv.addWidget(host.tabs, 1)
         body.addWidget(content, 1)
         host.tabs.currentChanged.connect(self.sync_legacy_selection)
-        self.navigate('商品库')
+        self.navigate('对标笔记')
 
     @property
     def controls(self):
@@ -75,6 +75,9 @@ class WorkspaceNavigation(QWidget):
         with QSignalBlocker(self.items):
             self.items.clear(); self.items.addItems(GROUPS[group]); self.items.setCurrentRow(GROUPS[group].index(name))
         with QSignalBlocker(self.host.tabs): self.host.tabs.setCurrentWidget(self.pages[name])
+        if name == '管理赛道': self.host.refresh_managed_tracks()
+        if name == '话题库': self.host.topic_library.refresh()
+        if name == '账号连接': self.host.refresh_account_panel()
         self.search_box.setVisible(name in ('商品库', '对标笔记', '任务编排'))
         if name in ('填写记录', '操作日志'):
             log = self.host.operation_log

@@ -43,6 +43,9 @@ class Copywriting:
             row = self.require(c, track, key)
             sources = {}
             for field, version in json.loads(row['sources']).items():
+                if isinstance(version, dict):
+                    sources[field] = {'id':'topic-pool','title':'手动编辑话题' if version.get('manual') else '话题库逐项抽取', 'topics':row['topics']}
+                    continue
                 found = rows(c, 'SELECT * FROM note_versions WHERE id=?', (version,)) if version else []
                 sources[field] = found[0] if found else None
             return {'current': row, 'sources': sources,
@@ -99,13 +102,39 @@ class Copywriting:
             if row['revision'] != revision: raise ValueError('预览期间草稿已变化，请重新预览。')
             merged_sources = json.loads(row['sources'])
             for f in values:
+                if f == 'topics' and isinstance(sources[f], dict):
+                    from .topics import Topics
+                    if Topics.validate(c,track,sources[f]) != values[f]: raise ValueError('话题候选内容不匹配。')
+                    merged_sources[f] = sources[f]
+                    continue
                 source = rows(c, '''SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id
                     WHERE v.id=? AND n.track_id=?''', (sources[f], track))
-                if not source or source[0][f] != values[f] or not values[f].strip():
+                from .topics import clean_body
+                expected = clean_body(source[0][f]) if source and f=='body' and preview.get('independent') else source[0][f] if source else None
+                if not source or expected != values[f] or not values[f].strip():
                     raise ValueError('参考文案来源不匹配或内容为空。')
+                c.execute('INSERT OR IGNORE INTO draft_sources VALUES (?,?)', (key,sources[f]))
                 merged_sources[f] = sources[f]
-            return self.update(c, key, row, values, '采用随机参考文案', merged_sources)
+            adopted_values = values
+            if 'topics' in values and 'body' not in values and preview.get('clean_body'):
+                from .topics import clean_body
+                adopted_values = {**values,'body':clean_body(row['body'])}
+            return self.update(c, key, row, adopted_values, '采用随机参考文案', merged_sources)
         return self.db.submit(write).result()
+
+    def independent_preview(self, track, fields, previous=None, quantity=None, old_topics=''):
+        from .sampling import choose_sources
+        from .topics import Topics, clean_body, parse_topics
+        if not fields or len(set(fields))!=len(fields) or any(f not in FIELDS for f in fields):
+            raise ValueError('请先勾选要随机的标题、正文或话题。')
+        versions=[self.library.note_versions(n['id'])[0] for n in self.library.list_notes(track)]
+        chosen=choose_sources(versions,[f for f in fields if f!='topics'],previous)
+        values={f:clean_body(r[f]) if f=='body' else r[f] for f,r in chosen.items()}
+        sources={f:r['id'] for f,r in chosen.items()}
+        if 'topics' in fields:
+            sample=Topics(self.library).sample(track,quantity,parse_topics(old_topics))
+            values['topics']=', '.join(t['name'] for t in sample['items']); sources['topics']=sample
+        return dict(values=values,sources=sources,only_one=len(versions)==1,independent=True)
 
     def start_job(self, track, key, fields, prompts, config):
         if not fields or len(set(fields)) != len(fields) or any(f not in FIELDS for f in fields):

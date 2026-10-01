@@ -178,14 +178,16 @@ def test_upgrade_schema3_preserves_images_and_seeds_text(setup, tmp_path):
     c = sqlite3.connect(path)
     for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
     c.execute('DROP TABLE operation_events')
-    for table in ('browser_fill_attempts', 'publication_queue', 'publication_records', 'reviews', 'image_jobs', 'copy_jobs', 'copy_history', 'copy_drafts', 'copy_preferences'): c.execute('DROP TABLE '+table)
+    for table in ('track_browser_bindings', 'browser_fill_attempts', 'publication_queue', 'publication_records', 'reviews', 'image_jobs', 'copy_jobs', 'copy_history', 'copy_drafts', 'copy_preferences'): c.execute('DROP TABLE '+table)
+    for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
     c.execute('PRAGMA user_version=3'); c.commit(); c.close()
     r = Runtime(target)
     try:
         fresh = Copywriting(Library(r)).get(track, keys[0])
         assert fresh['current']['title'].startswith('标题') and fresh['current']['revision'] == 1
         assert len(Production(Library(r)).list_drafts(track)) == 2
-        assert len(list((target/'backups').glob('before-v9-*.sqlite3'))) == 1
+        from xhs_assistant.schema import VERSION
+        assert len(list((target/'backups').glob(f'before-v{VERSION}-*.sqlite3'))) == 1
     finally: r.close()
 
 

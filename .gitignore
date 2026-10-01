@@ -13,3 +13,5 @@ __pycache__/
 *.log
 
 /settings.json
+/用户资料/
+/资料归档/

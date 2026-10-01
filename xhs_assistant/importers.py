@@ -66,6 +66,7 @@ class Candidate:
     fingerprint: str = ''
     status: str = '新增'
     selected: bool = True
+    image_match: str = ''
 
 
 def image_index(path):
@@ -134,16 +135,37 @@ def preview_notes(workbook, attachments):
                              value('笔记话题'),value('笔记链接'),source=str(Path(workbook).resolve())+'#'+sheet)
             if not item.title.strip(): item.warnings.append('缺标题')
             if not item.body.strip(): item.warnings.append('缺正文')
-            names = [n.strip() for n in re.split(r'[,，\n]',value('笔记图片').replace('\\n','\n')) if n.strip()]
+            attachment_text=value('附件名称','笔记图片').replace('\\n','\n')
+            separated=re.sub(r'(\.(?:jpg|jpeg|png|webp|bmp))\s*[,，\n]+\s*',lambda m:m[1]+'\x00',attachment_text,flags=re.I)
+            names=[n.strip() for n in separated.split('\x00') if n.strip()]
             if not names: item.warnings.append('缺附件名称')
-            for filename in names:
-                matches = index.get(unicodedata.normalize('NFC',filename).casefold(),[])
-                if len(matches) != 1:
-                    item.warnings.append(('缺附件：' if not matches else '重名附件：')+filename)
-                    continue
-                image = matches[0]
-                image.digest = hashlib.sha256(image.read()).hexdigest()
-                item.images.append(image)
+            exact = [index.get(unicodedata.normalize('NFC',name).casefold(),[]) for name in names]
+            if names and all(len(matches)==1 for matches in exact):
+                item.images = [matches[0] for matches in exact]
+                item.image_match = '按附件名称匹配，顺序与表格一致'
+            elif names and not any(exact) and item.external_id.strip():
+                pattern=re.compile(re.escape(item.external_id.strip())+r'(?:\((\d+)\))?\.[^.]+$',re.I)
+                numbered=[]
+                for matches in index.values():
+                    for image in matches:
+                        match=pattern.fullmatch(image.name)
+                        if match:numbered.append((int(match[1]) if match[1] else 0,image))
+                numbered.sort(key=lambda pair:pair[0])
+                if len(numbered)==len(names) and [n for n,_ in numbered]==list(range(len(names))):
+                    item.images=[image for _,image in numbered]
+                    item.image_match='按笔记 ID 和数字顺序匹配：原名、(1)、(2)…'
+                else:
+                    item.warnings.append(f'附件名未匹配；按笔记 ID 找到 {len(numbered)} 张，表格列出 {len(names)} 张，数量或编号不一致，请核对')
+                    item.selected=False
+            else:
+                for filename,matches in zip(names,exact):
+                    if len(matches)!=1:
+                        item.warnings.append(('缺附件：' if not matches else '重名附件：')+filename)
+                        item.selected=False
+                    else:item.images.append(matches[0])
+                if not names:item.selected=False
+            for image in item.images:
+                image.digest=hashlib.sha256(image.read()).hexdigest()
             if not item.external_id.strip():
                 item.warnings.append('缺笔记ID，按来源链接或内容识别重复')
             key = item.external_id.strip() or item.link.strip()
@@ -173,4 +195,28 @@ def preview_products(directory):
         if not item.images: item.warnings.append('无图片，可稍后补充')
         result.append(item)
     if not result: raise ValueError('未找到商品ID文件夹或图片。')
+    return result
+
+
+def preview_product_workbook(workbook):
+    """Read product export IDs as text without evaluating formulas or fetching images."""
+    result=[];found=False
+    for sheet,rows in worksheets(workbook):
+        headers=None
+        for row in rows:
+            if headers is None:
+                mapped={v.strip().replace(' ','').casefold():k for k,v in row.items()}
+                identity=next((mapped[n] for n in ('itemid','商品id') if n in mapped),None)
+                title=next((mapped[n] for n in ('商品标题','商品名称') if n in mapped),None)
+                if identity and title:headers=(identity,title);found=True
+                continue
+            if not any(v.strip() for v in row.values()):continue
+            key=row.get(headers[0],'').strip();name=row.get(headers[1],'').strip()
+            item=Candidate('product',key,name,source=str(Path(workbook).resolve())+'#'+sheet)
+            if not key or not re.fullmatch(r'[A-Za-z0-9_-]+',key):
+                item.warnings.append('商品 ID 缺失或格式异常，请核对');item.selected=False
+            if not name:item.warnings.append('缺商品名称，可在预览中补充')
+            result.append(item)
+    if not found:raise ValueError('未找到商品表头：需要 itemId/商品ID 和 商品标题/商品名称。')
+    if not result:raise ValueError('表格中没有商品记录。')
     return result

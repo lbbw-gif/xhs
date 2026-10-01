@@ -2,9 +2,9 @@
 from .library import rows, now
 
 
-STATUS_SQL = """CASE WHEN EXISTS(SELECT 1 FROM publication_records r WHERE r.draft_id=d.id AND r.state='succeeded')
- THEN '已发布' WHEN EXISTS(SELECT 1 FROM publication_records r WHERE r.draft_id=d.id AND r.state='uncertain')
- THEN '待核实' ELSE '未发布' END"""
+STATUS_SQL = """CASE WHEN EXISTS(SELECT 1 FROM publication_records r WHERE r.draft_id=d.id AND r.state='uncertain')
+ THEN '待核实' WHEN EXISTS(SELECT 1 FROM publication_records r WHERE r.draft_id=d.id AND r.state='succeeded')
+ THEN '已发布' ELSE '未发布' END"""
 
 
 class PublicationPlan:

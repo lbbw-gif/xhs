@@ -9,6 +9,41 @@ from .publication_plan import STATUS_SQL
 
 
 class Production:
+    def delete_tasks(self, track, keys):
+        """Delete an entire confirmed batch atomically, retaining shared image files."""
+        keys = list(dict.fromkeys(keys))
+        if not keys: raise ValueError('请先选择任务。')
+        def delete(c):
+            c.execute('BEGIN IMMEDIATE')
+            items = set()
+            for key in keys:
+                draft = c.execute('SELECT item_id FROM drafts WHERE id=? AND track_id=?', (key,track)).fetchone()
+                if not draft: raise ValueError('任务不存在或不属于当前赛道，请刷新后重试。')
+                if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state IN ('succeeded','uncertain')", (key,)).fetchone():
+                    raise ValueError('包含已发布或发布结果待核实的任务，不能删除；整批任务均已保留。')
+                for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'"),
+                                      ('browser_fill_attempts', "'running'")):
+                    if c.execute(f'SELECT 1 FROM {table} WHERE draft_id=? AND state IN ({states})', (key,)).fetchone():
+                        raise ValueError('任务正在处理或填写，请停止并等待结束后再删除；整批任务均已保留。')
+                items.add(draft[0])
+            for key in keys:
+                for table in ('publication_queue','publication_records','browser_fill_attempts','reviews',
+                              'image_jobs','copy_jobs','copy_history','copy_drafts','draft_revisions'):
+                    c.execute(f'DELETE FROM {table} WHERE draft_id=?', (key,))
+                c.execute('UPDATE image_slots SET adopted_version_id=NULL WHERE draft_id=?', (key,))
+                c.execute('DELETE FROM image_versions WHERE slot_id IN (SELECT id FROM image_slots WHERE draft_id=?)', (key,))
+                c.execute('DELETE FROM image_slots WHERE draft_id=?', (key,))
+                c.execute('DELETE FROM drafts WHERE id=?', (key,))
+                c.execute("INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)",
+                          (now(),'内容制作',key,'信息','删除任务','已删除本地任务及其版本记录，图片文件保留。'))
+            for item in items:
+                plan = c.execute('SELECT plan_id FROM plan_items WHERE id=?', (item,)).fetchone()[0]
+                c.execute('DELETE FROM plan_items WHERE id=? AND NOT EXISTS(SELECT 1 FROM drafts WHERE item_id=?)', (item,item))
+                c.execute('DELETE FROM production_plans WHERE id=? AND NOT EXISTS(SELECT 1 FROM plan_items WHERE plan_id=?)', (plan,plan))
+            return len(keys)
+        with self.library.lock:
+            return self.db.submit(delete).result()
+
     def __init__(self, library):
         self.library = library
         self.db = library.db
@@ -64,7 +99,11 @@ class Production:
             ref = random.choice(refs) if refs else None
             entries.append({'source_version_id': ref['id'] if ref else None,
                             'images': json.loads(ref['images']) if ref else []})
-        return {'track': track, 'product_id': product_id, 'mode': mode,
+        from .topics import Topics
+        topics=Topics(self.library)
+        pool=[dict(id=t['id'],name=t['name'],versions=[s['id'] for s in topics.sources(track,t['id'])])
+              for t in topics.list(track) if t['enabled'] and (t['manual'] or t['source_count'])]
+        return {'track': track, 'product_id': product_id, 'mode': mode, 'topic_pool':pool,'topic_quantity':topics.quantity(track),
                 'target': target if mode == 'spread' else None, 'entries': entries,
                 'statistics': self.statistics(track, product_id, target), 'references': refs}
 
@@ -103,6 +142,10 @@ class Production:
                 c.execute('INSERT INTO plan_items VALUES (?,?,?,?,?,?,?)',
                           (item, plan, product_id, target, len(entries), encode(statistics), encode(product)))
                 keys = []
+                if 'topic_quantity' in preview:
+                    number=preview['topic_quantity']
+                    if type(number) is not int or not 1<=number<=100:raise ValueError('话题数量无效。')
+                    c.execute('INSERT INTO topic_preferences VALUES (?,?) ON CONFLICT(track_id) DO UPDATE SET quantity=excluded.quantity',(track,number))
                 for entry in entries:
                     self._reference(c, track, entry['source_version_id'], entry['images'])
                     key = uuid4().hex
@@ -113,6 +156,28 @@ class Production:
                     self._snapshot(c, key, '创建制作任务')
                     from .copywriting import seed_copy
                     seed_copy(c, key)
+                    if 'values' in entry:
+                        from .copywriting import Copywriting
+                        from .topics import Topics, clean_body, parse_topics, body_topics
+                        values,sources=entry['values'],entry['sources']
+                        if set(values)!={'title','body','topics'} or set(sources)!=set(values):raise ValueError('预览字段不完整。')
+                        for field,value in values.items():
+                            source=sources[field]
+                            if field=='topics' and isinstance(source,dict):
+                                if source.get('manual') is True:
+                                    expected=', '.join(parse_topics(value))
+                                else:expected=Topics.validate(c,track,source)
+                            elif source is None:
+                                expected=''
+                            else:
+                                found=rows(c,'SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE v.id=? AND n.track_id=?',(source,track))
+                                if not found:raise ValueError('参考来源已变化。')
+                                r=found[0]
+                                expected=clean_body(r['body']) if field=='body' else ', '.join(dict.fromkeys(parse_topics(r['topics'])+body_topics(r['body']))) if field=='topics' else r[field]
+                                c.execute('INSERT OR IGNORE INTO draft_sources VALUES (?,?)',(key,source))
+                            if expected!=value:raise ValueError('预览内容与来源不匹配，请重新预览。')
+                        row=rows(c,'SELECT * FROM copy_drafts WHERE draft_id=?',(key,))[0]
+                        Copywriting.update(c,key,row,values,'采用创建前独立取材',sources)
                     keys.append(key)
                 return keys
             return self.db.submit(save).result()

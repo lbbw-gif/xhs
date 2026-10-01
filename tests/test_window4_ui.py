@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from unittest.mock import Mock
 import pytest
 from xhs_assistant.integrations.window4 import Window4Client, Window4Adapter, BASE
+from xhs_assistant.integrations.track_browser import TrackBrowserAdapter
 from xhs_assistant.browser_fill import FillError, BrowserFill
 from tests.test_production_ui import APP,seed,settle
 from test_browser_fill_ui import poll
@@ -33,15 +34,16 @@ def test_window4_transport_rejects_other_profiles_and_endpoints(monkeypatch):
 
 def test_gui_real_mode_binds_only_on_click_and_logs_actual_fill(tmp_path,monkeypatch):
     account=dict(base_url=BASE,profile_id='four',sequence=4,account_id='account-1',account_name='test four')
-    bind=Mock(return_value=account);monkeypatch.setattr(Window4Adapter,'bind',bind)
+    bind=Mock(return_value=account);monkeypatch.setattr(TrackBrowserAdapter,'bind',bind)
     @contextmanager
     def connect(self,selected):
         assert selected==account
         yield FakePage()
-    monkeypatch.setattr(Window4Adapter,'connect',connect)
+    monkeypatch.setattr(TrackBrowserAdapter,'connect',connect)
     w=MainWindow(Runtime(tmp_path/'data'));h=w.library;p=h.production
     try:
         track,_,product,photos=seed(h,tmp_path)
+        h.service.bind_track_browsers(track,[4])
         key=p.service.create_plan(p.service.preview(track,product,'boost',None,1))[0]
         d=p.service.detail(track,key)
         p.service.import_images(track,key,d['draft']['revision'],[ImageInput(v) for v in photos[:2]],[s['id'] for s in d['slots']])
@@ -64,10 +66,11 @@ def test_gui_real_mode_binds_only_on_click_and_logs_actual_fill(tmp_path,monkeyp
 def test_account_connection_failure_clears_previous_binding(tmp_path,monkeypatch):
     w=MainWindow(Runtime(tmp_path/'data'));h=w.library;p=h.production
     try:
-        settle(h);p.browser.bound_account={'account_id':'old'}
+        settle(h);track=h.service.save_track('连接测试');h.service.bind_track_browsers(track,[4])
+        h.refresh_all(track);settle(h);p.browser.bound_account={'account_id':'old','sequence':4}
         def fail(self):raise FillError('连接失败')
-        monkeypatch.setattr(Window4Adapter,'bind',fail)
-        p.browser.connect_window4();poll(p.browser)
+        monkeypatch.setattr(TrackBrowserAdapter,'bind',fail)
+        p.browser.connect_selected();poll(p.browser)
         assert p.browser.bound_account is None
         assert '连接失败' in h.account_summary.text()
     finally:settle(h);w.close();h.close_service()

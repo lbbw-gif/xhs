@@ -47,6 +47,8 @@ def test_v8_migration_and_interrupted_job_are_traceable(scene):
     with sqlite3.connect(root/'xhs.sqlite3') as c:
         for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'operation_%'").fetchall():
             c.execute('DROP TRIGGER '+name)
+        c.execute('DROP TABLE track_browser_bindings')
+        for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
         c.execute('DROP TABLE operation_events');c.execute('PRAGMA user_version=8')
     r=Runtime(root)
     try:
@@ -54,7 +56,8 @@ def test_v8_migration_and_interrupted_job_are_traceable(scene):
         assert len(rows)==2
         assert any(row['stage'].startswith('历史状态') for row in rows)
         assert rows[0]['level']=='提醒'
-        assert len(list((root/'backups').glob('before-v9-*.sqlite3')))==1
+        from xhs_assistant.schema import VERSION
+        assert len(list((root/'backups').glob(f'before-v{VERSION}-*.sqlite3')))==1
     finally:r.close()
 
 

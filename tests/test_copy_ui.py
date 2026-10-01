@@ -11,6 +11,7 @@ from xhs_assistant.copy_ui import CopyWorkbench, CompareDialog, SettingsDialog
 from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.production import Production
 from xhs_assistant.storage import Runtime
+from xhs_assistant.importers import Candidate
 
 
 def build(tmp_path):
@@ -98,6 +99,8 @@ def test_save_failure_keeps_edits_and_blocks_switch_and_close(tmp_path, monkeypa
 def test_reference_preview_cancel_and_adopt(tmp_path, monkeypatch):
     window, host, dialog, keys = build(tmp_path)
     try:
+        # Independent title/body sampling requires two different source notes.
+        host.service.import_items(dialog.track,[Candidate('note','second','参考笔记','原文',source_key='second',fingerprint='second')])
         dialog.fields['topics'].setChecked(False)
         dialog.editors['body'].setPlainText('手动草稿'); dialog.flush()
         monkeypatch.setattr(CompareDialog, 'exec', lambda self: QDialog.Rejected)

@@ -183,21 +183,28 @@ class CopyWorkbench(QDialog):
             self.current_heading = QLabel('当前文案 · 可直接修改'); self.current_heading.setWordWrap(True); self.text_grid.addWidget(self.current_heading, 0, 1)
             self.candidate_title = QLabel('待采用文案'); self.candidate_title.setWordWrap(True); self.text_grid.addWidget(self.candidate_title, 0, 2)
         for index, f in enumerate(FIELDS):
+            from .topic_ui import TopicEditor
             check = QCheckBox(LABELS[f] if embedded else LABELS[f]+'（参与随机和 AI 改写）')
             check.setToolTip('勾选后参与随机和 AI 改写'); check.setChecked(f in self.preferences['fields']); self.fields[f] = check
-            editor = QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
-            if f != 'body': editor.setMaximumHeight((32 if f == 'title' else 36) if embedded else 75)
+            editor = TopicEditor() if f == 'topics' else QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
+            if f == 'title': editor.setMaximumHeight(32 if embedded else 75)
             self.editors[f] = editor; editor.textChanged.connect(self.changed)
             if embedded:
                 row = 1 + index
                 self.text_grid.addWidget(check, row, 0, Qt.AlignTop)
                 self.text_grid.addWidget(editor, row, 1)
-                candidate = QPlainTextEdit(); candidate.setTabChangesFocus(True); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
-                if f != 'body': candidate.setMaximumHeight(32 if f == 'title' else 36)
+                candidate = TopicEditor() if f == 'topics' else QPlainTextEdit(); candidate.setTabChangesFocus(True); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
+                if f == 'title': candidate.setMaximumHeight(32)
                 self.candidate_editors[f] = candidate; self.text_grid.addWidget(candidate, row, 2)
                 self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
             else:
                 tv.addWidget(check); tv.addWidget(editor, 1 if f == 'body' else 0)
+        from .topic_ui import TopicCount
+        topic_actions=QHBoxLayout();tv.addLayout(topic_actions)
+        topic_actions.addWidget(QLabel('随机话题数量'))
+        self.topic_quantity=TopicCount();topic_actions.addWidget(self.topic_quantity)
+        self.random_topics_button=button('随机话题',lambda:self.random_reference(fields=['topics']),topic_actions)
+        topic_actions.addStretch()
         from .title_policy import RULE
         self.title_count = self.current_heading if embedded else QLabel()
         self.title_count.setToolTip(RULE)
@@ -238,6 +245,8 @@ class CopyWorkbench(QDialog):
         locked = self.fill_locked
         for editor in self.editors.values(): editor.setReadOnly(locked)
         self.random_button.setEnabled(not locked)
+        self.random_topics_button.setEnabled(not locked)
+        self.topic_quantity.setEnabled(not locked)
         self.save_button.setEnabled(not locked)
         self.generate_button.setEnabled(not locked and self.future is None)
         self.adopt_button.setEnabled(not locked and (self.candidate_adoptable if self.embedded else True))
@@ -287,6 +296,10 @@ class CopyWorkbench(QDialog):
             if self.embedded: self.hide_candidate()
         self.key = key; self.state = state; self.current = state['current']; self.loading = True
         for f in FIELDS: self.editors[f].setPlainText(self.current[f])
+        from .topics import Topics
+        topic_service=Topics(self.library)
+        self.topic_quantity.setValue(topic_service.quantity(self.track))
+        self.editors['topics'].set_suggestions([t['name'] for t in topic_service.list(self.track) if t['enabled']])
         self.loading = False; self.dirty = False
         p = detail['product']; features = p['features'] or '未填写'
         self.product_info.setText(p['name']+'\n商品 ID：'+p['external_id']+'\n特征：'+features[:80]+('…' if len(features)>80 else ''))
@@ -325,19 +338,31 @@ class CopyWorkbench(QDialog):
         source = {f: self.state['sources'][f][f] if self.state['sources'][f] else '' for f in FIELDS}
         CompareDialog(self, {}, self.values(), source, candidate_label='参考原文').exec()
 
-    def random_reference(self):
+    def random_reference(self, fields=None):
         if self.fill_locked: return
         if not self.flush(): return
         try:
             self.prefs()
             key, revision = self.key, self.current['revision']
-            preview = self.service.random_preview(self.track, self.preferences['fields'], self.previous_reference)
-            self.previous_reference = next(iter(preview['sources'].values()))
+            from .topics import Topics, clean_body
+            Topics(self.library).save_quantity(self.track,self.topic_quantity.value())
+            preview = self.service.independent_preview(self.track, fields or self.preferences['fields'], self.previous_reference,
+                self.topic_quantity.value(),self.editors['topics'].toPlainText())
+            self.previous_reference = preview['sources']
+            if 'topics' in preview['values'] and 'body' not in preview['values'] and clean_body(self.current['body']) != self.current['body']:
+                answer=QMessageBox.question(self,'正文中含旧话题','采用新话题时，同时移除正文中的 #名称[话题]# 标记？正文其他文字保留。',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
+                if answer != QMessageBox.Yes: return
+                preview['clean_body']=True
             label = '采用'+ '、'.join(LABELS[f] for f in preview['values'])
-            hint = '当前只有一篇合适的参考笔记。' if preview['only_one'] else '仅采用本次勾选项；再次点击随机可换一组参考。'
+            hint = '各项独立取材，话题逐项抽取；采用前不会改动草稿。'
+            if preview.get('only_one') and any(f!='topics' for f in preview['values']):hint+=' 当前只有一篇可用参考笔记。'
+            if isinstance(preview['sources'].get('topics'),dict):
+                sample=preview['sources']['topics'];hint+=f" 话题池 {sample['available']} 个，本次抽取 {len(sample['items'])} 个。"
             if self.embedded:
                 self.random_candidate = (key, revision, preview)
-                self.show_candidate(preview['values'], '随机参考', True)
+                display_values={**preview['values']}
+                if preview.get('clean_body'):display_values['body']=clean_body(self.current['body'])
+                self.show_candidate(display_values, '随机参考', True)
                 self.ai_status.setText(hint); return
             dialog = CompareDialog(self, {}, self.values(), preview['values'], label, '随机参考', hint)
             if dialog.exec() == QDialog.Accepted:
