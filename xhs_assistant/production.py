@@ -158,7 +158,7 @@ class Production:
                     seed_copy(c, key)
                     if 'values' in entry:
                         from .copywriting import Copywriting
-                        from .topics import Topics, clean_body, parse_topics, body_topics
+                        from .topics import Topics, clean_body, parse_topics
                         values,sources=entry['values'],entry['sources']
                         if set(values)!={'title','body','topics'} or set(sources)!=set(values):raise ValueError('预览字段不完整。')
                         for field,value in values.items():
@@ -173,7 +173,7 @@ class Production:
                                 found=rows(c,'SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE v.id=? AND n.track_id=?',(source,track))
                                 if not found:raise ValueError('参考来源已变化。')
                                 r=found[0]
-                                expected=clean_body(r['body']) if field=='body' else ', '.join(dict.fromkeys(parse_topics(r['topics'])+body_topics(r['body']))) if field=='topics' else r[field]
+                                expected=clean_body(r['body']) if field=='body' else ', '.join(parse_topics(r['topics'])) if field=='topics' else r[field]
                                 c.execute('INSERT OR IGNORE INTO draft_sources VALUES (?,?)',(key,source))
                             if expected!=value:raise ValueError('预览内容与来源不匹配，请重新预览。')
                         row=rows(c,'SELECT * FROM copy_drafts WHERE draft_id=?',(key,))[0]

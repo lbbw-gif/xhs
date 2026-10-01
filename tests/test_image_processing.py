@@ -454,8 +454,8 @@ def test_task_table_separates_statuses_and_preserves_checks(tmp_path,monkeypatch
         ui.service.create_plan(ui.service.preview(t,product,'boost',None,2));ui.reload();settle(host)
         window.showMaximized();host.tabs.setCurrentWidget(ui);APP.processEvents()
         assert [ui.tasks.horizontalHeaderItem(i).text() for i in (5,6)]==['发布状态','图片处理状态']
-        assert ui.processing.start.parentWidget() is ui
-        assert ui.processing.retry.parentWidget() is ui.image_pane
+        assert ui.processing.start.parentWidget() is ui.batch_toolbar
+        assert ui.processing.retry.parentWidget() is ui.single_processing
         assert ui.processing.retry.text()=='处理当前图片'
         ui.tasks.item(0).setCheckState(Qt.Checked)
         record=ui.tasks.item(0).data(Qt.UserRole);draft=record['id']

@@ -1,0 +1,4 @@
+interface:
+  display_name: "小红书应用修图助手"
+  short_description: "按篇读取应用任务包，逐张替换耳饰并保存进度，输出可回传的成品清单"
+  default_prompt: "请使用 $xhs-app-image-assistant 处理我提供的 request.json 任务包，逐张修图并保存结果，不自动重试。"

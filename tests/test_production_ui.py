@@ -68,14 +68,8 @@ def test_plan_preview_import_single_replace_versions_and_switch(tmp_path, monkey
     try:
         track, other, product, photos = seed(w, tmp_path)
         window.show(); w.tabs.setCurrentWidget(ui)
-        preview = ui.service.preview(track, product, 'spread', 5, 2)
-        def plan_exec(dialog):
-            assert dialog.gallery.count() == 2
-            dialog.gallery.setCurrentRow(1); dialog.move(first=True)
-            dialog.on_save(dialog.preview); settle(w)
-            return QDialog.Accepted
-        monkeypatch.setattr(PlanPreview, 'exec', plan_exec)
-        ui.confirm_plan(preview); settle(w)
+        form=w.plan_form;form.sync();form.mode.setCurrentIndex(1);form.quantity.setValue(2)
+        form.preview();settle(w)
         assert ui.tasks.count() == 2 and ui.gallery.count() == 2
         assert '未知' in ui.summary.text() and '商品 ID：00001' in ui.info.text()
         key = ui.detail['draft']['id']; original_slots = [s['id'] for s in ui.active_slots()]
@@ -125,15 +119,13 @@ def test_failed_plan_save_keeps_preview_and_input(tmp_path, monkeypatch):
     window = MainWindow(Runtime(tmp_path/'data')); w = window.library; ui = w.production
     try:
         track, _, product, _ = seed(w, tmp_path)
-        preview = ui.service.preview(track, product, 'spread', 5, 1)
+        form=w.plan_form;form.sync();form.quantity.setValue(2);form.show()
         def fail(*args): raise OSError('模拟磁盘写入失败')
-        monkeypatch.setattr(Production, 'create_plan', fail)
-        def inspect(dialog):
-            dialog.on_save(dialog.preview); settle(w)
-            assert dialog.isEnabled() and '模拟磁盘写入失败' in dialog.error.text()
-            assert dialog.gallery.count() == 2 and len(dialog.preview['entries']) == 1
-            return QDialog.Rejected
-        monkeypatch.setattr(PlanPreview, 'exec', inspect)
-        ui.confirm_plan(preview); settle(w)
+        with monkeypatch.context() as m:
+            m.setattr(Production, 'create_plan', fail)
+            form.preview();settle(w)
+            assert form.isEnabled() and form.isVisible()
+            assert '模拟磁盘写入失败' in form.result.text() and form.quantity.value()==2
         assert ui.tasks.count() == 0
+        form.preview();settle(w);assert ui.tasks.count()==2 and not form.isVisible()
     finally: window.close(); w.close_service()

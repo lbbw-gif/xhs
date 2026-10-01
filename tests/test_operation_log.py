@@ -48,7 +48,7 @@ def test_v8_migration_and_interrupted_job_are_traceable(scene):
         for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'operation_%'").fetchall():
             c.execute('DROP TRIGGER '+name)
         c.execute('DROP TABLE track_browser_bindings')
-        for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
+        for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
         c.execute('DROP TABLE operation_events');c.execute('PRAGMA user_version=8')
     r=Runtime(root)
     try:

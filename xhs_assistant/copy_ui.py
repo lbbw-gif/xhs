@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QComboBox, QCheckBox, QTabWidget,
+    QPushButton, QLineEdit, QPlainTextEdit, QComboBox, QCheckBox, QTabWidget,
     QDialogButtonBox, QMessageBox, QFileDialog, QSplitter, QWidget, QGridLayout)
 
 from .ai_client import ChatClient, DEFAULT_CONFIG
@@ -155,9 +155,11 @@ class CopyWorkbench(QDialog):
         if embedded: layout.setContentsMargins(0, 0, 0, 0)
         self.setStyleSheet('QPushButton { padding: 5px 8px; }')
         if embedded:
-            heading=QLabel('文案');heading.setObjectName('sectionHeading');layout.addWidget(heading)
             layout.setContentsMargins(16,16,16,16);layout.setSpacing(10)
         top = QHBoxLayout(); layout.addLayout(top)
+        self.top_actions = top
+        if embedded:
+            heading=QLabel('文案');heading.setObjectName('sectionHeading');top.addWidget(heading)
         task_label = QLabel('当前任务'); top.addWidget(task_label); self.tasks = QComboBox(); top.addWidget(self.tasks, 1)
         if embedded: task_label.hide(); self.tasks.hide()
         self.settings_button = button('改写设置', self.settings, top)
@@ -171,7 +173,7 @@ class CopyWorkbench(QDialog):
         if embedded: media.hide(); tv.setContentsMargins(0, 0, 0, 0)
         source_row = top if embedded else QHBoxLayout()
         if not embedded: tv.addLayout(source_row)
-        self.random_button = button('随机勾选项', self.random_reference, source_row)
+        self.random_button = QPushButton(self); self.random_button.hide()
         button('查看原文', self.view_sources, source_row)
         if embedded:source_row.addStretch()
         self.sources = QLabel(); self.sources.setWordWrap(True); tv.addWidget(self.sources)
@@ -182,28 +184,30 @@ class CopyWorkbench(QDialog):
             tv.addLayout(self.text_grid, 1)
             self.current_heading = QLabel('当前文案 · 可直接修改'); self.current_heading.setWordWrap(True); self.text_grid.addWidget(self.current_heading, 0, 1)
             self.candidate_title = QLabel('待采用文案'); self.candidate_title.setWordWrap(True); self.text_grid.addWidget(self.candidate_title, 0, 2)
+        ai_fields=QHBoxLayout();ai_fields.addWidget(QLabel('AI 改写范围'));tv.addLayout(ai_fields)
         for index, f in enumerate(FIELDS):
             from .topic_ui import TopicEditor
-            check = QCheckBox(LABELS[f] if embedded else LABELS[f]+'（参与随机和 AI 改写）')
-            check.setToolTip('勾选后参与随机和 AI 改写'); check.setChecked(f in self.preferences['fields']); self.fields[f] = check
-            editor = TopicEditor() if f == 'topics' else QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
+            check = QCheckBox(LABELS[f]);ai_fields.addWidget(check)
+            check.setToolTip('仅控制当前笔记的 AI 改写，不影响重新取材或任务勾选范围'); check.setChecked(f in self.preferences['fields']); self.fields[f] = check
+            editor = TopicEditor(allow_add=not embedded) if f == 'topics' else QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
             if f == 'title': editor.setMaximumHeight(32 if embedded else 75)
+            if f == 'topics' and embedded:editor.setPlaceholderText('暂无话题，可通过“重新随机”获取')
             self.editors[f] = editor; editor.textChanged.connect(self.changed)
             if embedded:
                 row = 1 + index
-                self.text_grid.addWidget(check, row, 0, Qt.AlignTop)
+                self.text_grid.addWidget(QLabel(LABELS[f]), row, 0, Qt.AlignTop)
                 self.text_grid.addWidget(editor, row, 1)
                 candidate = TopicEditor() if f == 'topics' else QPlainTextEdit(); candidate.setTabChangesFocus(True); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
                 if f == 'title': candidate.setMaximumHeight(32)
                 self.candidate_editors[f] = candidate; self.text_grid.addWidget(candidate, row, 2)
                 self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
             else:
-                tv.addWidget(check); tv.addWidget(editor, 1 if f == 'body' else 0)
+                tv.addWidget(QLabel(LABELS[f])); tv.addWidget(editor, 1 if f == 'body' else 0)
         from .topic_ui import TopicCount
         topic_actions=QHBoxLayout();tv.addLayout(topic_actions)
-        topic_actions.addWidget(QLabel('随机话题数量'))
-        self.topic_quantity=TopicCount();topic_actions.addWidget(self.topic_quantity)
-        self.random_topics_button=button('随机话题',lambda:self.random_reference(fields=['topics']),topic_actions)
+        topic_label=QLabel('话题数量');topic_label.hide()
+        self.topic_quantity=TopicCount();self.topic_quantity.setParent(self);self.topic_quantity.hide()
+        self.random_topics_button=QPushButton(self);self.random_topics_button.hide()
         topic_actions.addStretch()
         from .title_policy import RULE
         self.title_count = self.current_heading if embedded else QLabel()
@@ -217,7 +221,7 @@ class CopyWorkbench(QDialog):
             self.jobs.currentIndexChanged.connect(self.show_job_candidate)
         else: button('当前 / AI 结果对照', self.compare, candidate_row)
         actions = QHBoxLayout(); tv.addLayout(actions)
-        self.generate_button = button('AI 改写勾选项', self.generate, actions)
+        self.generate_button = button('AI 改写所选字段', self.generate, actions)
         self.adopt_button = button('采用所选结果', self.adopt_candidate if embedded else self.adopt, actions)
         self.save_button = button('保存草稿', self.flush, actions)
         actions.addStretch()
@@ -447,7 +451,7 @@ class CopyWorkbench(QDialog):
         self.loading = False; self.dirty = False
         with QSignalBlocker(self.tasks): self.tasks.clear()
         with QSignalBlocker(self.jobs): self.jobs.clear()
-        self.save_status.setText('选择任务继续编辑，或新建制作计划。')
+        self.save_status.setText('选择任务继续编辑，或点击“新建笔记”。')
         if self.embedded: self.hide_candidate(); self.setEnabled(False)
 
     def toggle_candidate(self):

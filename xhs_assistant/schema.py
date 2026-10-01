@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 12
+VERSION = 15
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -123,5 +123,13 @@ def migrate(conn, path, version):
         if version < 12:
             from .topics import install
             install(conn)
+        if version < 13:
+            from .topics import install_aliases
+            install_aliases(conn)
+        if version < 14:
+            from .skill_jobs import install
+            install(conn)
+        if version < 15:
+            conn.execute('''CREATE TABLE IF NOT EXISTS content_confirmations (draft_id TEXT PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE, copy_revision INTEGER, image_revision INTEGER)''')
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

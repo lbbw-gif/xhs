@@ -1,23 +1,25 @@
 from concurrent.futures import Future
-from PySide6.QtCore import Qt, QPoint
+from PySide6.QtCore import Qt, QPoint, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QComboBox
 from tests.test_production_ui import APP,seed,settle
 from xhs_assistant.app import MainWindow
 from xhs_assistant.production_ui import PlanPreview
 from xhs_assistant.storage import Runtime
 
 
-def test_inline_plan_creates_real_tasks_and_persists_copy(tmp_path,monkeypatch):
+def test_popup_creates_real_tasks_and_persists_copy(tmp_path,monkeypatch):
     w=MainWindow(Runtime(tmp_path/'data'));h=w.library;p=h.production
     try:
-        track,_,product,_=seed(h,tmp_path);w.show();h.navigate('制作计划')
+        track,_,product,_=seed(h,tmp_path);w.show();h.navigate('任务编排')
+        h.service.save_product(track,'another',name='另一个商品');p.reload();settle(h)
+        p.products.setCurrentIndex(p.products.findData(product));settle(h)
+        assert p.new_note_button.text()=='新建笔记'
+        assert h.tabs.indexOf(h.plan_form)==-1
         form=h.plan_form;form.mode.setCurrentIndex(1);form.quantity.setValue(2)
-        def accept_preview(dialog):
-            assert len(dialog.preview['entries'])==2
-            dialog.on_save(dialog.preview);settle(h);return QDialog.Accepted
-        monkeypatch.setattr(PlanPreview,'exec',accept_preview)
-        form.preview();settle(h)
+        assert form.findChildren(QComboBox)==[form.mode,form.material_mode]
+        QTimer.singleShot(0,form.preview);p.new_note_button.click();settle(h)
+        assert not form.isVisible() and h.navigation.current=='任务编排'
         assert len(p.service.list_drafts(track))==2 and '2 篇' in form.result.text()
         h.navigate('任务编排');p.tasks.setCurrentRow(0);settle(h)
         key=p.copy.key;p.copy.editors['title'].setPlainText('第二批保存验证')
@@ -45,7 +47,8 @@ def test_responsive_candidate_and_global_stop(tmp_path):
         candidate=p.copy.candidate_editors['title']
         original=p.copy.editors['title'].toPlainText()
         w.resize(1180,800);APP.processEvents();APP.processEvents()
-        assert p.upper.orientation()==Qt.Vertical and candidate.isVisible()
+        assert p.upper.orientation()==Qt.Horizontal and candidate.isVisible()
+        assert not p.content_flow.copy_preview.isVisible()
         assert p.copy.editors['title'].toPlainText()==original
         p.editor_scroll.ensureWidgetVisible(p.copy.save_button);APP.processEvents()
         point=p.copy.save_button.mapTo(p.editor_scroll.viewport(),p.copy.save_button.rect().center())
@@ -61,3 +64,20 @@ def test_responsive_candidate_and_global_stop(tmp_path):
         assert p.processing.engine.stop.is_set() and not h.processing_footer_stop.isEnabled()
     finally:
         p.processing.future=None;w.close();h.close_service()
+
+
+def test_new_note_cancel_and_busy_guard(tmp_path,monkeypatch):
+    w=MainWindow(Runtime(tmp_path/'data'));h=w.library;p=h.production
+    try:
+        track,_,product,_=seed(h,tmp_path);w.show();h.navigate('任务编排');form=h.plan_form
+        form.mode.setCurrentIndex(1);form.quantity.setValue(3)
+        QTimer.singleShot(0,form.reject);p.new_plan();settle(h)
+        assert p.service.list_drafts(track)==[] and form.quantity.value()==3
+        assert h.navigation.current=='任务编排'
+        form.show();APP.processEvents();h.future=Future()
+        form.reject();assert form.isVisible()
+        form.close();assert form.isVisible()
+        h.future=None;form.reject();assert not form.isVisible()
+        monkeypatch.setattr(p,'flush_copy',lambda:False)
+        p.new_plan();assert not form.isVisible()
+    finally:h.future=None;w.close();h.close_service()

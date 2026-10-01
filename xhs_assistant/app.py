@@ -25,7 +25,7 @@ class MainWindow(QMainWindow):
         from .navigation_ui import STYLE
         self.setStyleSheet(STYLE)
         for button in self.findChildren(QPushButton):
-            button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            button.setSizePolicy(QSizePolicy.Expanding if button.objectName()=='flowStep' else QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.last_health = runtime.db.health().result()
 
     def closeEvent(self, event):

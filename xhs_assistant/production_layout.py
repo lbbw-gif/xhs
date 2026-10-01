@@ -1,7 +1,7 @@
 """Layout for the real production workspace; business controllers remain shared."""
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu)
+    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget)
 
 
 def build_workspace(ui):
@@ -19,7 +19,7 @@ def build_workspace(ui):
     from .product_widgets import ProductComboBox
     ui.products = ProductComboBox(); ui.products.setMinimumWidth(260); ui.products.setMaximumWidth(520)
     ui.products.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed); top.addWidget(ui.products,1)
-    button('历史发布数',ui.baseline,top); button('新建制作计划',ui.new_plan,top); top.addStretch()
+    button('历史发布数',ui.baseline,top); ui.new_note_button=button('新建笔记',ui.new_plan,top); top.addStretch()
     ui.review_button = QPushButton(ui); ui.review_button.hide()
     ui.summary = QLabel(); ui.summary.setWordWrap(True); layout.addWidget(ui.summary)
 
@@ -37,17 +37,38 @@ def build_workspace(ui):
     ui.delete_checked_button=button('删除勾选任务',ui.delete_checked_tasks,checks)
     checks.addStretch()
     ui.tasks=TaskTable(compact=True);ui.tasks.setMinimumHeight(120);tasks.addWidget(ui.tasks,1)
-    ui.empty_tasks=QLabel('暂无任务\n请先选择商品，再新建制作计划。');ui.empty_tasks.setWordWrap(True);tasks.addWidget(ui.empty_tasks)
+    ui.empty_tasks=QLabel('暂无任务\n请先选择商品，再点击“新建笔记”。');ui.empty_tasks.setWordWrap(True);tasks.addWidget(ui.empty_tasks)
     queue=QHBoxLayout();tasks.addLayout(queue)
     button('加入本次清单',ui.add_to_queue,queue);button('移出清单',ui.remove_from_queue,queue);queue.addStretch()
     ui.queue_hint=StatusHint();ui.queue_hint.setWordWrap(True);tasks.addWidget(ui.queue_hint)
     ui.workspace.addWidget(ui.task_pane)
 
+    ui.editor_pane=QWidget();editor_layout=QVBoxLayout(ui.editor_pane)
+    editor_layout.setContentsMargins(0,0,0,0);editor_layout.setSpacing(10)
+    ui.editor_header=QFrame();ui.editor_header.setObjectName('workspaceCard')
+    header=QHBoxLayout(ui.editor_header);header.setContentsMargins(16,10,16,10)
+    heading=QLabel('笔记编辑');heading.setObjectName('sectionHeading');header.addWidget(heading);header.addStretch()
+    scope=QLabel('仅当前笔记');scope.setObjectName('muted');header.addWidget(scope)
+    ui.resample_button=QPushButton('重新随机');ui.resample_button.setEnabled(False)
+    ui.resample_button.setToolTip('预览并采用当前笔记的随机候选，不影响左侧勾选的其他任务')
+    ui.resample_button.setStyleSheet('QPushButton { background: #edf2ff; color: #315fd4; border: 1px solid #c5d3f4; padding: 7px 16px; border-radius: 6px; } QPushButton:hover { background: #dfe8ff; } QPushButton:disabled { color: #8491a8; background: #f2f4f7; border-color: #dce3ed; }')
+    resample_menu=QMenu(ui.resample_button)
+    from .material_sampling import LABELS
+    for kind,label in LABELS.items():
+        resample_menu.addAction(label,lambda checked=False,k=kind:ui.resample(k))
+    ui.resample_button.setMenu(resample_menu);header.addWidget(ui.resample_button)
+    editor_layout.addWidget(ui.editor_header)
+    from .skill_jobs_ui import SkillWorkspace
+    ui.workspaces=QStackedWidget()
+    ui.workspace_switch=QComboBox();ui.workspace_switch.addItems(['文案','图片制作','去暗水印','成稿确认']);ui.workspace_switch.hide()
+    # Navigation is provided by the horizontal production steps.
     ui.editor_scroll=QScrollArea();ui.editor_scroll.setWidgetResizable(True)
     ui.editor_scroll.setFrameShape(QFrame.NoFrame);ui.editor_scroll.setMinimumWidth(480)
     ui.editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     ui.upper=QSplitter(Qt.Horizontal);ui.upper.setChildrenCollapsible(False)
-    ui.editor_scroll.setWidget(ui.upper);ui.workspace.addWidget(ui.editor_scroll)
+    ui.editor_scroll.setWidget(ui.upper);ui.workspaces.addWidget(ui.editor_scroll)
+    ui.skill_workspace=SkillWorkspace(ui);ui.workspaces.addWidget(ui.skill_workspace)
+    editor_layout.addWidget(ui.workspaces,1);ui.workspace.addWidget(ui.editor_pane)
     ui.workspace.setStretchFactor(0,0);ui.workspace.setStretchFactor(1,1);ui.workspace.setSizes([300,1500])
     pane=QFrame();pane.setObjectName('workspaceCard');ui.image_pane=pane
     rv=QVBoxLayout(pane);rv.setContentsMargins(16,16,16,16);rv.setSpacing(10)
@@ -67,7 +88,6 @@ def build_workspace(ui):
     file_label=QLabel('图片文件');file_label.setMinimumWidth(56);actions.addWidget(file_label)
     button('导入成品',ui.import_images,actions);button('替换单张',ui.replace_one,actions)
     more=QPushButton('更多操作');menu=QMenu(more)
-    menu.addAction('更换参考组',ui.change_reference)
     menu.addAction('移除当前图片',ui.remove)
     menu.addAction('恢复移除图片',lambda:ui.restore_dialog.exec())
     menu.addAction('图片版本与处理历史',lambda:ui.version_dialog.exec())
@@ -84,7 +104,7 @@ def build_workspace(ui):
     ui.saved=StatusHint();ui.saved.setWordWrap(True)
     ui.processing=ProcessingPanel(ui)
     rv.addSpacing(4)
-    single=QHBoxLayout();single.setSpacing(12);rv.addLayout(single)
+    ui.single_processing=QWidget();single=QHBoxLayout(ui.single_processing);single.setContentsMargins(0,0,0,0);single.setSpacing(12);rv.addWidget(ui.single_processing)
     processing_label=QLabel('图片处理');processing_label.setMinimumWidth(56);single.addWidget(processing_label)
     single.addWidget(ui.processing.retry)
     button('版本与处理历史',lambda:ui.version_dialog.exec(),single);single.addStretch()
@@ -97,10 +117,12 @@ def build_workspace(ui):
     ui.upper.setSizes([520,760])
     ui.browser=BrowserPanel(ui);ui.browser.hide()  # Controller kept; no account controls in content editing.
 
-    toolbar=QHBoxLayout();layout.addLayout(toolbar)
-    toolbar.addWidget(ui.processing.start);toolbar.addWidget(ui.processing.configure)
-    toolbar.addWidget(ui.processing.stop_button);toolbar.addStretch()
-    button('去发布工作台',lambda:ui.host.navigate('发布前填写'),toolbar)
+    ui.batch_toolbar=QWidget();toolbar=QHBoxLayout(ui.batch_toolbar);toolbar.setContentsMargins(0,0,0,0)
+    ui.skill_prepare_checked=button('准备修图任务包',lambda:ui.skill_workspace.prepare(True),toolbar)
+    ui.skill_prepare_checked.setToolTip('仅为左侧勾选笔记准备任务包；同商品共用一次参考确认')
+    toolbar.addWidget(ui.processing.start)
+    toolbar.addStretch()
+    # The publication shortcut lives on the confirmation page.
     layout.addWidget(ui.processing.progress);layout.addWidget(ui.processing.progress_bar)
     layout.addWidget(ui.workspace,1)
     ui.loading_cover=QWidget(ui);ui.loading_cover.setFocusPolicy(Qt.StrongFocus)
@@ -112,49 +134,58 @@ def build_workspace(ui):
     ui.tasks.itemChanged.connect(lambda _:ui.processing.update_checked())
     ui.processing.update_checked()
     ui.tasks.currentRowChanged.connect(ui.show_task);ui.gallery.currentRowChanged.connect(ui.show_versions)
+    from .content_workspace import ContentWorkspace
+    ui.content_flow=ContentWorkspace(ui,layout,editor_layout,header)
 
-class ProductionPlanWidget(QWidget):
-    """Inline planning form using the original preview/save service."""
+class ProductionPlanWidget(QDialog):
+    """Modal note creation using the original preview/save service."""
     def __init__(self, production):
         from PySide6.QtWidgets import QFormLayout, QSpinBox
         from .library_ui import button
-        super().__init__(); self.ui=production;self.track=None
+        super().__init__(production.host); self.ui=production;self.product_id=None
+        self.setWindowTitle('新建笔记');self.resize(740,440)
         outer=QVBoxLayout(self);outer.setContentsMargins(20,20,20,20);outer.setSpacing(16)
         card=QFrame();card.setObjectName('workspaceCard');card.setMaximumWidth(820)
         box=QVBoxLayout(card);box.setContentsMargins(24,24,24,24);box.setSpacing(16)
-        title=QLabel('安排本轮制作');title.setObjectName('sectionHeading');box.addWidget(title)
+        title=QLabel('新建笔记');title.setObjectName('sectionHeading');box.addWidget(title)
         form=QFormLayout();form.setSpacing(16);box.addLayout(form)
-        self.products=QComboBox();self.products.setMinimumWidth(240);form.addRow('商品',self.products)
         self.mode=QComboBox();self.mode.addItem('铺品：设置累计发布目标','spread');self.mode.addItem('怼款：本轮追加制作','boost')
         form.addRow('制作方式',self.mode)
         self.target=QSpinBox();self.target.setRange(1,1000000);self.target.setValue(5);form.addRow('累计发布目标',self.target)
         self.quantity=QSpinBox();self.quantity.setRange(1,1000000);form.addRow('本次制作篇数',self.quantity)
+        self.material_mode=QComboBox();self.material_mode.addItem('同篇参考','same');self.material_mode.addItem('独立混合','mixed');form.addRow('初始取材方式',self.material_mode)
+        from .topic_ui import TopicCount
+        self.topic_quantity=TopicCount();form.addRow('每篇话题数量',self.topic_quantity)
+        self.material_hint=QLabel('同篇参考：标题、正文和整组图片来自同一篇。独立混合：三者分别取自不同笔记。话题均从话题库独立抽取。');self.material_hint.setWordWrap(True);box.addWidget(self.material_hint)
         self.message=QLabel();self.message.setWordWrap(True);box.addWidget(self.message)
         actions=QHBoxLayout();box.addLayout(actions)
-        self.preview_button=button('预览参考组',self.preview,actions)
+        self.preview_button=button('创建 1 篇笔记',self.preview,actions)
         button('修改历史发布数',self.baseline,actions);actions.addStretch()
-        self.result=QLabel('预览时可逐篇更换参考组、调整图片，再确认创建。');self.result.setWordWrap(True);box.addWidget(self.result)
+        self.result=QLabel('创建后直接进入任务编排，逐篇编辑或重新取材。');self.result.setWordWrap(True);box.addWidget(self.result)
         outer.addWidget(card)
-        button('返回任务编排',lambda:production.host.navigate('任务编排'),outer);outer.addStretch()
-        self.products.currentIndexChanged.connect(self.suggestion);self.mode.currentIndexChanged.connect(self.suggestion);self.target.valueChanged.connect(self.suggestion)
+        button('取消',self.reject,outer);outer.addStretch()
+        self.quantity.valueChanged.connect(lambda n:self.preview_button.setText(f'创建 {n} 篇笔记'))
+        self.mode.currentIndexChanged.connect(self.suggestion);self.target.valueChanged.connect(self.suggestion)
 
     def sync(self):
-        from PySide6.QtCore import QSignalBlocker
-        old=self.products.currentData()
-        with QSignalBlocker(self.products):
-            self.products.clear()
-            for i in range(self.ui.products.count()):self.products.addItem(self.ui.products.itemText(i),self.ui.products.itemData(i))
-            selected=old if self.track==self.ui.host.current_track() and old else self.ui.products.currentData()
-            self.track=self.ui.host.current_track()
-            index=self.products.findData(selected)
-            if index>=0:self.products.setCurrentIndex(index)
+        self.product_id=self.ui.products.currentData()
+        from .topics import Topics
+        self.topic_quantity.setValue(Topics(self.ui.host.service).quantity(self.ui.host.current_track()))
         self.suggestion()
+        if not self.ui.service.references(self.ui.host.current_track()):self.result.setText('没有参考笔记：同篇参考将创建空白草稿；独立混合需补充参考。')
 
     def showEvent(self,event):
         self.sync();super().showEvent(event)
 
+    def reject(self):
+        if self.ui.host.future is None:super().reject()
+
+    def closeEvent(self,event):
+        if self.ui.host.future is not None:event.ignore()
+        else:super().closeEvent(event)
+
     def suggestion(self,*_):
-        stats=self.ui.stats.get(self.products.currentData())
+        stats=self.ui.stats.get(self.product_id)
         self.preview_button.setEnabled(bool(stats))
         spread=self.mode.currentData()=='spread';self.target.setEnabled(spread)
         if not stats:self.message.setText('当前赛道暂无商品，请先到商品库添加。');return
@@ -165,11 +196,20 @@ class ProductionPlanWidget(QWidget):
         self.message.setText(f'距离发布目标差 {gap} 篇；扣除制作中、待审核及可用成稿共 {existing} 篇，建议再制作 {max(0,gap-existing)} 篇。可手动调整。')
 
     def preview(self):
-        host=self.ui.host;track=host.current_track();key=self.products.currentData()
+        host=self.ui.host;track=host.current_track();key=self.product_id
         if not key or host.future is not None:return
         mode,target,quantity=self.mode.currentData(),self.target.value(),self.quantity.value()
-        host.busy(lambda:self.ui.service.preview(track,key,mode,target,quantity),self.ui.confirm_plan,
-                  lambda exc:self.result.setText('预览失败：'+str(exc)))
+        self.setEnabled(False)
+        material_mode=self.material_mode.currentData();number=self.topic_quantity.value()
+        from .material_sampling import MaterialSampling
+        def ready(value):
+            self.setEnabled(True)
+            self.result.setText(f"已创建 {len(value['keys'])} 篇笔记。"+' '.join(value['hints']))
+            self.accept()
+            self.ui.creation_finished(value['keys'])
+            self.ui.queue_hint.setText(self.result.text())
+        def failed(exc):self.setEnabled(True);self.result.setText('创建失败，填写内容已保留：'+str(exc))
+        if not host.busy(lambda:MaterialSampling(self.ui.service).create(track,key,mode,target,quantity,material_mode,number),ready,failed):self.setEnabled(True)
 
     def baseline(self):
-        if self.products.currentData():self.ui.baseline(key=self.products.currentData())
+        if self.product_id:self.ui.baseline(key=self.product_id)

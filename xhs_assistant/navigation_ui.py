@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
 
 GROUPS = {
     '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道'),
-    '内容制作': ('任务编排', '制作计划'),
+    '内容制作': ('任务编排',),
     '发布工作台': ('发布前填写', '账号连接', '填写记录'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
 }
@@ -34,16 +34,16 @@ class WorkspaceNavigation(QWidget):
         body = QHBoxLayout(); body.setContentsMargins(0, 0, 0, 0); body.setSpacing(0); outer.addLayout(body, 1)
         self.sidebar = QFrame(); self.sidebar.setObjectName('sidebar'); self.sidebar.setFixedWidth(184)
         side = QVBoxLayout(self.sidebar); side.setContentsMargins(16, 24, 16, 16); side.setSpacing(12)
-        side.addWidget(QLabel('当前赛道')); host.tracks.setMinimumWidth(0)
-        host.tracks.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        host.tracks.setAccessibleName('当前赛道'); side.addWidget(host.tracks)
+        top.addWidget(QLabel('当前赛道')); host.tracks.setMinimumWidth(100);host.tracks.setMaximumWidth(180)
+        host.tracks.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        host.tracks.setAccessibleName('当前赛道'); top.addWidget(host.tracks)
         self.section = QLabel(); self.section.setObjectName('muted'); side.addWidget(self.section)
         self.items = QListWidget(); self.items.setObjectName('secondaryNav'); self.items.setSpacing(3)
         self.items.currentTextChanged.connect(self.navigate); side.addWidget(self.items, 1)
         hint = QLabel('填写使用赛道绑定窗口'); hint.setWordWrap(True); hint.setObjectName('muted'); side.addWidget(hint)
         body.addWidget(self.sidebar)
         content = QWidget(); cv = QVBoxLayout(content); cv.setContentsMargins(24, 20, 24, 12); cv.setSpacing(12)
-        row = QHBoxLayout(); self.title = QLabel(); self.title.setObjectName('pageTitle')
+        row = QHBoxLayout(); self.page_row=row; self.title = QLabel(); self.title.setObjectName('pageTitle')
         self.title.setFocusPolicy(Qt.StrongFocus); row.addWidget(self.title); row.addStretch()
         self.search_box = QWidget(); self.search_box.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed); sr = QHBoxLayout(self.search_box); sr.setContentsMargins(0, 0, 0, 0)
         sr.addWidget(QLabel('搜索')); host.search.setMaximumWidth(320); host.search.setMinimumWidth(180)
@@ -72,6 +72,8 @@ class WorkspaceNavigation(QWidget):
         self.current = name; self.last_page[group] = name
         for key, b in self.buttons.items(): b.setChecked(key == group)
         self.section.setText(group); self.title.setText(name)
+        self.sidebar.setVisible(group != '内容制作')
+        self.title.setVisible(group != '内容制作')
         with QSignalBlocker(self.items):
             self.items.clear(); self.items.addItems(GROUPS[group]); self.items.setCurrentRow(GROUPS[group].index(name))
         with QSignalBlocker(self.host.tabs): self.host.tabs.setCurrentWidget(self.pages[name])
@@ -79,6 +81,9 @@ class WorkspaceNavigation(QWidget):
         if name == '话题库': self.host.topic_library.refresh()
         if name == '账号连接': self.host.refresh_account_panel()
         self.search_box.setVisible(name in ('商品库', '对标笔记', '任务编排'))
+        if name == '任务编排':
+            self.host.production.layout().itemAt(0).layout().addWidget(self.search_box)
+        else: self.page_row.addWidget(self.search_box)
         if name in ('填写记录', '操作日志'):
             log = self.host.operation_log
             log.source.setCurrentText('浏览器填写' if name == '填写记录' else '全部操作')

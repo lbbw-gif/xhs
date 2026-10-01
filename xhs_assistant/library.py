@@ -166,6 +166,28 @@ class Library:
     def note_versions(self, note_id):
         return self.query('SELECT * FROM note_versions WHERE note_id=? ORDER BY rowid DESC',(note_id,))
 
+    def save_note(self, track, note_id, expected_version, title, body, topics, link):
+        """Append an edited snapshot without changing imported versions or task sources."""
+        def write(c):
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute('SELECT 1 FROM notes WHERE id=? AND track_id=?',(note_id,track)).fetchone():
+                raise ValueError('笔记不属于当前赛道。')
+            latest=rows(c,'SELECT * FROM note_versions WHERE note_id=? ORDER BY rowid DESC LIMIT 1',(note_id,))[0]
+            if latest['id']!=expected_version:raise ValueError('笔记已有新版本，请关闭编辑窗口并刷新后重试。')
+            from .topics import canonical_topics
+            values=(title,body,canonical_topics(c,track,topics),link)
+            if values==tuple(latest[k] for k in ('title','body','topics','link')):return latest['id']
+            warnings=[w for w in json.loads(latest['warnings']) if w not in ('缺标题','缺正文')]
+            if not title.strip():warnings.append('缺标题')
+            if not body.strip():warnings.append('缺正文')
+            key=uuid4().hex
+            c.execute('INSERT INTO note_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                      (key,note_id,'manual:'+key,*values,latest['images'],encode(warnings),latest['source'],now()))
+            from .topics import sync
+            sync(c,track)
+            return key
+        with self.lock:return self.db.submit(write).result()
+
     def paths(self, asset_ids):
         ids = json.loads(asset_ids) if isinstance(asset_ids,str) else asset_ids
         result=[]
@@ -267,10 +289,11 @@ class Library:
                     assets=[self.stage_asset(i) for i in item.images]
                     note_id=existing[0]['id'] if existing else uuid4().hex
                     def commit(c):
+                        from .topics import canonical_topics
                         self.register(c,assets)
                         if not existing: c.execute('INSERT INTO notes VALUES (?,?,?,?)',(note_id,track,item.source_key,item.external_id))
                         c.execute('INSERT INTO note_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)',
-                                  (uuid4().hex,note_id,item.fingerprint,item.title,item.body,item.topics,item.link,
+                                  (uuid4().hex,note_id,item.fingerprint,item.title,item.body,canonical_topics(c,track,item.topics),item.link,
                                    encode([a['id'] for a in assets]),encode(item.warnings),item.source,now()))
                         from .topics import sync
                         sync(c, track)
@@ -298,19 +321,46 @@ class Library:
             if destination.exists(): raise ValueError('备份文件已经存在，请使用新名称。')
             check=self.audit_assets()
             if check['damaged']: raise ValueError('素材缺失或损坏，不能生成完整备份：'+str(len(check['damaged'])))
+            files=[(a['path'],self.root/a['path']) for a in self.query('SELECT path FROM assets')]
+            from .skill_jobs import SkillJobs, safe_path
+            skill=SkillJobs(self)
+            skill_directories=[]
+            def skill_files(directory):
+                if (directory/'execution.lock').exists():raise ValueError('Skill 正在执行或遗留执行锁，请确认暂停并释放锁后备份。')
+                selected=[]
+                for p in directory.rglob('*'):
+                    if not p.is_file():continue
+                    relative=p.relative_to(directory).as_posix()
+                    if relative not in ('request.json','result.json') and not relative.startswith(('input/','output/')):continue
+                    safe_path(directory,relative);selected.append((p.relative_to(self.root).as_posix(),p))
+                return selected
+            for batch in skill.batches():
+                directory=skill.directory(batch)
+                skill.request(batch)
+                skill_directories.append(directory)
+                files.extend(skill_files(directory))
             staging=self.root/'cache'/('backup-'+uuid4().hex)
             staging.mkdir()
             database=staging/'xhs.sqlite3'
-            def snapshot(c):
-                with closing(sqlite3.connect(database)) as target: c.backup(target)
-            self.db.submit(snapshot).result()
-            files=[('xhs.sqlite3',database)]+[(a['path'],self.root/a['path']) for a in self.query('SELECT path FROM assets')]
-            manifest={'format':1,'schema':SCHEMA_VERSION,'created':now(),'files':{name:sha(p) for name,p in files}}
             temporary=destination.with_name(destination.name+'.'+uuid4().hex+'.tmp')
             try:
+                def snapshot(c):
+                    with closing(sqlite3.connect(database)) as target: c.backup(target)
+                self.db.submit(snapshot).result()
+                files.insert(0,('xhs.sqlite3',database))
+                manifest={'format':1,'schema':SCHEMA_VERSION,'created':now(),'files':{name:sha(p) for name,p in files}}
                 with ZipFile(temporary,'x',ZIP_DEFLATED) as z:
                     z.writestr('manifest.json',encode(manifest))
-                    for name,p in files: z.write(p,name)
+                    for name,p in files:
+                        data=p.read_bytes()
+                        if hashlib.sha256(data).hexdigest()!=manifest['files'][name]:
+                            raise ValueError('备份期间文件发生变化，请等待修图暂停后重试：'+name)
+                        z.writestr(name,data)
+                current_skill={name for directory in skill_directories for name,_ in skill_files(directory)}
+                if current_skill!={name for name,_ in files if name.startswith('skill-jobs/')}:
+                    raise ValueError('备份期间修图文件发生变化，请暂停后重试。')
+                if any(sha(self.root/name)!=manifest['files'][name] for name in current_skill):
+                    raise ValueError('备份期间修图文件内容发生变化，请暂停后重试。')
                 # Exclusive destination creation, including race protection.
                 with destination.open('xb') as out, temporary.open('rb') as inp:
                     import shutil
@@ -333,7 +383,7 @@ class Library:
             actual={i.filename for i in infos if not i.is_dir()}
             if actual!=set(files)|{'manifest.json'} or 'xhs.sqlite3' not in files: raise ValueError('备份文件清单不一致。')
             for name in files:
-                if name!='xhs.sqlite3' and not name.startswith('assets/'): raise ValueError('备份含非素材文件。')
+                if name!='xhs.sqlite3' and not name.startswith(('assets/','skill-jobs/')): raise ValueError('备份含非素材文件。')
                 if hashlib.sha256(z.read(name)).hexdigest()!=files[name]: raise ValueError('备份文件校验失败：'+name)
             target.mkdir(parents=True,exist_ok=False)
             try:
@@ -347,6 +397,10 @@ class Library:
                         raise ValueError('备份数据库身份或版本不符。')
                     if c.execute('PRAGMA quick_check').fetchone()[0]!='ok' or c.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('备份数据库检查失败。')
                     asset_ids=set()
+                    if manifest['schema'] >= 14:
+                        for key,request_sha in c.execute('SELECT id,request_sha FROM skill_batches'):
+                            if files.get('skill-jobs/'+key+'/request.json')!=request_sha:
+                                raise ValueError('修图任务包缺失或请求哈希不符。')
                     for key,relative,digest in c.execute('SELECT id,path,sha256 FROM assets'):
                         if not relative.startswith('assets/') or files.get(relative)!=digest:
                             raise ValueError('数据库素材关联与备份清单不符。')

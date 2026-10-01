@@ -114,7 +114,7 @@ def test_schema5_upgrade_keeps_content_and_creates_backup(scene):
     c = sqlite3.connect(root/'xhs.sqlite3')
     for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
     c.execute('DROP TABLE track_browser_bindings');c.execute('DROP TABLE operation_events')
-    for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
+    for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
     c.execute('DROP TABLE browser_fill_attempts'); c.execute('DROP TABLE publication_queue'); c.execute('DROP TABLE publication_records'); c.execute('DROP TABLE reviews'); c.execute('PRAGMA user_version=5'); c.commit(); c.close()
     reopened = Runtime(root)
     try:

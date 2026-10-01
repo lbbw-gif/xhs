@@ -18,7 +18,7 @@ def test_pool_sync_disabled_and_isolation(tmp_path):
         lib.import_items(track,[Candidate('note','a','A','正文 #日常[话题]#',topics='耳环,珍珠',source_key='a',fingerprint='1'),
                                 Candidate('note','b','B','正文',topics='珍珠,穿搭',source_key='b',fingerprint='1')])
         pool = svc.list(track)
-        assert {p['name'] for p in pool} == {'耳环','珍珠','日常','穿搭'}
+        assert {p['name'] for p in pool} == {'耳环','珍珠','穿搭'}
         assert next(p for p in pool if p['name']=='珍珠')['source_count'] == 2
         key = next(p['id'] for p in pool if p['name']=='珍珠')
         svc.set_enabled(track,key,False)
@@ -46,12 +46,13 @@ def test_schema11_migration_extracts_existing_topics_without_changing_notes(tmp_
     r=Runtime(tmp_path/'old');lib=Library(r);track=lib.save_track('耳饰')
     lib.import_items(track,[Candidate('note','old','旧标题','旧正文 #正文话题[话题]#',topics='旧话题',source_key='old',fingerprint='old')])
     before=lib.query('SELECT * FROM note_versions')
-    for table in ('topic_sources','topics','topic_preferences','draft_sources'):
+    for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'):
         lib.db.submit(lambda c,t=table:c.execute('DROP TABLE '+t)).result()
     lib.db.submit(lambda c:c.execute('PRAGMA user_version=11')).result();r.close()
     r=Runtime(tmp_path/'old');lib=Library(r)
     try:
         assert lib.query('SELECT * FROM note_versions')==before
-        assert {t['name'] for t in Topics(lib).list(track)}=={'旧话题','正文话题'}
-        assert list((tmp_path/'old'/'backups').glob('before-v12-*.sqlite3'))
+        assert {t['name'] for t in Topics(lib).list(track)}=={'旧话题'}
+        from xhs_assistant.storage import SCHEMA_VERSION
+        assert list((tmp_path/'old'/'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'))
     finally:r.close()

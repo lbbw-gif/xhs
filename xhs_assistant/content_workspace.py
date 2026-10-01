@@ -1,0 +1,327 @@
+"""Four production stages around the existing persistent business controllers."""
+import json
+from PySide6.QtCore import Qt, QSignalBlocker, QTimer
+from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
+    QPushButton, QSplitter, QScrollArea, QDialog, QComboBox, QPlainTextEdit, QSizePolicy)
+from .content_progress import ContentProgress
+
+STEPS = [('copy', '文案'), ('images', '图片制作'), ('clean', '去暗水印'), ('review', '成稿预览')]
+
+
+def label(text=''):
+    value = QLabel(text)
+    value.setTextFormat(Qt.PlainText)
+    value.setWordWrap(True)
+    return value
+
+
+def button(text, callback, layout, primary=False):
+    value = QPushButton(text)
+    if primary: value.setObjectName('flowPrimary')
+    value.clicked.connect(callback)
+    layout.addWidget(value)
+    return value
+
+
+class ContentWorkspace:
+    def __init__(self, ui, outer, editor, header):
+        self.ui = ui
+        self.index = 0
+        self.state = {}
+        self.refreshing = False
+        ui.setObjectName('contentWorkspace')
+        ui.setStyleSheet(STYLE)
+        ui.resample_button.setStyleSheet('')
+        ui.delete_checked_button.setText('删除勾选')
+        ui.task_pane.setMinimumWidth(245)
+        ui.task_pane.setMaximumWidth(300)
+        ui.workspace.setSizes([260, 1100])
+        self.steps = QFrame(); self.steps.setObjectName('flowCard')
+        row = QHBoxLayout(self.steps); row.setContentsMargins(20, 12, 20, 12); row.setSpacing(12)
+        self.progress_label = label('笔记制作流程\n选择一篇笔记开始')
+        self.progress_label.setFixedWidth(180); row.addWidget(self.progress_label)
+        self.buttons = []
+        for i, (_, title) in enumerate(STEPS):
+            b = QPushButton(f'{i+1}  {title}\n待完成')
+            b.setCheckable(True); b.setMinimumHeight(62); b.setObjectName('flowStep')
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda checked=False, step=i: self.switch(step))
+            row.addWidget(b, 1); self.buttons.append(b)
+        outer.insertWidget(2, self.steps)
+        self.heading = header.itemAt(0).widget()
+        self.heading.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.heading.setMinimumWidth(100); header.setStretch(0,1)
+        self.heading.setText('文案编辑')
+        self.history_button = button('文案版本', self.copy_history, header)
+        self.header_layout = header
+        self.copy_toolbar_active = False
+        # The existing copy editor remains a single instance with its save/AI guards.
+        ui.workspaces.removeWidget(ui.skill_workspace)
+        ui.image_scroll.setParent(None)
+        ui.copy.setMinimumSize(390, 430)
+        ui.copy.editors['title'].setMinimumHeight(48);ui.copy.editors['title'].setMaximumHeight(48)
+        ui.copy.candidate_editors['title'].setMinimumHeight(48);ui.copy.candidate_editors['title'].setMaximumHeight(48)
+        ui.upper.setMinimumHeight(470)
+        ui.editor_scroll.setMinimumWidth(420)
+        self.copy_preview = QFrame(); self.copy_preview.setObjectName('flowPreview')
+        pv = QVBoxLayout(self.copy_preview); pv.setContentsMargins(18, 18, 18, 18)
+        pv.addWidget(label('笔记预览'))
+        from .production_ui import ImagePreview
+        self.preview_image = ImagePreview(); self.preview_image.setMinimumHeight(220)
+        pv.addWidget(self.preview_image, 1)
+        self.preview_title = label(); self.preview_title.setObjectName('sectionHeading'); pv.addWidget(self.preview_title)
+        self.preview_body = label(); self.preview_body.setMaximumHeight(140); pv.addWidget(self.preview_body)
+        self.preview_topics = label(); pv.addWidget(self.preview_topics)
+        self.copy_preview.setMinimumWidth(210); self.copy_preview.setMaximumWidth(320)
+        ui.upper.addWidget(self.copy_preview); ui.upper.setSizes([740, 280])
+        # Image editing and cleaning share the same selected image and version controls.
+        self.images_page = QWidget(); iv = QVBoxLayout(self.images_page); iv.setContentsMargins(0, 0, 0, 0)
+        self.image_split = QSplitter(Qt.Horizontal); self.image_split.setChildrenCollapsible(False)
+        iv.addWidget(self.image_split)
+        ui.image_scroll.setMinimumWidth(360); self.image_split.addWidget(ui.image_scroll)
+        self.image_split.addWidget(ui.skill_workspace); ui.skill_workspace.show(); self.image_split.setSizes([620, 400])
+        ui.workspaces.addWidget(self.images_page)
+        self.clean_page = QWidget(); self.clean_layout = QVBoxLayout(self.clean_page)
+        self.clean_layout.setContentsMargins(0, 0, 0, 0)
+        self.clean_hint = label('调用本地 ImageMarkCleaner / CtrlRegen 处理当前成品；Skill 只负责清理明水印。')
+        self.clean_layout.addWidget(self.clean_hint)
+        settings = QHBoxLayout(); self.clean_layout.addLayout(settings)
+        settings.addWidget(ui.processing.configure); settings.addStretch()
+        ui.workspaces.addWidget(self.clean_page)
+        self.review_page = QScrollArea(); self.review_page.setWidgetResizable(True); self.review_page.setFrameShape(QFrame.NoFrame)
+        from .content_review_ui import ReviewPreview
+        self.review_preview = ReviewPreview(self)
+        self.review_page.setWidget(self.review_preview)
+        ui.workspaces.addWidget(self.review_page)
+        # Checked rows open a dedicated batch surface; current-note actions disappear.
+        self.batch_page = QFrame(); self.batch_page.setObjectName('flowCard'); bv = QVBoxLayout(self.batch_page); bv.setContentsMargins(24, 24, 24, 24)
+        br = QHBoxLayout(); bv.addLayout(br); self.batch_title = label(); br.addWidget(self.batch_title, 1)
+        button('返回单篇编辑', lambda: ui.check_tasks(False), br)
+        bv.addWidget(label('以下操作仅作用于左侧勾选的笔记，每篇仍保留独立进度。'))
+        bv.addWidget(ui.batch_toolbar)
+        self.batch_text = QPlainTextEdit(); self.batch_text.setReadOnly(True); bv.addWidget(self.batch_text, 1)
+        ui.workspaces.addWidget(self.batch_page)
+        self.footer = QFrame(); self.footer.setObjectName('flowCard'); ft = QHBoxLayout(self.footer); ft.setContentsMargins(18, 12, 18, 12)
+        self.message = label('选择一篇笔记开始'); ft.addWidget(self.message, 1)
+        ft.addWidget(ui.processing.stop_button)
+        self.primary = button('确认文案并继续', self.advance, ft, True)
+        editor.addWidget(self.footer)
+        ui.workspace_switch.currentIndexChanged.connect(self.switch)
+        ui.tasks.itemChanged.connect(self.schedule_refresh)
+        self.refresh_timer = QTimer(ui); self.refresh_timer.setSingleShot(True); self.refresh_timer.timeout.connect(self.refresh)
+        for control in ui.copy.editors.values(): control.textChanged.connect(self.copy_changed)
+        ui.skill_workspace.adopt_button.setText('采用选中成品')
+        ui.skill_workspace.summary.setToolTip('Skill 替换耳饰并清理可见水印；采用不会启动去暗水印。')
+        ui.single_processing.hide(); ui.processing.hide()
+        self.refresh()
+
+    @property
+    def service(self): return ContentProgress(self.ui.host.service)
+
+    def schedule_refresh(self, *_):
+        self.refresh_timer.start(0)
+
+    def copy_changed(self):
+        if self.ui.copy.loading: return
+        self.schedule_refresh()
+
+    def switch(self, index):
+        ui = self.ui
+        if index not in range(4): return
+        if ui.host.future is not None or not ui.flush_copy():
+            with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(self.index)
+            for i,b in enumerate(self.buttons): b.setChecked(i==self.index and not ui.checked_tasks())
+            return
+        self.index = index
+        with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(index)
+        if index == 2:
+            self.clean_layout.addWidget(ui.image_scroll, 1)
+        else:
+            self.image_split.insertWidget(0, ui.image_scroll)
+        ui.image_scroll.show()
+        ui.single_processing.setVisible(index == 2)
+        ui.processing.setVisible(index == 2)
+        self.refresh()
+
+    def refresh(self):
+        if self.refreshing: return
+        self.refreshing = True
+        try:
+            ui = self.ui
+            detail = ui.detail
+            checked = ui.checked_tasks()
+            batch = bool(checked)
+            copy_toolbar = not batch and self.index == 0
+            if copy_toolbar != self.copy_toolbar_active:
+                target = ui.copy.top_actions if copy_toolbar else self.header_layout
+                target.addWidget(self.history_button)
+                target.addWidget(ui.resample_button)
+                self.copy_toolbar_active = copy_toolbar
+            ui.editor_header.setVisible(not copy_toolbar)
+            self.state = {}
+            if detail:
+                d = detail['draft']
+                self.state = self.service.state(d['track_id'], d['id'])
+                if ui.copy.dirty: self.state.update(copy=False, review=False)
+            state = self.state
+            ui.workspaces.setCurrentIndex(4 if batch else self.index)
+            self.primary.setVisible(not batch)
+            self.history_button.setVisible(not batch and self.index == 0)
+            ui.resample_button.setVisible(not batch and self.index in (0, 1))
+            if batch:
+                self.heading.setText('批量工作区')
+                self.batch_title.setText(f'已选择 {len(checked)} 篇笔记')
+                self.batch_text.setPlainText('\n\n'.join(f"{r.get('copy_title') or '未填写标题'}\n{r['image_count']} 张图片 · {r.get('publication_status', '未发布')}" for r in checked))
+                counts = [0]*4
+                for record in checked:
+                    try: st = self.service.state(record['track_id'], record['id'])
+                    except ValueError: continue  # A just-deleted row is cleared by the owning callback.
+                    for i, (key, _) in enumerate(STEPS): counts[i] += bool(st[key])
+                self.progress_label.setText(f'批量制作进度\n已选 {len(checked)} 篇')
+                self.message.setText('批量操作范围与当前编辑笔记独立')
+            else:
+                counts = [int(bool(state.get(k))) for k, _ in STEPS]
+                title = ui.copy.editors['title'].toPlainText() if detail else '请选择笔记'
+                self.heading.setText(STEPS[self.index][1]+' / '+(title or '未填写标题'))
+                self.heading.setToolTip(title)
+                self.progress_label.setText(f'笔记制作流程\n已完成 {sum(counts)} / 4 步' if detail else '笔记制作流程\n选择一篇笔记开始')
+            pending = ['待确认', '待制作', '处理中' if state.get('running') else '待处理', '待核对']
+            for i, ((key, title), b) in enumerate(zip(STEPS, self.buttons)):
+                completed = counts[i] == len(checked) if batch else bool(state.get(key))
+                hint = f'{counts[i]} / {len(checked)} 篇完成' if batch else '已完成' if completed else pending[i]
+                b.setText(f"{'' if completed else str(i+1)+'  '}{title}\n{hint}")
+                from PySide6.QtCore import QByteArray, QSize
+                from PySide6.QtGui import QIcon, QPixmap
+                pix = QPixmap()
+                if completed: pix.loadFromData(QByteArray(b'<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26"><circle cx="13" cy="13" r="12" fill="#deeee4"/><path d="M7 13l4 4 8-9" fill="none" stroke="#246e60" stroke-width="2"/></svg>'), 'SVG')
+                b.setIcon(QIcon(pix)); b.setIconSize(QSize(26,26))
+                b.setChecked(not batch and self.index == i)
+                b.setProperty('complete', completed); b.style().unpolish(b); b.style().polish(b)
+                b.setEnabled(not batch and detail is not None)
+                b.setAccessibleName(title+'，'+hint)
+            if not batch:
+                ready = all(state.get(k) for k in ('copy','images','clean'))
+                action = ['确认文案并继续', '确认当前图片并继续', '处理本篇未完成图片', '确认成稿并加入清单'][self.index]
+                if self.index == 2 and state.get('clean'): action = '检查整篇成稿'
+                if self.index == 3 and state.get('review'): action = '加入本次清单' if not state.get('queued') else '已确认并加入清单'
+                self.primary.setText(action)
+                enabled = bool(detail) and ui.host.future is None and not ui.copy.fill_locked
+                if self.index in (1,2,3) and ui.processing.running: enabled = False
+                if self.index == 0 and ui.copy.future is not None: enabled = False
+                if self.index == 3: enabled = enabled and ready and not (state.get('review') and state.get('queued'))
+                self.primary.setEnabled(enabled)
+                messages = ['标题、正文、话题 · 自动保存，确认后进入图片制作',
+                    'Skill 修图清理可见水印；也可导入外部成品或确认使用当前图',
+                    f"已处理 {state.get('processed',0)} / {state.get('total',0)} 张 · 原图和成品版本保留",
+                    '核对最终图片与文案后确认 · 加入清单不会立即发布']
+                self.message.setText(messages[self.index] if detail else '选择商品并新建笔记，或选择左侧已有笔记。')
+            if detail:
+                values = ui.copy.values()
+                self.preview_title.setText(values['title']); self.preview_body.setText(values['body']); self.preview_topics.setText(values['topics'])
+                slots = ui.active_slots()
+                self.preview_image.display(slots[0]['path'] if slots else None)
+                if self.index == 3 and not batch:
+                    self.review_preview.refresh(detail, values, state, slots)
+            else:
+                self.preview_title.clear(); self.preview_body.clear(); self.preview_topics.clear(); self.preview_image.display()
+                self.review_preview.refresh(None, {}, {}, [])
+            self.adapt()
+        finally:
+            self.refreshing = False
+
+    def adapt(self):
+        ui = self.ui
+        narrow = ui.editor_scroll.viewport().width() < 850
+        self.copy_preview.setVisible(not narrow)
+        ui.upper.setOrientation(Qt.Horizontal)
+        ui.upper.setMinimumHeight(470)
+        ui.copy.setMinimumHeight(430)
+        ui.image_scroll.setMinimumHeight(0)
+        self.progress_label.setVisible(ui.width() >= 1050)
+        self.review_preview.adapt(self.review_page.viewport().width())
+
+    def advance(self):
+        ui = self.ui
+        if not ui.detail or ui.host.future is not None or ui.checked_tasks() or not ui.flush_copy(): return
+        if ui.copy.fill_locked or ui.processing.running: return
+        d = dict(ui.detail['draft'])
+        try:
+            if self.index == 0:
+                if ui.copy.future is not None: return
+                self.service.confirm(d['track_id'], d['id'], 'copy', ui.copy.current['revision']); self.switch(1)
+            elif self.index == 1:
+                self.service.confirm(d['track_id'], d['id'], 'image', d['revision']); self.switch(2)
+            elif self.index == 2:
+                state = self.service.state(d['track_id'], d['id'])
+                if state['clean']: self.switch(3)
+                else: self.process_current(d)
+            else:
+                state = self.service.state(d['track_id'], d['id'])
+                if not all(state[k] for k in ('copy','images','clean')): raise ValueError('请先完成文案、图片和去暗水印。')
+                self.finish(d)
+        except Exception as exc: self.message.setText(str(exc))
+
+    def process_current(self, draft):
+        ui = self.ui; processing = ui.processing; service = processing.service
+        settings = service.settings()
+        def ready(result):
+            processing.begin_queue(service, result['jobs'], settings, result['skipped'])
+            self.refresh()
+        ui.host.busy(lambda: service.submit_confirmed(draft['track_id'], draft['id'], draft['revision'], settings), ready,
+            lambda exc: self.message.setText('处理未启动：'+str(exc)), controls=ui.local_controls()+[self.primary])
+
+    def finish(self, draft):
+        ui = self.ui
+        from .review import Review
+        from .publication_plan import PublicationPlan
+        revision = ui.copy.current['revision']; product = dict(ui.detail['product'])
+        def work():
+            Review(ui.host.service).finish(draft['track_id'], draft['id'], draft['revision'], revision, product)
+            PublicationPlan(ui.host.service).add(draft['track_id'], [draft['id']])
+        def ready(_):
+            ui.refresh_review_states(); self.refresh(); self.message.setText('本篇成稿已确认并加入本次清单，尚未发布。')
+        ui.host.busy(work, ready, lambda exc: self.message.setText('未完成确认：'+str(exc)), controls=ui.local_controls()+[ui.copy,self.primary])
+
+    def copy_history(self):
+        ui = self.ui
+        if not ui.detail or not ui.flush_copy(): return
+        key, track = ui.copy.key, ui.copy.track
+        state = ui.copy.service.get(track, key)
+        dialog = QDialog(ui); dialog.setWindowTitle('文案版本与恢复'); dialog.resize(680, 480)
+        box = QVBoxLayout(dialog); versions = QComboBox(); box.addWidget(versions)
+        for h in state['history']: versions.addItem(f"版本 {h['revision']} · {h['reason']} · {h['created'][:19]}", h)
+        preview = QPlainTextEdit(); preview.setReadOnly(True); box.addWidget(preview, 1)
+        def show():
+            item = versions.currentData()
+            if item:
+                v=json.loads(item['snapshot']); preview.setPlainText(v['title']+'\n\n'+v['body']+'\n\n'+v['topics'])
+        versions.currentIndexChanged.connect(show); show()
+        message=label(); box.addWidget(message)
+        def restore():
+            if ui.host.future is not None or ui.copy.fill_locked or ui.copy.future is not None: return
+            try:
+                v=json.loads(versions.currentData()['snapshot'])
+                ui.copy.service.save(track,key,state['current']['revision'],{f:v[f] for f in ('title','body','topics')})
+                ui.copy.activate(track,key); ui.refresh_review_states(); self.refresh(); dialog.accept()
+            except Exception as exc: message.setText(str(exc))
+        actions=QHBoxLayout();box.addLayout(actions)
+        button('恢复此版本',restore,actions,True);button('关闭',dialog.reject,actions)
+        dialog.exec()
+
+
+STYLE = '''
+QWidget#contentWorkspace { background:#f4f5f7; color:#253332; }
+QWidget#contentWorkspace QFrame#workspaceCard, QWidget#contentWorkspace QFrame#flowCard,
+QWidget#contentWorkspace QWidget#copyCard { background:white; border:1px solid #e1e7e3; border-radius:10px; }
+QWidget#contentWorkspace QFrame#flowPreview { background:#f5f8f6; border:1px solid #e4eae6; border-radius:10px; }
+QWidget#contentWorkspace QPushButton { border:1px solid #dce5df; border-radius:7px; padding:7px 11px; background:white; color:#34483e; }
+QWidget#contentWorkspace QPushButton:hover { background:#edf5f0; border-color:#9bbcac; }
+QWidget#contentWorkspace QPushButton:focus { border:2px solid #246e60; }
+QWidget#contentWorkspace QPushButton#flowPrimary { background:#246e60; color:white; border-color:#246e60; font-weight:600; }
+QWidget#contentWorkspace QPushButton:disabled { background:#f2f4f2; color:#7a8780; }
+QWidget#contentWorkspace QPushButton#flowStep { border-color:transparent; background:transparent; text-align:left; padding:9px 16px; }
+QWidget#contentWorkspace QPushButton#flowStep[complete=true] { color:#246e60; }
+QWidget#contentWorkspace QPushButton#flowStep:checked { background:#eaf3ee; border-color:#b9d5c6; color:#246e60; }
+QWidget#contentWorkspace QPlainTextEdit, QWidget#contentWorkspace QLineEdit { border:1px solid #dce5df; padding:9px; background:white; border-radius:7px; }
+QWidget#contentWorkspace QPlainTextEdit:focus, QWidget#contentWorkspace QLineEdit:focus { border:2px solid #246e60; }
+'''

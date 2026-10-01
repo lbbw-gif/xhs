@@ -104,6 +104,7 @@ class ProcessingPanel(QWidget):
             else:self.progress.clear()
         self.update_task_states()
         self.ui.host.update_processing_footer()
+        if hasattr(self.ui, "content_flow"): self.ui.content_flow.schedule_refresh()
 
     def update_task_states(self):
         if not hasattr(self.ui, 'tasks'): return

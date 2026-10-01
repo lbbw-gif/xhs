@@ -95,12 +95,12 @@ class PlanPreview(SavingDialog):
         entry['sources']['topics']={'manual':True}
 
     def seed_entry(self, entry):
-        from .topics import clean_body,parse_topics,body_topics
+        from .topics import clean_body,parse_topics
         ref=self.refs.get(entry['source_version_id'])
         entry['values']={f:ref[f] if ref else '' for f in ('title','body','topics')}
         if ref:
             entry['values']['body']=clean_body(ref['body'])
-            entry['values']['topics']=', '.join(dict.fromkeys(parse_topics(ref['topics'])+body_topics(ref['body'])))
+            entry['values']['topics']=', '.join(parse_topics(ref['topics']))
         entry['sources']={f:ref['id'] if ref else None for f in ('title','body','topics')}
 
     def random_fields(self, fields):
@@ -287,6 +287,9 @@ class ProductionWidget(QWidget):
         build_workspace(self)
 
     def adapt_workspace(self):
+        if hasattr(self, 'content_flow'):
+            self.content_flow.adapt()
+            return
         if not hasattr(self, 'editor_scroll'): return
         narrow = self.editor_scroll.viewport().width() < 960
         orientation = Qt.Vertical if narrow else Qt.Horizontal
@@ -362,6 +365,7 @@ class ProductionWidget(QWidget):
             for i in range(self.tasks.count()):
                 self.tasks.item(i).setCheckState(Qt.Checked if checked else Qt.Unchecked)
         self.processing.update_checked()
+        if hasattr(self, "content_flow"): self.content_flow.refresh()
 
     def flush_copy(self):
         if not self.copy.flush(): return False
@@ -393,6 +397,7 @@ class ProductionWidget(QWidget):
         if product:
             self.stats[product] = self.service.statistics(track, product)
         self.render_summary()
+        if hasattr(self, "content_flow"): self.content_flow.refresh()
 
     def review_current(self):
         if self.host.future is not None or not self.detail or not self.flush_copy(): return
@@ -433,9 +438,13 @@ class ProductionWidget(QWidget):
 
     def clear_detail(self):
         self.generation += 1; self.detail = None
+        if hasattr(self, "content_flow"): self.content_flow.refresh()
+        self.skill_workspace.activate(None)
+        self.resample_button.setEnabled(False)
         if hasattr(self, 'loading_cover'): self.loading_cover.hide()
         self.info.setText('选择任务继续制作。'); self.large_preview.display(); self.gallery.clear(); self.versions.clear(); self.removed.clear(); self.saved.clear()
         self.processing.refresh()
+        if hasattr(self, "content_flow"): self.content_flow.refresh()
 
     def clear(self):
         self.copy.clear_view()
@@ -531,21 +540,27 @@ class ProductionWidget(QWidget):
         if ok: self.host.busy(lambda: self.service.save_baseline(track, key, count, as_of), lambda _: self.reload())
 
     def new_plan(self):
+        if self.host.future is not None or not self.flush_copy():return
+        if not self.products.currentData():
+            self.host.status.setText('请先在任务编排中选择商品，再新建笔记。');return
         self.host.plan_form.sync()
-        self.host.plan_form.products.setCurrentIndex(self.host.plan_form.products.findData(self.products.currentData()))
-        self.host.navigate('制作计划')
+        self.host.plan_form.result.setText('创建后直接进入任务编排，逐篇编辑或重新取材。')
+        self.host.plan_form.exec()
 
-    def confirm_plan(self, preview):
-        dialog = PlanPreview(self, preview)
-        def save(payload):
-            dialog.setEnabled(False)
-            def success(keys):
-                dialog.setEnabled(True); dialog.accept()
-                self.host.plan_form.result.setText(f'已创建 {len(keys)} 篇任务，可返回任务编排继续编辑。')
-                self.reload(keys[0])
-            def failed(exc): dialog.setEnabled(True); dialog.error.setText('保存失败：'+str(exc))
-            self.host.busy(lambda: self.service.create_plan(payload), success, failed)
-        dialog.on_save = save; dialog.exec()
+    def creation_finished(self, keys):
+        with QSignalBlocker(self.host.search), QSignalBlocker(self.task_filter):
+            self.host.search.clear()
+            self.task_filter.setCurrentIndex(self.task_filter.findData('未发布'))
+        self.active_filter='未发布'
+        self.reload(keys[0])
+
+    def resample(self, kind):
+        if self.host.future is not None or not self.detail or not self.flush_copy():return
+        if self.copy.fill_locked or self.processing.running:
+            self.saved.setText('请等待当前图片处理或填写结束后再重新取材。');return
+        from .material_ui import MaterialDialog
+        dialog=MaterialDialog(self,kind)
+        dialog.exec()
 
     def show_task(self, *args):
         if not self.flush_copy():
@@ -555,6 +570,9 @@ class ProductionWidget(QWidget):
         item = self.tasks.currentItem()
         if not item: self.clear_detail(); return
         self.generation += 1; generation = self.generation; self.detail = None
+        if hasattr(self, "content_flow"): self.content_flow.refresh()
+        self.skill_workspace.activate(None)
+        self.resample_button.setEnabled(False)
         key = item.data(Qt.UserRole)['id']; track = self.host.current_track()
         self.info.setText('正在读取所选任务…')
         self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self, QPoint(0, 0)), self.editor_scroll.viewport().size())); self.loading_cover.show(); self.loading_cover.raise_(); self.loading_cover.setFocus()
@@ -578,9 +596,11 @@ class ProductionWidget(QWidget):
 
     def render_detail(self, detail):
         """Update this task's media without touching text, candidates or the task list."""
+        self.resample_button.setEnabled(True)
         selected = self.selected_slot()
         selected_id = selected['id'] if selected else self.pending_slot
         self.detail = detail; d = detail['draft']; p = detail['product']; source = detail['source']
+        self.skill_workspace.activate(detail)
         self.info.setToolTip(p['name']+' · 商品 ID：'+p['external_id']+'\n特征：'+(p['features'] or '未填写')+'\n规格：'+(p['specs'] or '未填写')+'\n图片参考：'+(source['title'] if source else '未知'))
         self.info.setText(p['name']+' · 商品 ID：'+p['external_id'])
         active = self.active_slots()
@@ -607,6 +627,7 @@ class ProductionWidget(QWidget):
         self.show_versions(); self.pending_slot = None
         self.processing.refresh()
         self.saved.success('图片已保存')
+        if hasattr(self, 'content_flow'): self.content_flow.refresh()
 
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.
@@ -711,18 +732,4 @@ class ProductionWidget(QWidget):
             item = QListWidgetItem(); item.setData(Qt.UserRole, str(slot['version_paths'][i])); self.gallery.enlarge(item)
 
     def change_reference(self):
-        if not self.detail: return
-        d = dict(self.detail['draft'])
-        def preview(refs):
-            ref = next((r for r in refs if r['id'] == d['source_version_id']), None)
-            data = {'entries': [{'source_version_id': d['source_version_id'], 'images': json.loads(ref['images']) if ref else []}], 'references': refs}
-            # Historical note versions can differ from the latest references: start without a source until selected.
-            if d['source_version_id'] not in {r['id'] for r in refs}: data['entries'][0] = {'source_version_id': None, 'images': []}
-            dialog = PlanPreview(self, data); dialog.setWindowTitle('更换参考组 · 旧图片移入可恢复记录')
-            def save(payload):
-                entry = payload['entries'][0]; dialog.setEnabled(False)
-                def success(): dialog.setEnabled(True); dialog.accept()
-                def failed(exc): dialog.setEnabled(True); dialog.error.setText('保存失败：'+str(exc))
-                if not self.save_media(d, 'change_reference', (entry['source_version_id'], entry['images']), success, failed): dialog.setEnabled(True)
-            dialog.on_save = save; dialog.exec()
-        self.host.busy(lambda: self.service.references(d['track_id']), preview, controls=self.local_controls())
+        self.resample('images')

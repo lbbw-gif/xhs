@@ -81,6 +81,29 @@ class ProductEditor(QDialog):
         if self.on_save:self.on_save(self.payload)
         else:self.accept()
 
+class NoteEditor(QDialog):
+    def __init__(self,parent,record,on_save):
+        super().__init__(parent);self.setWindowTitle('编辑对标笔记');self.resize(760,560)
+        self.on_save=on_save
+        layout=QVBoxLayout(self);form=QFormLayout();layout.addLayout(form,1)
+        self.title=QLineEdit(record['title']);self.body=QPlainTextEdit(record['body'])
+        self.topics=QPlainTextEdit(record['topics']);self.topics.setMaximumHeight(90)
+        self.link=QLineEdit(record['link'])
+        for label,field in [('标题',self.title),('正文',self.body),('标签',self.topics),('来源',self.link)]:
+            form.addRow(label,field);field.setAccessibleName(label)
+        self.topics.setPlaceholderText('多个标签用逗号或换行分隔')
+        layout.addWidget(QLabel('保存为新版本，保留历史版本和图片；已有任务不变。'))
+        self.error=QLabel();self.error.setWordWrap(True);self.error.setTextFormat(Qt.PlainText);layout.addWidget(self.error)
+        box=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel)
+        box.button(QDialogButtonBox.Save).setText('保存');box.button(QDialogButtonBox.Cancel).setText('取消')
+        box.accepted.connect(self.submit);box.rejected.connect(self.reject);layout.addWidget(box)
+
+    def submit(self):
+        try:self.on_save(self.title.text(),self.body.toPlainText(),self.topics.toPlainText(),self.link.text())
+        except Exception as exc:self.error.setText('保存失败：'+str(exc));return
+        self.accept()
+
+
 class ImportPreview(QDialog):
     def __init__(self,parent,items,track_name):
         super().__init__(parent); self.setWindowTitle('确认导入到：'+track_name); self.resize(1050,600)
@@ -147,7 +170,15 @@ class LibraryWidget(QWidget):
         nv.addWidget(QLabel('对标笔记可重复使用；勾选后可删除未被任务引用的笔记。这里只显示当前赛道的资料。'))
         ns=QSplitter();nv.addWidget(ns,1);self.note_list=QListWidget();ns.addWidget(self.note_list)
         nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
-        self.note_text=QPlainTextEdit();self.note_text.setReadOnly(True);ndv.addWidget(self.note_text)
+        actions=QHBoxLayout();ndv.addLayout(actions)
+        self.edit_note_button=button('编辑笔记',self.edit_note,actions)
+        self.restore_note_button=button('恢复此版本',self.restore_note,actions);actions.addStretch()
+        form=QFormLayout();ndv.addLayout(form,1)
+        self.note_title=QLineEdit();self.note_text=QPlainTextEdit();self.note_topics=QPlainTextEdit();self.note_link=QLineEdit()
+        self.note_topics.setMaximumHeight(90)
+        for label,field in [('标题',self.note_title),('正文',self.note_text),('标签',self.note_topics),('来源',self.note_link)]:
+            field.setReadOnly(True);field.setAccessibleName(label);form.addRow(label,field)
+        self.note_warning=QLabel();self.note_warning.setWordWrap(True);self.note_warning.setTextFormat(Qt.PlainText);ndv.addWidget(self.note_warning)
         self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'对标笔记')
         from .production_ui import ProductionWidget
         self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作与图文编排')
@@ -198,7 +229,6 @@ class LibraryWidget(QWidget):
         from .topic_ui import TopicLibrary
         self.topic_library=TopicLibrary(self);self.tabs.addTab(self.topic_library,'话题库')
         plan=ProductionPlanWidget(self.production);self.plan_form=plan
-        self.tabs.addTab(plan,'制作计划')
         from .publish_workspace import PublishWorkspace
         fill=PublishWorkspace(self.production);self.publish_workspace=fill
         self.tabs.addTab(fill,'发布前填写')
@@ -220,7 +250,7 @@ class LibraryWidget(QWidget):
         self.tabs.addTab(ai,'AI 与图片处理配置')
         self.navigation=WorkspaceNavigation(self,{
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
-            '任务编排':self.production,'制作计划':plan,'发布前填写':fill,
+            '任务编排':self.production,'发布前填写':fill,
             '账号连接':account,'填写记录':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
         layout.addWidget(self.navigation,1)
@@ -416,6 +446,8 @@ class LibraryWidget(QWidget):
         self.versions=[];self.version_paths=[]
         blocker=QSignalBlocker(self.version)
         self.version.clear();self.note_text.clear();self.note_gallery.clear()
+        self.note_title.clear();self.note_topics.clear();self.note_link.clear();self.note_warning.clear()
+        self.edit_note_button.setEnabled(False);self.restore_note_button.setEnabled(False)
 
     def check_notes(self, checked):
         for i in range(self.note_list.count()):
@@ -464,8 +496,33 @@ class LibraryWidget(QWidget):
         i=self.version.currentIndex()
         if not 0<=i<len(self.versions):return
         v=self.versions[i]; warnings=json.loads(v['warnings'])
-        self.note_text.setPlainText(v['title']+'\n\n'+v['body'].replace('\\n','\n')+'\n\n话题：'+v['topics']+'\n\n来源：'+v['link']+('\n\n需核对：'+'；'.join(warnings) if warnings else ''))
+        self.note_title.setText(v['title']);self.note_text.setPlainText(v['body'].replace('\\n','\n'))
+        self.note_topics.setPlainText(v['topics']);self.note_link.setText(v['link'])
+        self.note_warning.setText('需核对：'+'；'.join(warnings) if warnings else '')
+        self.edit_note_button.setEnabled(i==0);self.restore_note_button.setEnabled(i>0)
         self.note_gallery.set_images(self.version_paths[i])
+
+    def reload_edited_note(self,key):
+        self.notes=self.service.list_notes(self.current_track());self.render_lists()
+        self.topic_library.refresh()
+        for row in range(self.note_list.count()):
+            if self.note_list.item(row).data(Qt.UserRole)['id']==key:
+                self.note_list.setCurrentRow(row);break
+
+    def edit_note(self):
+        if self.future is not None or self.version.currentIndex()!=0 or not self.versions:return
+        record=dict(self.versions[0]);track=self.current_track();key=record['note_id']
+        dialog=NoteEditor(self,record,lambda *values:self.service.save_note(track,key,record['id'],*values))
+        if dialog.exec()==QDialog.Accepted:self.reload_edited_note(key)
+
+    def restore_note(self):
+        i=self.version.currentIndex()
+        if self.future is not None or not 0<i<len(self.versions):return
+        record=self.versions[i];latest=self.versions[0]
+        if QMessageBox.question(self,'恢复笔记版本','将此版本的标题、正文、标签和来源保存为最新版本？历史版本和已有任务保留。')!=QMessageBox.Yes:return
+        try:self.service.save_note(self.current_track(),record['note_id'],latest['id'],*(record[k] for k in ('title','body','topics','link')))
+        except Exception as exc:QMessageBox.warning(self,'未恢复',str(exc));return
+        self.reload_edited_note(record['note_id'])
     def rename_shop(self):
         name,ok=QInputDialog.getText(self,'店铺名称','名称',text=self.shop.text())
         if ok and self.future is None:self.busy(lambda:self.service.save_shop(name),lambda _:self.refresh_all())
@@ -618,6 +675,7 @@ class LibraryWidget(QWidget):
         def finish(new):
             # Persisted successfully before replacing the active library; isolated launches stay session-local.
             self.production.processing.release_engine()
+            self.production.skill_workspace.suspend()
             old=self.runtime;self.runtime=new;self.service=Library(new)
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
             from .copywriting import Copywriting
@@ -625,6 +683,7 @@ class LibraryWidget(QWidget):
             from .ai_settings import AISettings
             copy.service=Copywriting(self.service);copy.production=Production(self.service);copy.store=AISettings(new.root)
             old.close()
+            self.production.skill_workspace.timer.start()
             self.refresh_all()
             self.publish_workspace.refresh()
             self.refresh_account_panel()
@@ -634,6 +693,7 @@ class LibraryWidget(QWidget):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
         self.busy(self.service.audit_assets,finish,operation='素材完整性检查')
     def close_service(self):
+        self.production.skill_workspace.shutdown()
         self.operation_log.shutdown()
         self.production.browser.shutdown()
         self.production.processing.shutdown()

@@ -27,7 +27,9 @@ def test_navigation_retains_instances_and_group_selection(tmp_path):
                 assert h.tabs.currentWidget() is h.navigation.pages[name]
                 assert h.tracks.isVisible()
         assert identities=={name:id(page) for name,page in h.navigation.pages.items()}
-        h.navigate('对标笔记'); h.navigate('制作计划')
+        h.navigate('对标笔记'); h.navigate('任务编排')
+        assert not h.navigate('制作计划')
+        assert h.navigation.items.count()==1
         h.navigation.buttons['资料管理'].click()
         assert h.navigation.current=='对标笔记'
         assert h.production.processing.start is not None

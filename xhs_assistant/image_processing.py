@@ -127,6 +127,9 @@ class ImageProcessing:
                 c.execute('INSERT INTO image_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                     (job['id'], job['draft_id'], job['slot_id'], job['input_asset'], job['input_version'], None,
                      'queued', '等待处理', encode(job['parameters']), now(), now()))
+                # Keep partial Skill returns valid when cleaning is started in its own stage.
+                c.execute('UPDATE skill_attempts SET processing_job=? WHERE slot_id=? AND adopted_version=?',
+                          (job['id'],job['slot_id'],job['parameters'].get('original_version')))
         self.db.submit(save).result()
 
     def submit(self, track, draft, revision, slot_ids, settings):
@@ -137,6 +140,20 @@ class ImageProcessing:
             jobs, _ = self._prepare(detail, slot_ids, settings)
             self._save_queue(jobs)
             return jobs
+
+    def submit_confirmed(self, track, draft, revision, settings):
+        """Process adopted products, or reference images explicitly confirmed by the user."""
+        settings = validate_settings(settings)
+        with self.library.lock:
+            detail = self.production.detail(track, draft)
+            if detail['draft']['revision'] != revision: raise ValueError('图片已变化，请重新核对后提交。')
+            confirmed = self.library.query('SELECT image_revision FROM content_confirmations WHERE draft_id=?', (draft,))
+            raw_allowed = bool(confirmed and confirmed[0]['image_revision'] == revision)
+            slots = [s['id'] for s in detail['slots'] if s['active'] and (raw_allowed or s['adopted_version_id'])]
+            if not slots: raise ValueError('请先采用成品，或在图片制作中确认当前图片。')
+            jobs, skipped = self._prepare(detail, slots, settings, reuse=True)
+            self._save_queue(jobs)
+            return {'jobs': jobs, 'skipped': skipped}
 
     def submit_checked(self, track, product, draft_ids, settings):
         """Snapshot and validate every checked draft before inserting any queued job."""
@@ -237,6 +254,9 @@ class ImageProcessing:
                 message = '本次结果未应用：处理期间图片已被修改，请对当前图重新处理。'
                 if safe:
                     c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?', (version, slot['id']))
+                    c.execute('''UPDATE skill_batches SET expected_revision=expected_revision+1
+                        WHERE expected_revision=(SELECT revision FROM drafts WHERE id=?)
+                        AND id IN (SELECT batch_id FROM skill_attempts WHERE processing_job=?)''', (job['draft_id'],key))
                     c.execute('UPDATE drafts SET revision=revision+1,updated=? WHERE id=?', (now(), job['draft_id']))
                     self.production._snapshot(c, job['draft_id'], self.AUTO_REASON)
                     message = '已更新当前图片；不满意可调整参数重新处理，原图保留。'

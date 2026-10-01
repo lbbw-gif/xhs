@@ -1,0 +1,208 @@
+import json
+import sqlite3
+import pytest
+from test_image_processing import scene, submit, success_runner
+from xhs_assistant.content_progress import ContentProgress
+from xhs_assistant.copywriting import Copywriting
+from xhs_assistant.library import Library
+from xhs_assistant.storage import Runtime
+
+
+def test_confirmation_revisions_restart_backup_and_delete(scene, tmp_path):
+    runtime, lib, production, processing, track, key, settings = scene
+    progress = ContentProgress(lib)
+    assert not progress.state(track,key)['copy']
+    progress.confirm(track,key,'copy',1)
+    progress.confirm(track,key,'image',1)
+    assert progress.state(track,key)['copy'] and progress.state(track,key)['images']
+    archive=tmp_path/'confirmed.zip'; lib.backup(archive);Library.restore(archive,tmp_path/'restored')
+    restored=Runtime(tmp_path/'restored')
+    try: assert ContentProgress(Library(restored)).state(track,key)['copy']
+    finally: restored.close()
+    Copywriting(lib).save(track,key,1,{'title':'修改标题'})
+    assert not progress.state(track,key)['copy']
+    with pytest.raises(ValueError,match='变化'):progress.confirm(track,key,'copy',1)
+    with pytest.raises(ValueError,match='赛道'):progress.confirm('other',key,'copy',2)
+    jobs=submit(scene);processing.run(jobs,settings,runner=success_runner)
+    assert progress.state(track,key)['clean']
+    detail=production.detail(track,key);slot=detail['slots'][0]
+    production.set_active(track,key,detail['draft']['revision'],slot['id'],False)
+    assert not progress.state(track,key)['clean']
+    production.delete_tasks(track,[key])
+    assert lib.query('SELECT * FROM content_confirmations')==[]
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
+    from test_production_ui import APP, seed, settle
+    from PySide6.QtWidgets import QDialog
+    from PySide6.QtGui import QFont, QFontDatabase
+    from xhs_assistant.app import MainWindow
+    from xhs_assistant.skill_jobs import SkillJobs
+    from test_skill_jobs import result
+    from test_skill_jobs_ui import drain
+    from xhs_assistant.image_processing import default_settings
+    QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc');APP.setFont(QFont('Microsoft YaHei',10))
+    w=MainWindow(Runtime(tmp_path/'data'));h=w.library;ui=h.production;flow=ui.content_flow
+    try:
+        track,_,product,photos=seed(h,tmp_path)
+        keys=ui.service.create_plan(ui.service.preview(track,product,'boost',None,2))
+        ui.reload(keys[0]);settle(h);h.navigate('任务编排');w.resize(1440,980);w.show();APP.processEvents()
+        assert [b.text().splitlines()[0].split('  ')[1] for b in flow.buttons]==['文案','图片制作','去暗水印','成稿预览']
+        assert not flow.state['copy']
+        ui.copy.editors['title'].setPlainText('日常耳饰搭配');ui.copy.editors['body'].setPlainText('保留修改后的正文与话题。')
+        flow.primary.click();APP.processEvents()
+        assert flow.index==1 and flow.state['copy']
+        assert ui.copy.service.get(track,keys[0])['current']['title']=='日常耳饰搭配'
+        service=SkillJobs(h.service);batch=service.prepare(track,keys[0],{})
+        result(service,batch);drain(ui.skill_workspace);drain(ui.skill_workspace)
+        ui.skill_workspace.adopt();settle(h)
+        assert flow.state['images'] and not flow.state['clean']
+        assert not h.service.query('SELECT * FROM image_jobs')
+        APP.processEvents();w.grab().save(str(tmp_path/'images.png'))
+        flow.primary.click();APP.processEvents();assert flow.index==2
+        w.grab().save(str(tmp_path/'clean.png'))
+        fake=tmp_path/'fake.exe';fake.write_bytes(b'fixture')
+        settings={**default_settings(),'executable':str(fake)}
+        monkeypatch.setattr('xhs_assistant.image_processing.ImageProcessing.settings',lambda _:settings)
+        monkeypatch.setattr('xhs_assistant.integrations.engine_session.EngineSession.__call__',lambda self,*a,**kw:success_runner(*a,**kw))
+        flow.primary.click();settle(h)
+        import time
+        end=time.monotonic()+10
+        while ui.processing.running and time.monotonic()<end:
+            APP.processEvents();time.sleep(.02)
+        APP.processEvents();flow.refresh()
+        assert flow.state['clean'] and not flow.state['review']
+        flow.primary.click();assert flow.index==3
+        preview = flow.review_preview
+        assert not preview.issues.isVisible()
+        assert preview.image.comparison
+        preview.gallery.setCurrentRow(1)
+        expected_path = str(ui.active_slots()[1]['path'])
+        assert preview.image.current_path == expected_path
+        preview.image.begin_compare()
+        assert preview.image.current_path != expected_path
+        preview.image.end_compare()
+        assert preview.image.current_path == expected_path
+        flow.refresh()
+        assert preview.gallery.currentRow() == 1
+        assert preview.image.current_path == expected_path
+        def inspect_zoom(dialog):
+            from PySide6.QtWidgets import QPushButton, QScrollArea
+            toggle = next(b for b in dialog.findChildren(QPushButton) if b.text() == '查看处理前')
+            assert toggle.isEnabled()
+            canvas = dialog.findChild(QScrollArea).widget()
+            assert not canvas.pixmap().isNull()
+            toggle.click(); assert toggle.text() == '返回最终图片'
+            toggle.click(); assert toggle.text() == '查看处理前'
+            return QDialog.Accepted
+        with monkeypatch.context() as zoom_patch:
+            zoom_patch.setattr(QDialog, 'exec', inspect_zoom)
+            preview.enlarge()
+        flow.primary.click();settle(h)
+        assert all(flow.state[k] for k in ('copy','images','clean','review','queued'))
+        assert not h.service.query('SELECT * FROM publication_records')
+        w.grab().save(str(tmp_path/'review.png'))
+        flow.switch(0);APP.processEvents();w.grab().save(str(tmp_path/'copy.png'))
+        ui.copy.editors['title'].setPlainText('再次修改');APP.processEvents()
+        assert not flow.state['copy'] and not flow.state['review']
+        def choose_history(dialog):
+            from PySide6.QtWidgets import QPushButton
+            next(b for b in dialog.findChildren(QPushButton) if b.text()=='恢复此版本').click()
+            return QDialog.Accepted
+        monkeypatch.setattr(QDialog,'exec',choose_history)
+        flow.copy_history();assert not flow.state['copy']
+        from PySide6.QtCore import Qt
+        other_row=next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id'] != keys[0])
+        ui.tasks.setCurrentRow(other_row);settle(h);assert not flow.state['copy']
+        assert not flow.state['images'] and not flow.state['clean']
+        flow.switch(3);APP.processEvents()
+        assert preview.gallery.currentRow() == 0
+        assert preview.issues.isVisible() and not flow.primary.isEnabled()
+        assert preview.image.comparison is None
+        ui.check_tasks(True);APP.processEvents()
+        assert ui.workspaces.currentIndex()==4 and not flow.primary.isVisible()
+        assert ui.skill_prepare_checked.isVisible() and not ui.skill_workspace.prepare_button.isVisible()
+        w.grab().save(str(tmp_path/'batch.png'))
+        ui.check_tasks(False);APP.processEvents()
+        for width in (1440,1180):
+            w.resize(width,850);APP.processEvents()
+            for step in range(4):
+                flow.switch(step);APP.processEvents()
+                assert flow.primary.isVisible()
+                assert ui.width() <= w.width()
+                w.grab().save(str(tmp_path/f'{width}-step-{step}.png'))
+        monkeypatch.setattr(ui,'flush_copy',lambda:False)
+        old=flow.index;flow.switch(0);assert flow.index==old
+    finally:w.close();h.close_service()
+
+
+def test_partial_skill_adoption_then_cleaning_keeps_remaining_candidates(tmp_path):
+    from test_production_ui import seed, settle
+    from xhs_assistant.app import MainWindow
+    from xhs_assistant.skill_jobs import SkillJobs
+    from test_skill_jobs import result
+    from xhs_assistant.image_processing import ImageProcessing, default_settings
+    window=MainWindow(Runtime(tmp_path/'data'));h=window.library;ui=h.production
+    try:
+        track,_,product,_=seed(h,tmp_path)
+        key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
+        skill=SkillJobs(h.service);batch=skill.prepare(track,key,{})
+        result(skill,batch);skill.scan()
+        attempts=skill.attempts(batch['id'])
+        selected=[(a['slot_id'],a['attempt']) for a in attempts]
+        skill.adopt(batch['id'],selected[:1])
+        fake=tmp_path/'fake.exe';fake.write_bytes(b'fixture')
+        settings={**default_settings(),'executable':str(fake)}
+        processing=ImageProcessing(h.service)
+        revision=ui.service.detail(track,key)['draft']['revision']
+        jobs=processing.submit_confirmed(track,key,revision,settings)['jobs']
+        assert len(jobs)==1  # Unadopted reference image is excluded.
+        processing.run(jobs,settings,runner=success_runner)
+        assert skill.batch(batch['id'])['expected_revision']==ui.service.detail(track,key)['draft']['revision']
+        assert skill.attempts(batch['id'])[0]['processing_job'] or skill.attempts(batch['id'])[1]['processing_job']
+        skill.adopt(batch['id'],selected[1:])
+        state=ContentProgress(h.service).state(track,key)
+        assert state['images'] and not state['clean'] and state['processed']==1
+        revision=ui.service.detail(track,key)['draft']['revision']
+        pending=processing.submit_confirmed(track,key,revision,settings)
+        assert len(pending['jobs'])==1 and pending['skipped']==1
+        processing.run(pending['jobs'],settings,runner=success_runner)
+        assert ContentProgress(h.service).state(track,key)['clean']
+    finally:window.close();h.close_service()
+
+
+def test_schema14_upgrade_adds_confirmation_table_and_preserves_content(tmp_path):
+    from xhs_assistant.production import Production
+    from xhs_assistant.importers import Candidate
+    root=tmp_path/'migration';runtime=Runtime(root);lib=Library(runtime)
+    track=lib.save_track('测试');product=lib.save_product(track,'migration-product')
+    lib.import_items(track,[Candidate('note','n','旧标题','旧正文',source_key='n',fingerprint='v1')])
+    key=Production(lib).create_plan(Production(lib).preview(track,product,'boost',None,1))[0]
+    lib.db.submit(lambda c:c.execute('DROP TABLE content_confirmations')).result()
+    lib.db.submit(lambda c:c.execute('PRAGMA user_version=14')).result()
+    runtime.close()
+    again=Runtime(root)
+    try:
+        library=Library(again)
+        assert library.query('PRAGMA user_version')[0]['user_version']==15
+        assert Copywriting(library).get(track,key)['current']['title']=='旧标题'
+        assert library.query('SELECT * FROM content_confirmations')==[]
+        assert list((root/'backups').glob('before-v15-*.sqlite3'))
+    finally:again.close()
+
+
+def test_topic_completion_updates_without_recreating_popup():
+    from test_production_ui import APP
+    from xhs_assistant.topic_ui import TopicEditor
+    from PySide6.QtWidgets import QCompleter
+    editor=TopicEditor();editor.show();editor.input.setText('保留正在输入的词')
+    try:
+        original=editor.input.completer()
+        for i in range(100):
+            editor.set_suggestions([f'耳饰{i}',f'搭配{i}']);APP.processEvents()
+            assert editor.input.completer() is original
+        assert len(editor.findChildren(QCompleter))==1
+        assert editor.input.text()=='保留正在输入的词'
+        assert original.model().stringList()==['耳饰99','搭配99']
+    finally:editor.close()

@@ -33,7 +33,7 @@ def test_binding_multi_migration_and_restore(tmp_path):
         c.execute('ALTER TABLE track_browser_bindings RENAME TO multi')
         c.execute('CREATE TABLE track_browser_bindings (track_id TEXT PRIMARY KEY REFERENCES tracks(id),sequence INTEGER NOT NULL CHECK(sequence>0))')
         c.execute('INSERT INTO track_browser_bindings SELECT * FROM multi')
-        for table in ('topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
+        for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
         c.execute('DROP TABLE multi');c.execute('PRAGMA user_version=10')
     lib.db.submit(downgrade).result();runtime.close()
     runtime=Runtime(tmp_path/'data');lib=Library(runtime)

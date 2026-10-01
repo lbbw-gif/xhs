@@ -25,6 +25,20 @@ def clean_body(body):
     return MARKER.sub('', body).strip()
 
 
+def canonical_topics(c, track, text):
+    """Aliases point directly to IDs, so repeated renames cannot form name cycles."""
+    aliases=dict(c.execute('''SELECT a.name,t.name FROM topic_aliases a JOIN topics t ON t.id=a.topic_id
+        WHERE a.track_id=? AND t.track_id=?''',(track,track)))
+    return ', '.join(dict.fromkeys(aliases.get(name,name) for name in parse_topics(text)))
+
+
+def install_aliases(c):
+    c.execute('''CREATE TABLE topic_aliases (track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+        PRIMARY KEY(track_id,name))''')
+    for (track,) in c.execute('SELECT id FROM tracks').fetchall():sync(c,track)
+
+
 def install(c):
     c.execute('''CREATE TABLE topics (id TEXT PRIMARY KEY, track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
         name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, manual INTEGER NOT NULL DEFAULT 0, UNIQUE(track_id,name))''')
@@ -39,10 +53,10 @@ def install(c):
 
 def sync(c, track):
     c.execute('DELETE FROM topic_sources WHERE topic_id IN (SELECT id FROM topics WHERE track_id=?)', (track,))
-    versions = c.execute('''SELECT v.id,v.topics,v.body FROM notes n JOIN note_versions v
+    versions = c.execute('''SELECT v.id,v.topics FROM notes n JOIN note_versions v
         ON v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id) WHERE n.track_id=?''', (track,)).fetchall()
-    for version, text, body in versions:
-        for name in dict.fromkeys(parse_topics(text)+body_topics(body)):
+    for version, text in versions:
+        for name in parse_topics(text):
             c.execute('INSERT OR IGNORE INTO topics(id,track_id,name) VALUES (?,?,?)', (uuid4().hex,track,name))
             key = c.execute('SELECT id FROM topics WHERE track_id=? AND name=?', (track,name)).fetchone()[0]
             c.execute('INSERT INTO topic_sources VALUES (?,?)', (key,version))
@@ -60,7 +74,7 @@ class Topics:
         if not names: raise ValueError('请输入话题名称。')
         def write(c):
             if not c.execute('SELECT 1 FROM tracks WHERE id=?', (track,)).fetchone(): raise ValueError('请先选择赛道。')
-            for name in names:
+            for name in parse_topics(canonical_topics(c,track,text)):
                 c.execute('''INSERT INTO topics(id,track_id,name,manual) VALUES (?,?,?,1)
                     ON CONFLICT(track_id,name) DO UPDATE SET manual=1''', (uuid4().hex,track,name))
         self.db.submit(write).result()
@@ -70,6 +84,54 @@ class Topics:
             if c.execute('UPDATE topics SET enabled=? WHERE id=? AND track_id=?', (int(enabled),key,track)).rowcount != 1:
                 raise ValueError('话题不属于当前赛道。')
         self.db.submit(write).result()
+
+    @staticmethod
+    def _rename_plan(c, track, key, text):
+        from .library import rows
+        names=parse_topics(text)
+        if len(names)!=1:raise ValueError('请输入一个话题名称，不能留空或包含多个话题。')
+        name=names[0]
+        old=rows(c,'SELECT * FROM topics WHERE id=? AND track_id=?',(key,track))
+        if not old:raise ValueError('话题不属于当前赛道。')
+        old=old[0]
+        alias=c.execute('SELECT topic_id FROM topic_aliases WHERE track_id=? AND name=?',(track,name)).fetchone()
+        # Renaming back to this topic's old name is supported; another topic's alias merges into its current name.
+        if alias and alias[0]!=key:name=canonical_topics(c,track,name)
+        target=rows(c,'SELECT * FROM topics WHERE track_id=? AND name=? AND id<>?',(track,name,key))
+        versions=rows(c,'''SELECT v.* FROM notes n JOIN note_versions v
+            ON v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id) WHERE n.track_id=? ORDER BY n.id''',(track,))
+        affected=[v for v in versions if old['name'] in parse_topics(v['topics'])] if old['name']!=name else []
+        return dict(old=old,name=name,target=target[0] if target else None,versions=affected)
+
+    def rename_preview(self, track, key, text):
+        return self.db.submit(lambda c:self._rename_plan(c,track,key,text)).result()
+
+    def rename(self, track, key, text, expected=None):
+        from .library import now
+        def write(c):
+            c.execute('BEGIN IMMEDIATE')
+            plan=self._rename_plan(c,track,key,text)
+            if expected is not None and plan!=expected:raise ValueError('关联笔记或话题已变化，请重新预览后保存。')
+            old=plan['old'];name=plan['name'];target=plan['target']
+            if old['name']==name:return 0
+            destination=target['id'] if target else key
+            c.execute('DELETE FROM topic_aliases WHERE track_id=? AND name=?',(track,name))
+            if target:
+                c.execute('UPDATE topic_aliases SET topic_id=? WHERE track_id=? AND topic_id=?',(destination,track,key))
+                c.execute('UPDATE topics SET manual=? WHERE id=?',(int(bool(old['manual'] or target['manual'])),destination))
+                c.execute('DELETE FROM topics WHERE id=?',(key,))
+            else:c.execute('UPDATE topics SET name=? WHERE id=?',(name,key))
+            c.execute('''INSERT INTO topic_aliases VALUES (?,?,?)
+                ON CONFLICT(track_id,name) DO UPDATE SET topic_id=excluded.topic_id''',(track,old['name'],destination))
+            for v in plan['versions']:
+                new_topics=', '.join(dict.fromkeys(name if n==old['name'] else n for n in parse_topics(v['topics'])))
+                version=uuid4().hex
+                c.execute('INSERT INTO note_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                    (version,v['note_id'],'topic-rename:'+version,v['title'],v['body'],new_topics,v['link'],
+                     v['images'],v['warnings'],v['source'],now()))
+            sync(c,track)
+            return len(plan['versions'])
+        return self.db.submit(write).result()
 
     def sources(self, track, key):
         return self.library.query('''SELECT v.id,v.title,n.external_id FROM topic_sources s JOIN topics t ON t.id=s.topic_id

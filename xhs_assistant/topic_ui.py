@@ -1,5 +1,5 @@
 """Topic chips shared by editable drafts, read-only candidates and previews."""
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import Qt, Signal, QTimer, QStringListModel
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QPushButton,
     QLineEdit,QLabel,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
     QInputDialog,QMessageBox,QCompleter,QSpinBox,QComboBox,QDialog,QDialogButtonBox)
@@ -15,9 +15,9 @@ class TopicCount(QSpinBox):
 
 class TopicEditor(QWidget):
     textChanged = Signal()
-    def __init__(self, parent=None, inline_add=False):
+    def __init__(self, parent=None, inline_add=False, allow_add=True):
         super().__init__(parent)
-        self.inline_add=inline_add;self.suggestions=[]
+        self.allow_add=allow_add;self.inline_add=inline_add and allow_add;self.suggestions=[]
         self.names=[]; self.value=''; self.readonly=False; self.expanded=False; self.placeholder='暂无话题'
         layout=QVBoxLayout(self); layout.setContentsMargins(4,4,4,4); layout.setSpacing(4)
         self.chips=QWidget(); self.buttons=[];layout.addWidget(self.chips)
@@ -27,13 +27,17 @@ class TopicEditor(QWidget):
         self.input=QLineEdit(); self.input.setPlaceholderText('输入或粘贴话题，逗号分隔，回车添加')
         self.input.setAccessibleName('添加话题'); self.input.returnPressed.connect(self.add_input); row.addWidget(self.input,1)
         self.add_button=QPushButton('添加'); self.add_button.clicked.connect(self.add_input); row.addWidget(self.add_button)
-        if inline_add:self.input.hide();self.add_button.hide()
+        if inline_add or not allow_add:self.input.hide();self.add_button.hide()
+        self.suggestion_model=QStringListModel(self)
+        self.completer=QCompleter(self.suggestion_model,self.input)
+        self.completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.completer.setFilterMode(Qt.MatchContains)
+        if self.allow_add:self.input.setCompleter(self.completer)
         self.rebuild()
 
     def set_suggestions(self, names):
         self.suggestions=list(names)
-        completer=QCompleter(names,self.input); completer.setCaseSensitivity(Qt.CaseInsensitive)
-        completer.setFilterMode(Qt.MatchContains); self.input.setCompleter(completer)
+        self.suggestion_model.setStringList(self.suggestions)
 
     def toPlainText(self): return self.value
     def setPlainText(self, text):
@@ -43,14 +47,14 @@ class TopicEditor(QWidget):
     def clear(self): self.setPlainText('')
     def isReadOnly(self): return self.readonly
     def setReadOnly(self, value):
-        self.readonly=value; self.input.setVisible(not value and not self.inline_add); self.add_button.setVisible(not value and not self.inline_add); self.rebuild()
+        self.readonly=value; self.input.setVisible(not value and not self.inline_add and self.allow_add); self.add_button.setVisible(not value and not self.inline_add and self.allow_add); self.rebuild()
     def setPlaceholderText(self,text): self.placeholder=text; self.hint.setText(text)
     def setTabChangesFocus(self,value): pass
     def add_input(self):
-        if self.readonly: return
+        if self.readonly or not self.allow_add: return
         self.setPlainText(', '.join(dict.fromkeys(self.names+parse_topics(self.input.text())))); self.input.clear()
     def add_one(self):
-        if self.readonly:return
+        if self.readonly or not self.allow_add:return
         value,ok=QInputDialog.getItem(self,'添加话题','输入一个话题，或从话题库选择',['']+self.suggestions,0,True)
         if not ok or not value.strip():return
         names=parse_topics(value)
@@ -95,7 +99,7 @@ class TopicLibrary(QWidget):
         super().__init__(); self.host=host; layout=QVBoxLayout(self)
         top=QHBoxLayout(); layout.addLayout(top)
         self.search=QLineEdit(); self.search.setPlaceholderText('搜索话题'); top.addWidget(self.search,1)
-        for text,action in [('添加 / 批量粘贴',self.add),('启用',lambda:self.enable(True)),('停用',lambda:self.enable(False)),('查看来源',self.sources)]:
+        for text,action in [('添加 / 批量粘贴',self.add),('编辑话题',self.edit),('启用',lambda:self.enable(True)),('停用',lambda:self.enable(False)),('查看来源',self.sources)]:
             b=QPushButton(text); b.clicked.connect(action); top.addWidget(b)
         self.status_filter=QComboBox();self.status_filter.addItems(['启用','停用','无有效来源','全部'])
         self.status_filter.setAccessibleName('按话题状态筛选');top.insertWidget(1,self.status_filter)
@@ -105,8 +109,10 @@ class TopicLibrary(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows); self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         self.table.verticalHeader().hide(); layout.addWidget(self.table,1)
-        layout.addWidget(QLabel('从当前赛道的对标笔记汇总去重。停用后不参与随机；不会修改原文或已有任务。'))
+        hint=QLabel('仅汇总笔记的标签字段；统一改名会同步关联笔记。停用只影响随机，正文和已有任务保持原样。')
+        hint.setWordWrap(True);layout.addWidget(hint)
         self.search.textChanged.connect(self.refresh)
+        self.table.itemDoubleClicked.connect(self.edit)
     def service(self): return Topics(self.host.service)
     def refresh(self,*args):
         self.table.setRowCount(0); track=self.host.current_track()
@@ -133,6 +139,43 @@ class TopicLibrary(QWidget):
                 self.service().set_enabled(self.host.current_track(),self.table.item(row,0).data(Qt.UserRole),enabled)
             self.refresh()
         except Exception as e:QMessageBox.warning(self,'未更改',str(e))
+    def edit(self,*args):
+        row=self.table.currentRow()
+        if row<0:return
+        key=self.table.item(row,0).data(Qt.UserRole);track=self.host.current_track()
+        dialog=QDialog(self);dialog.setWindowTitle('编辑话题');dialog.resize(540,300)
+        layout=QVBoxLayout(dialog);layout.addWidget(QLabel('话题名称'))
+        field=QLineEdit(self.table.item(row,0).text());field.setAccessibleName('话题名称');layout.addWidget(field)
+        hint=QLabel('统一修改当前赛道关联笔记的标签，保留历史版本；正文和已有任务保持原样。');hint.setWordWrap(True);layout.addWidget(hint)
+        impact=QLabel();impact.setWordWrap(True);impact.setTextFormat(Qt.PlainText);layout.addWidget(impact)
+        error=QLabel();error.setWordWrap(True);error.setTextFormat(Qt.PlainText);layout.addWidget(error)
+        box=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);layout.addWidget(box)
+        box.button(QDialogButtonBox.Save).setText('保存');box.button(QDialogButtonBox.Cancel).setText('取消')
+        preview=None
+        def update_preview():
+            nonlocal preview
+            try:
+                preview=self.service().rename_preview(track,key,field.text())
+                count=len(preview['versions'])
+                impact.setText(f'将同步修改 {count} 篇笔记。'+
+                    (f'将合并到已有话题“{preview["name"]}”，保留目标的'+('启用' if preview['target']['enabled'] else '停用')+'状态。' if preview['target'] else '')+
+                    '\n以后导入旧名称会自动使用新名称。')
+                box.button(QDialogButtonBox.Save).setEnabled(True);error.clear()
+            except Exception as exc:
+                preview=None;impact.clear();error.setText(str(exc));box.button(QDialogButtonBox.Save).setEnabled(False)
+        def save():
+            if preview is None:return
+            try:self.service().rename(track,key,field.text(),expected=preview)
+            except Exception as exc:
+                update_preview();error.setText(str(exc)+' 已更新影响范围，请核对后再次保存。');return
+            dialog.accept()
+        field.textChanged.connect(update_preview);update_preview()
+        box.accepted.connect(save);box.rejected.connect(dialog.reject)
+        if dialog.exec()==QDialog.Accepted:
+            self.refresh()
+            current=self.host.note_list.currentItem()
+            key=current.data(Qt.UserRole)['id'] if current else None
+            self.host.reload_edited_note(key)
     def sources(self):
         row=self.table.currentRow()
         if row<0:return

@@ -83,7 +83,7 @@ class TaskCardDelegate(QStyledItemDelegate):
         status=record.get('publication_status','未发布')
         lines=[f"{mode} · {status} · 成品 {record.get('result_count',0)}/{record.get('image_count',0)}",
                index.siblingAtColumn(6).data() or '未处理',
-               '任务 '+record.get('id','')[:8]+(' · 本次清单' if record.get('in_queue') else '')]
+               record.get('skill_status') or '任务 '+record.get('id','')[:8]+(' · 本次清单' if record.get('in_queue') else '')]
         for i,line in enumerate(lines):
             painter.drawText(QRect(area.x(),area.y()+25+i*20,area.width(),20),Qt.AlignVCenter,
                              option.fontMetrics.elidedText(line,Qt.ElideRight,area.width()))
