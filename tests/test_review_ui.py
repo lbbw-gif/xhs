@@ -54,7 +54,8 @@ def test_filters_and_persistent_queue_do_not_fabricate_publication(tmp_path,monk
         monkeypatch.setattr(QMessageBox,'question',lambda *args:QMessageBox.No);ui.add_to_queue()
         assert len(host.service.query('SELECT * FROM publication_queue'))==2
         monkeypatch.setattr(QMessageBox,'question',lambda *args:QMessageBox.Yes);ui.add_to_queue()
-        ui.task_filter.setCurrentIndex(ui.task_filter.findData('queue'));settle(host);assert ui.tasks.count()==3
+        ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(host)
+        ui.queue_only.setChecked(True);settle(host);assert ui.tasks.count()==3
         ui.check_tasks(True);ui.remove_from_queue();settle(host);assert ui.tasks.count()==0
         assert len(ui.service.list_drafts(track))==3
         assert all(host.tabs.tabText(i)!='待发布成稿库' for i in range(host.tabs.count()))

@@ -41,10 +41,11 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         for b in reversed(batches):result(service,b)
         drain(panel);drain(panel)
         assert ui.detail['draft']['id']==selected and ui.copy.editors['title'].toPlainText()==title
-        assert len(panel.rows)==2 and all(r['check'].isChecked() for r in panel.rows)
+        assert len(panel.rows)==2 and all(not r['check'].isChecked() for r in panel.rows)
         panel.copy_instruction();assert '$xhs-app-image-assistant' in APP.clipboard().text()
         assert all(b['state']=='awaiting_review' for b in service.batches())
         ui.check_tasks(False);ui.workspace_switch.setCurrentIndex(1);assert ui.workspaces.currentIndex()==1
+        panel.rows[0]['check'].setChecked(True)
         panel.feedback.setText('耳饰比例偏大');panel.copy_instruction(True);assert '仅重做' in APP.clipboard().text()
         w.navigate('任务编排');settle(w)
         window.resize(1180,800);window.show();APP.processEvents()
@@ -150,3 +151,49 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         ui.content_flow.switch(3);assert ui.content_flow.index==3
 
     finally:settle(host);window.close();host.close_service()
+
+def test_redo_selection_and_returned_version_block_default_adoption(tmp_path):
+    from PIL import Image
+    from xhs_assistant.storage import write_json
+    from xhs_assistant.library import sha
+    window=MainWindow(Runtime(tmp_path/'data'));host=window.library;ui=host.production;panel=ui.skill_workspace;flow=ui.content_flow
+    try:
+        track,_,product,_=seed(host,tmp_path)
+        keys=ui.service.create_plan(ui.service.preview(track,product,'spread',5,2))
+        ui.reload(keys[0]);settle(host);flow.switch(1)
+        service=SkillJobs(host.service);batch=service.prepare(track,keys[0],{})
+        value=result(service,batch)
+        # A partially returned package must not adopt even its available image.
+        import copy
+        full_items=copy.deepcopy(value['items'])
+        value['items'][1].update(status='pending',attempts=[])
+        write_json(service.directory(batch)/'result.json',value)
+        drain(panel);drain(panel);flow.refresh()
+        assert not flow.primary.isEnabled() and '1 张图片未生成' in flow.message.text()
+        flow.advance();settle(host)
+        assert not any(s['adopted_version_id'] for s in ui.active_slots())
+        value['items']=full_items;write_json(service.directory(batch)/'result.json',value)
+        drain(panel);drain(panel);flow.refresh()
+        assert flow.primary.isEnabled() and flow.primary.text()=='采用全部成品并继续'
+        panel.rows[0]['check'].setChecked(True);APP.processEvents()
+        assert not flow.primary.isEnabled() and '取消勾选' in flow.message.text()
+        panel.feedback.setText('调整比例');panel.copy_instruction(True)
+        assert full_items[0]['slot_id'] in APP.clipboard().text()
+        ui.reload(keys[1]);settle(host);ui.reload(keys[0]);settle(host);drain(panel)
+        assert panel.rows[0]['check'].isChecked()
+        item=full_items[0];out=service.directory(batch)/'output'/'redo.png'
+        Image.new('RGB',(50,70),'green').save(out)
+        item['attempts'].append({**item['attempts'][0],'attempt':2,'output':'output/redo.png','sha256':sha(out)})
+        write_json(service.directory(batch)/'result.json',value)
+        drain(panel);drain(panel);APP.processEvents()
+        assert panel.rows[0]['combo'].currentData()==2
+        assert panel.rows[0]['check'].isChecked() and not flow.primary.isEnabled()
+        flow.advance();settle(host);assert flow.index==1
+        panel.rows[0]['check'].setChecked(False);APP.processEvents()
+        assert flow.primary.isEnabled()
+        flow.primary.click();settle(host)
+        assert flow.index==2
+        attempts=service.attempts(batch['id'])
+        assert next(a for a in attempts if a['slot_id']==item['slot_id'] and a['attempt']==2)['adopted_version']
+        assert not next(a for a in attempts if a['slot_id']==item['slot_id'] and a['attempt']==1)['adopted_version']
+    finally:window.close();host.close_service()

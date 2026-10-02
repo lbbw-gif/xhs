@@ -1,10 +1,10 @@
-"""Read-only final preview of the current persisted note and adopted images."""
+"""Final preview with persistent image arrangement and explicit copy editing."""
 from html import escape
 
 from PySide6.QtCore import Qt, QSize, QSignalBlocker
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QSplitter, QTextBrowser, QDialog, QScrollArea)
+    QPushButton, QSplitter, QTextBrowser, QDialog, QScrollArea, QPlainTextEdit)
 
 from .library_ui import Gallery
 from .production_ui import ImagePreview
@@ -27,8 +27,8 @@ class ReviewPreview(QWidget):
         for index in range(3):
             row = QWidget(); line = QHBoxLayout(row); line.setContentsMargins(0, 0, 0, 0)
             text = QLabel(); text.setWordWrap(True); line.addWidget(text, 1)
-            action = QPushButton(['修改 / 确认文案', '检查图片', '查看处理'][index])
-            action.clicked.connect(lambda checked=False, i=index: flow.switch(i))
+            action = QPushButton(['编辑文案', '检查图片', '查看处理'][index])
+            action.clicked.connect(lambda checked=False, i=index: self.edit_words() if i == 0 else flow.switch(i))
             line.addWidget(action); problems.addWidget(row); self.issue_rows.append((row, text))
         layout.addWidget(self.issues)
         self.split = QSplitter(Qt.Horizontal); self.split.setChildrenCollapsible(False)
@@ -52,11 +52,21 @@ class ReviewPreview(QWidget):
         self.gallery.itemDoubleClicked.disconnect()
         self.gallery.itemDoubleClicked.connect(lambda _: self.enlarge())
         left.addWidget(self.gallery)
+        actions = QHBoxLayout(); left.insertLayout(1, actions)
+        self.image_actions = []
+        for text, action in [('图片往前移一张', 'previous'), ('图片往后移一张', 'next'),
+                             ('设为首图', 'cover'), ('删除图片', 'delete')]:
+            control = QPushButton(text); actions.addWidget(control)
+            control.clicked.connect(lambda checked=False, a=action: self.change_image(a))
+            self.image_actions.append(control)
+        self.image_actions[-1].setToolTip('从本篇移除，保留原文件和版本；可在图片管理的版本恢复中恢复。')
         self.split.addWidget(pictures)
         words = QFrame(); words.setObjectName('flowCard'); right = QVBoxLayout(words)
         right.setContentsMargins(24, 18, 24, 18); right.setSpacing(14)
         header = QHBoxLayout(); right.addLayout(header)
         title = QLabel('笔记成稿'); title.setObjectName('sectionHeading'); header.addWidget(title, 1)
+        self.edit_copy = QPushButton('编辑模式'); header.addWidget(self.edit_copy)
+        self.edit_copy.clicked.connect(self.edit_words)
         self.metrics = QLabel(); right.addWidget(self.metrics)
         self.text = QTextBrowser(); self.text.setOpenLinks(False)
         self.text.setStyleSheet('background:white; border:0;')
@@ -71,7 +81,7 @@ class ReviewPreview(QWidget):
     def refresh(self, detail, values, state, slots):
         self.slots = slots
         pending = [not state.get(k) for k in ('copy', 'images', 'clean')]
-        copy_problem = '文案尚未确认，请核对后确认。'
+        copy_problem = '文案已更新，请核对后确认成稿。'
         if not values.get('title', '').strip() or not values.get('body', '').strip():
             copy_problem = '标题或正文为空，请补充内容。'
         elif '超限' in title_hint(values['title']):
@@ -108,6 +118,12 @@ class ReviewPreview(QWidget):
 
     def select_image(self, index):
         self.before = None
+        ui = self.flow.ui
+        enabled = bool(ui.detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked
+        valid = 0 <= index < len(self.slots)
+        for button, allowed in zip(self.image_actions, (index > 0, index < len(self.slots)-1, index > 0, True)):
+            button.setEnabled(enabled and valid and allowed)
+        self.edit_copy.setEnabled(enabled and ui.copy.future is None)
         self.zoom.setEnabled(0 <= index < len(self.slots))
         if not 0 <= index < len(self.slots):
             self.image.display(); self.counter.setText('暂无图片'); self.hint.setText('请先完成图片制作。'); return
@@ -124,6 +140,62 @@ class ReviewPreview(QWidget):
         else:
             self.image.display(slot['path']); self.hint.setText('当前最终用图 · 暂无可用的处理前对比')
         self.image.badge.setText('处理后 · 按住对比')
+
+    def change_image(self, action):
+        ui = self.flow.ui; index = self.gallery.currentRow()
+        if (not ui.detail or ui.host.future is not None or ui.processing.running
+                or ui.copy.fill_locked or not 0 <= index < len(self.slots)): return
+        if not ui.flush_copy(): return
+        ids = [s['id'] for s in self.slots]
+        if action == 'delete':
+            method, args = 'set_active', (ids[index], False)
+        else:
+            target = 0 if action == 'cover' else index + (-1 if action == 'previous' else 1)
+            if not 0 <= target < len(ids) or target == index: return
+            ids.insert(target, ids.pop(index)); method, args = 'reorder', (ids,)
+        def done():
+            self.flow.refresh()
+            self.flow.message.setText('图片已保存，请重新确认成稿。删除的图片可在图片管理中恢复。')
+        def failed(exc):
+            self.select_image(self.gallery.currentRow())
+            self.flow.message.setText('图片保存失败：'+str(exc))
+        if ui.save_media(dict(ui.detail['draft']), method, args, done, failed):
+            for button in self.image_actions: button.setEnabled(False)
+            self.edit_copy.setEnabled(False)
+
+    def edit_words(self):
+        ui = self.flow.ui; copy = ui.copy
+        if (not ui.detail or ui.host.future is not None or copy.fill_locked
+                or copy.future is not None or not ui.flush_copy()): return
+        track, key, revision = copy.track, copy.key, copy.current['revision']
+        dialog = QDialog(self); dialog.setWindowTitle('编辑模式 · 标题、正文、话题'); dialog.resize(680, 620)
+        layout = QVBoxLayout(dialog); editors = {}
+        for field, label in [('title', '标题'), ('body', '正文'), ('topics', '话题（用中文/英文逗号或换行分隔，每项可带 #）')]:
+            text = QLabel(label); layout.addWidget(text)
+            editor = QPlainTextEdit(copy.values()[field]); editor.setTabChangesFocus(True)
+            editor.setAccessibleName(label); text.setBuddy(editor)
+            if field != 'body': editor.setMaximumHeight(85)
+            layout.addWidget(editor, 1 if field == 'body' else 0); editors[field] = editor
+        message = QLabel('保存后请在当前预览核对，点击“确认成稿并加入清单”完成确认。'); message.setWordWrap(True); layout.addWidget(message)
+        actions = QHBoxLayout(); layout.addLayout(actions)
+        save = QPushButton('保存修改'); cancel = QPushButton('取消')
+        actions.addStretch(); actions.addWidget(save); actions.addWidget(cancel); cancel.clicked.connect(dialog.reject)
+        def commit():
+            if copy.key != key or copy.track != track or copy.fill_locked or ui.host.future is not None:
+                message.setText('当前任务状态已变化，请关闭后重新编辑。'); return
+            try:
+                values = {f: e.toPlainText() for f,e in editors.items()}
+                from .title_policy import count_title
+                if not values['title'].strip() or not values['body'].strip():
+                    raise ValueError('标题和正文不能为空。')
+                if count_title(values['title']) > 20:
+                    raise ValueError('标题不能超过 20 字。')
+                copy.service.save(track, key, revision, values)
+            except Exception as exc:
+                message.setText('保存失败，输入仍保留：'+str(exc)); return
+            copy.activate(track, key); ui.update_task_title(key, copy.current['title'])
+            ui.refresh_review_states(); self.flow.refresh(); dialog.accept()
+        save.clicked.connect(commit); dialog.exec()
 
     def enlarge(self):
         index = self.gallery.currentRow()

@@ -1,7 +1,7 @@
 """Layout for the real production workspace; business controllers remain shared."""
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget)
+    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget, QCheckBox)
 
 
 def build_workspace(ui):
@@ -29,8 +29,11 @@ def build_workspace(ui):
     tasks = QVBoxLayout(ui.task_pane); tasks.setContentsMargins(12,12,12,12);tasks.setSpacing(8)
     heading = QLabel('任务清单');heading.setObjectName('sectionHeading');tasks.addWidget(heading)
     ui.task_filter = QComboBox();ui.task_filter.setAccessibleName('任务状态筛选')
-    for label,value in [('未发布','未发布'),('已发布','已发布'),('本次清单','queue'),('全部','all'),('待核实','待核实')]:ui.task_filter.addItem(label,value)
+    for label,value in [('制作中','制作中'),('待发布','待发布'),('已发布','已发布'),('待核实','待核实'),('全部','all')]:ui.task_filter.addItem(label,value)
     tasks.addWidget(ui.task_filter)
+    ui.queue_only = QCheckBox('仅看本次清单'); tasks.addWidget(ui.queue_only)
+    ui.queue_only.setToolTip('与上方状态筛选同时生效；选择“全部”可查看本次清单中的所有笔记。')
+    ui.queue_only.toggled.connect(ui.filter_product)
     checks=QHBoxLayout();tasks.addLayout(checks)
     ui.check_all=button('全选',lambda:ui.check_tasks(True),checks)
     ui.uncheck_all=button('清空勾选',lambda:ui.check_tasks(False),checks)
@@ -119,11 +122,7 @@ def build_workspace(ui):
     ui.upper.setSizes([520,760])
     ui.browser=BrowserPanel(ui);ui.browser.hide()  # Controller kept; no account controls in content editing.
 
-    ui.batch_toolbar=QWidget();toolbar=QHBoxLayout(ui.batch_toolbar);toolbar.setContentsMargins(0,0,0,0)
-    ui.skill_prepare_checked=button('准备修图任务包',lambda:ui.skill_workspace.prepare(True),toolbar)
-    ui.skill_prepare_checked.setToolTip('仅为左侧勾选笔记准备任务包；同商品共用一次参考确认')
-    toolbar.addWidget(ui.processing.start)
-    toolbar.addStretch()
+    ui.processing.start.hide()  # Production proceeds one note at a time.
     # The publication shortcut lives on the confirmation page.
     layout.addWidget(ui.processing.progress);layout.addWidget(ui.processing.progress_bar)
     layout.addWidget(ui.workspace,1)

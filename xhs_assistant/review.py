@@ -3,6 +3,7 @@ import json
 from uuid import uuid4
 
 from .library import encode, now, rows, sha
+from .title_policy import count_title
 
 
 # Used by task rows and counts. Only explicitly adopted successful output is ready.
@@ -46,6 +47,7 @@ class Review:
         if not snapshot['product']['external_id'].strip(): errors.append('请绑定有效的商品 ID。')
         for field, label in [('title', '标题'), ('body', '正文')]:
             if not snapshot['copy'][field].strip(): errors.append('请填写'+label+'。')
+        if count_title(snapshot['copy']['title']) > 20: errors.append('标题不能超过 20 字。')
         if not snapshot['images']: errors.append('请至少保留一张图片。')
         for i, image in enumerate(snapshot['images'], 1):
             if not image['version_id'] or not image['processed']:
@@ -76,6 +78,8 @@ class Review:
             if current != expected: raise ValueError('图文或商品已变化，请查看更新后的内容再完成制作。')
             errors = self.errors(current)
             if errors: raise ValueError('\n'.join(errors))
+            c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
+            c.execute('UPDATE content_confirmations SET copy_revision=? WHERE draft_id=?', (current['copy_revision'], key))
             existing = rows(c, 'SELECT id FROM reviews WHERE draft_id=? AND valid=1', (key,))
             if existing: return existing[0]['id']
             identity = uuid4().hex

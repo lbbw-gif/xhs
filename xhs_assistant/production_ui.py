@@ -282,7 +282,7 @@ class ImagePreview(QLabel):
 class ProductionWidget(QWidget):
     def __init__(self, host):
         super().__init__(); self.host = host; self.records = []; self.stats = {}; self.detail = None; self.generation = 0; self.pending_slot = None
-        self.active_product = None; self.active_filter = '未发布'
+        self.active_product = None; self.active_filter = '制作中'; self.active_queue_only = False
         from .production_layout import build_workspace
         build_workspace(self)
 
@@ -398,6 +398,40 @@ class ProductionWidget(QWidget):
             self.stats[product] = self.service.statistics(track, product)
         self.render_summary()
         if hasattr(self, "content_flow"): self.content_flow.refresh()
+        self.sync_task_categories()
+
+    def matches_task_filter(self, record):
+        mode = self.task_filter.currentData()
+        return (mode == 'all' or record.get('task_category') == mode) and (not self.queue_only.isChecked() or record.get('in_queue'))
+
+    def sync_task_categories(self):
+        # Follow a changed current note without reloading its editor or candidates.
+        if (self.task_filter.currentData() != self.active_filter or self.products.currentData() != self.active_product
+                or self.queue_only.isChecked() != self.active_queue_only): return
+        current = next((r for r in self.records if r['id'] == self.copy.key), None)
+        old = self.tasks.currentItem()
+        old_record = old.data(Qt.UserRole) if old else None
+        if current and old_record and self.task_filter.currentData() != 'all' and current['task_category'] != self.task_filter.currentData():
+            with QSignalBlocker(self.task_filter):
+                self.task_filter.setCurrentIndex(self.task_filter.findData(current['task_category']))
+            self.active_filter = current['task_category']
+        text = self.host.search.text().strip().casefold()
+        wanted = [r for r in self.records if r['product_id'] == self.products.currentData() and self.matches_task_filter(r)
+                  and (not text or text in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold())]
+        if [r['id'] for r in wanted] == [self.tasks.item(i).data(Qt.UserRole)['id'] for i in range(self.tasks.count())]: return
+        checked = {r['id'] for r in self.checked_tasks()}
+        with QSignalBlocker(self.tasks):
+            self.tasks.clear()
+            for record in wanted:
+                self.tasks.add_record(record)
+                if record['id'] in checked: self.tasks.item(self.tasks.count()-1).setCheckState(Qt.Checked)
+            index = next((i for i,r in enumerate(wanted) if r['id'] == self.copy.key), -1)
+            self.tasks.setCurrentRow(index)
+        if index < 0:
+            if self.tasks.count(): self.tasks.setCurrentRow(0)
+            else: self.copy.clear_view(); self.clear_detail()
+        self.processing.update_task_states(); self.render_summary()
+        if hasattr(self, 'content_flow'): self.content_flow.refresh()
 
     def review_current(self):
         if self.host.future is not None or not self.detail or not self.flush_copy(): return
@@ -489,17 +523,18 @@ class ProductionWidget(QWidget):
         if not self.flush_copy():
             with QSignalBlocker(self.products): self.products.setCurrentIndex(self.products.findData(self.active_product))
             with QSignalBlocker(self.task_filter): self.task_filter.setCurrentIndex(self.task_filter.findData(self.active_filter))
+            with QSignalBlocker(self.queue_only): self.queue_only.setChecked(self.active_queue_only)
             return
         selected = self.copy.key
         self.copy.clear_view(); self.clear_detail()
         self.active_product = self.products.currentData(); self.active_filter = self.task_filter.currentData()
+        self.active_queue_only = self.queue_only.isChecked()
         with QSignalBlocker(self.tasks):
             self.tasks.clear()
             key = self.products.currentData(); text = self.host.search.text().strip().casefold()
             for r in self.records:
                 mode = self.task_filter.currentData()
-                if mode == 'queue' and not r.get('in_queue'): continue
-                if mode not in ('queue', 'all') and r.get('publication_status', '未发布') != mode: continue
+                if not self.matches_task_filter(r): continue
                 if r['product_id'] != key or (text and text not in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold()): continue
                 self.tasks.add_record(r)
         self.processing.update_checked()
@@ -512,14 +547,17 @@ class ProductionWidget(QWidget):
 
     def render_summary(self):
         self.empty_tasks.setVisible(self.tasks.count() == 0)
+        self.empty_tasks.setText('当前筛选下暂无笔记。\n可切换分类、取消“仅看本次清单”，或新建笔记。')
         s = self.stats.get(self.products.currentData())
         if s:
             published = '未知（历史未录入）' if s['published'] is None else str(s['published'])+' 篇（手动历史基线）'
             records = [r for r in self.records if r['product_id'] == self.products.currentData()]
-            unpublished = sum(r.get('publication_status') == '未发布' for r in records)
-            posted = sum(r.get('publication_status') == '已发布' for r in records)
+            posted = sum(r.get('task_category') == '已发布' for r in records)
             queued = sum(bool(r.get('in_queue')) for r in records)
-            self.summary.setText(f'历史发布：{published}　当前任务：未发布 {unpublished} · 已发布 {posted} · 本次清单 {queued}')
+            making = sum(r.get('task_category') == '制作中' for r in records)
+            ready = sum(r.get('task_category') == '待发布' for r in records)
+            uncertain = sum(r.get('task_category') == '待核实' for r in records)
+            self.summary.setText(f'历史发布：{published}　当前任务：制作中 {making} · 待发布 {ready} · 已发布 {posted} · 待核实 {uncertain}　｜　本次清单 {queued}')
             latest = next((r for r in self.records if r['product_id'] == self.products.currentData() and r['mode'] == 'spread'), None)
             if latest:
                 target = latest['target']
@@ -550,8 +588,9 @@ class ProductionWidget(QWidget):
     def creation_finished(self, keys):
         with QSignalBlocker(self.host.search), QSignalBlocker(self.task_filter):
             self.host.search.clear()
-            self.task_filter.setCurrentIndex(self.task_filter.findData('未发布'))
-        self.active_filter='未发布'
+            self.task_filter.setCurrentIndex(self.task_filter.findData('制作中'))
+        with QSignalBlocker(self.queue_only): self.queue_only.setChecked(False)
+        self.active_filter='制作中'; self.active_queue_only=False
         self.reload(keys[0])
 
     def resample(self, kind):

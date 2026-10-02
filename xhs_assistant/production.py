@@ -183,7 +183,9 @@ class Production:
             return self.db.submit(save).result()
 
     def list_drafts(self, track):
-        return self.library.query(f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+        from .task_status import PROGRESS_COLUMNS, decorate
+        records = self.library.query(f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+            {PROGRESS_COLUMNS},
             {STATE_SQL} AS review_state, {STATUS_SQL} AS publication_status,
             EXISTS(SELECT 1 FROM publication_queue q WHERE q.draft_id=d.id) AS in_queue,
             (SELECT title FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_title,
@@ -191,6 +193,7 @@ class Production:
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count
             FROM drafts d JOIN products p ON p.id=d.product_id JOIN plan_items pi ON pi.id=d.item_id
             JOIN production_plans pl ON pl.id=pi.plan_id WHERE d.track_id=? ORDER BY d.rowid DESC''', (track,))
+        return [decorate(record) for record in records]
 
     def detail(self, track, draft_id):
         found = self.library.query('SELECT * FROM drafts WHERE id=? AND track_id=?', (draft_id, track))
@@ -262,6 +265,16 @@ class Production:
             for pos, key in enumerate(ordered_ids):
                 c.execute('UPDATE image_slots SET position=? WHERE id=?', (pos, key))
         self._edit(track, draft_id, revision, '调整图片顺序 / 首图', change)
+
+    def keep_images(self, track, draft_id, revision, selected):
+        """Keep an explicit subset in one revision; removed slots and assets survive."""
+        def change(c, draft):
+            active = [r[0] for r in c.execute('SELECT id FROM image_slots WHERE draft_id=? AND active=1 ORDER BY position,rowid', (draft_id,))]
+            if not selected or len(set(selected)) != len(selected) or not set(selected).issubset(active):
+                raise ValueError('请至少选择一张当前笔记的图片；图片变化后请重新选择。')
+            for key in active:
+                if key not in selected: c.execute('UPDATE image_slots SET active=0 WHERE id=?', (key,))
+        self._edit(track, draft_id, revision, '仅保留选中图片（其他图片可恢复）', change)
 
     def set_active(self, track, draft_id, revision, slot_id, active):
         def change(c, draft):

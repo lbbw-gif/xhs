@@ -187,6 +187,13 @@ class SkillJobs:
 
     def instruction(self, key, slots=None, feedback=''):
         batch = self.batch(key)
+        detail = self.production.detail(batch['track_id'], batch['draft_id'])
+        request = json.loads(batch['request'])
+        copy_revision = self.library.query('SELECT revision FROM copy_drafts WHERE draft_id=?', (batch['draft_id'],))[0]['revision']
+        if (detail['draft']['revision'] != batch['expected_revision'] or copy_revision != batch['copy_revision']
+                or detail['product'] != request['product_snapshot']
+                or [s['id'] for s in detail['slots'] if s['active']] != [t['slot_id'] for t in request['targets']]):
+            raise ValueError('当前图文或商品已变化，旧任务包不能继续复制执行指令；请重新准备任务包。')
         text = '$xhs-app-image-assistant\n请处理单篇任务包：'+str(self.directory(batch)/'request.json')
         if slots:
             valid = {t['slot_id'] for t in json.loads(batch['request'])['targets']}

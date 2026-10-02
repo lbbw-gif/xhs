@@ -28,7 +28,7 @@ class ContentProgress:
             return dict(copy=copy_ok and (confirmation.get('copy_revision') == copy['revision'] or reviewed),
                 images=bool(total and (made == total or confirmation.get('image_revision') == draft[0]['revision'])),
                 clean=bool(total and clean == total), review=reviewed and copy_ok,
-                total=total, made=made, processed=clean, queued=queued,
+                copy_valid=copy_ok, total=total, made=made, processed=clean, queued=queued,
                 unprocessed=[i for i,s in enumerate(slots,1) if not s['processed']],
                 running=any(j['state'] in ('running','queued') for j in jobs),
                 copy_revision=copy['revision'], image_revision=draft[0]['revision'])

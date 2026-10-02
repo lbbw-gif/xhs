@@ -321,9 +321,12 @@ class CopyWorkbench(QDialog):
         for i, slot in enumerate(active): self.gallery.item(i).setText(str(i+1)+' · '+('成品图' if slot['adopted_version_id'] else '参考图'))
         self.sources.setText('来源：'+'；'.join(LABELS[f]+' '+(state['sources'][f]['title'] or '无标题')[:18] if state['sources'][f] else LABELS[f]+' 未指定' for f in FIELDS))
         self.sources.setToolTip('\n'.join(LABELS[f]+'：'+(state['sources'][f]['title']+' · '+state['sources'][f]['id'] if state['sources'][f] else '未知') for f in FIELDS))
-        self.refresh_jobs(); self.save_status.setText('已保存'); self.refresh_editability()
+        from .content_progress import ContentProgress
+        completed = self.embedded and ContentProgress(self.library).state(self.track, key)['copy']
+        self.refresh_jobs(auto_show=not completed)
+        self.save_status.setText('已保存'); self.refresh_editability()
 
-    def refresh_jobs(self):
+    def refresh_jobs(self, auto_show=True):
         old = self.jobs.currentData()
         blocker = QSignalBlocker(self.jobs); self.jobs.clear()
         self.state = self.service.get(self.track, self.key)
@@ -332,7 +335,9 @@ class CopyWorkbench(QDialog):
             self.jobs.addItem(labels[job['state']]+' · '+job['id'][:8], job['id'])
         self.jobs.setCurrentIndex(self.jobs.findData(old) if self.jobs.findData(old) >= 0 else (0 if self.jobs.count() else -1))
         del blocker
-        if self.embedded and self.random_candidate is None: self.show_job_candidate()
+        if self.embedded and self.random_candidate is None:
+            if auto_show: self.show_job_candidate()
+            else: self.hide_candidate()
 
     def prefs(self):
         self.preferences['fields'] = [f for f in FIELDS if self.fields[f].isChecked()]

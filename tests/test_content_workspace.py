@@ -60,7 +60,7 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert flow.state['images'] and not flow.state['clean']
         assert not h.service.query('SELECT * FROM image_jobs')
         APP.processEvents();w.grab().save(str(tmp_path/'images.png'))
-        flow.primary.click();settle(h);APP.processEvents();assert flow.index==2
+        flow.primary.click();settle(h);APP.processEvents();assert flow.index==2, flow.message.text()
         w.grab().save(str(tmp_path/'clean.png'))
         fake=tmp_path/'fake.exe';fake.write_bytes(b'fixture')
         settings={**default_settings(),'executable':str(fake)}
@@ -121,8 +121,14 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert '不能进入下一步' in flow.message.text()
         assert not preview.isVisible()
         ui.check_tasks(True);APP.processEvents()
-        assert ui.workspaces.currentIndex()==4 and not flow.primary.isVisible()
-        assert ui.skill_prepare_checked.isVisible() and not ui.skill_workspace.prepare_button.isVisible()
+        assert ui.workspaces.currentIndex()==flow.index and flow.primary.isVisible()
+        assert ui.workspaces.count()==4 and not hasattr(ui, 'skill_prepare_checked')
+        flow.switch(0); APP.processEvents()
+        current=ui.copy.key; others=[r['id'] for r in ui.checked_tasks() if r['id']!=current]
+        flow.advance();settle(h);assert flow.index==1 and flow.state['copy']
+        assert all(not flow.service.state(track,key)['copy'] for key in others)
+        assert ui.skill_workspace.prepare_button.isVisible()
+        assert ui.processing.start.isHidden()
         w.grab().save(str(tmp_path/'batch.png'))
         ui.check_tasks(False);APP.processEvents()
         for width in (1440,1180):
@@ -148,14 +154,16 @@ def test_confirm_images_adopts_before_navigation_and_blocks_missing_results(tmp_
         track,_,product,_=seed(h,tmp_path)
         key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
         ui.reload(key);settle(h);flow.switch(1)
-        flow.advance();assert flow.index==1 and '尚未采用' in flow.message.text()
+        flow.advance();assert flow.index==1 and '未生成' in flow.message.text()
         service=SkillJobs(h.service);batch=service.prepare(track,key,{})
         drain(ui.skill_workspace);drain(ui.skill_workspace)
         flow.advance();assert flow.index==1
         result(service,batch);drain(ui.skill_workspace);drain(ui.skill_workspace)
-        ui.skill_workspace.rows[0]['check'].setChecked(False)
-        flow.advance();settle(h);assert flow.index==1 and any(s['adopted_version_id'] for s in ui.active_slots())
         ui.skill_workspace.rows[0]['check'].setChecked(True)
+        APP.processEvents();assert not flow.primary.isEnabled()
+        flow.advance();settle(h);assert flow.index==1 and not any(s['adopted_version_id'] for s in ui.active_slots())
+        ui.skill_workspace.rows[0]['check'].setChecked(False)
+        APP.processEvents();assert flow.primary.isEnabled()
         with monkeypatch.context() as patch:
             def fail(*args):raise ValueError('模拟采用失败')
             patch.setattr(SkillJobs,'adopt',fail)

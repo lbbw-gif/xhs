@@ -88,10 +88,14 @@ def test_four_card_layout_topics_and_preserved_actions(tmp_path, monkeypatch):
             return QDialog.Accepted
         monkeypatch.setattr(QDialog,'exec',inspect)
         panel.compare(batch,json.loads(batch['request'])['targets'][0],1)
+        panel.rows[0]['check'].setChecked(True)
         panel.feedback.setText('缩小耳饰比例');panel.copy_instruction(True)
         assert '仅重做' in APP.clipboard().text()
         panel.adopt();settle(h)
-        assert len(h.service.query('SELECT * FROM skill_attempts WHERE adopted_version IS NOT NULL'))==3
+        assert len(h.service.query('SELECT * FROM skill_attempts WHERE adopted_version IS NOT NULL'))==0
+        panel.rows[0]['check'].setChecked(False)
+        panel.adopt();settle(h)
+        assert len(h.service.query('SELECT * FROM skill_attempts WHERE adopted_version IS NOT NULL'))==4
         flow.switch(2);APP.processEvents();assert flow.clean_cards.isVisible() and not ui.image_scroll.isVisible()
         ui.gallery.setCurrentRow(1);APP.processEvents()
         assert ui.large_preview.current_path==str(ui.selected_slot()['path'])

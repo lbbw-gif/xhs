@@ -1,0 +1,33 @@
+"""Exclusive task categories, independent of publication queue membership."""
+from .title_policy import count_title
+
+
+PROGRESS_COLUMNS = """
+ (SELECT cd.body FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_body,
+ EXISTS(SELECT 1 FROM copy_drafts cd JOIN content_confirmations cc ON cc.draft_id=cd.draft_id
+   WHERE cd.draft_id=d.id AND cc.copy_revision=cd.revision) AS copy_confirmed,
+ EXISTS(SELECT 1 FROM content_confirmations cc WHERE cc.draft_id=d.id AND cc.image_revision=d.revision) AS images_confirmed,
+ (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND EXISTS(
+   SELECT 1 FROM image_jobs j WHERE j.slot_id=s.id AND j.output_version=s.adopted_version_id AND j.state='succeeded')) AS processed_count
+"""
+
+
+def decorate(record):
+    published = record['publication_status']
+    reviewed = record['review_state'] == '可用成稿'
+    valid_copy = bool((record.get('copy_title') or '').strip() and
+                      (record.get('copy_body') or '').strip() and count_title(record.get('copy_title') or '') <= 20)
+    total = record['image_count']
+    if published in ('待核实', '已发布'):
+        category = published
+    else:
+        category = '待发布' if reviewed and valid_copy and total and record['processed_count'] == total else '制作中'
+    if category != '制作中':
+        pending = {'待发布':'成稿已确认', '已发布':'发布成功已记录', '待核实':'请核实发布结果'}[category]
+    elif not valid_copy or not (record['copy_confirmed'] or reviewed): pending = '待确认文案'
+    elif not total or not (record['result_count'] == total or record['images_confirmed']): pending = '待制作图片'
+    elif record['processed_count'] != total: pending = '待去暗水印'
+    else: pending = '待核对成稿'
+    record.update(task_category=category, pending_step=pending)
+    record.pop('copy_body', None)
+    return record

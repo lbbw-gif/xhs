@@ -34,7 +34,7 @@ class TaskTable(QTableWidget):
             self.setColumnWidth(0,32)
             self.verticalHeader().setDefaultSectionSize(102)
             self.setItemDelegateForColumn(3, TaskCardDelegate(self))
-            self.setAccessibleName('任务清单；复选框选择批量处理范围，选中行切换编辑任务')
+            self.setAccessibleName('任务清单；复选框用于删除或管理本次清单，点击标题切换当前笔记')
 
     def count(self): return self.rowCount()
     def item(self,row,column=0): return super().item(row,column)
@@ -80,10 +80,10 @@ class TaskCardDelegate(QStyledItemDelegate):
                          option.fontMetrics.elidedText(title.replace('\n',' '),Qt.ElideRight,area.width()))
         painter.setPen(QColor('#58677A'))
         mode='铺品' if record.get('mode')=='spread' else '怼款'
-        status=record.get('publication_status','未发布')
+        status=record.get('task_category',record.get('publication_status','未发布'))
         lines=[f"{mode} · {status} · 成品 {record.get('result_count',0)}/{record.get('image_count',0)}",
-               index.siblingAtColumn(6).data() or '未处理',
-               record.get('skill_status') or '任务 '+record.get('id','')[:8]+(' · 本次清单' if record.get('in_queue') else '')]
+               record.get('pending_step') or index.siblingAtColumn(6).data() or '未处理',
+               ('本次清单 · ' if record.get('in_queue') else '')+(record.get('skill_status') or '任务 '+record.get('id','')[:8])]
         for i,line in enumerate(lines):
             painter.drawText(QRect(area.x(),area.y()+25+i*20,area.width(),20),Qt.AlignVCenter,
                              option.fontMetrics.elidedText(line,Qt.ElideRight,area.width()))
