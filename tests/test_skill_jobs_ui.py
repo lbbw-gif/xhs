@@ -49,7 +49,10 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         w.navigate('任务编排');settle(w)
         window.resize(1180,800);window.show();APP.processEvents()
         window.grab().save(str(tmp_path/'skill-workspace.png'))
-        assert panel.adopt_button.isVisible()
+        assert panel.adopt_button.isHidden()
+        assert ui.content_flow.primary.isVisible()
+        assert ui.resample_button.isHidden()
+        assert ui.image_file_tools.isVisible() == ui.content_flow.image_manager.isChecked()
         assert all(ui.tasks.item(i).data(Qt.UserRole).get('skill_status') for i in range(ui.tasks.count()))
         def preview_dialog(dialog):
             from xhs_assistant.production_ui import ImagePreview
@@ -79,3 +82,71 @@ def test_workspace_adopt_without_cleaner_keeps_ai_and_retry(tmp_path,monkeypatch
         before=w.service.query('SELECT * FROM image_versions');assert len(before)==2
         panel.adopt();settle(w);assert w.service.query('SELECT * FROM image_versions')==before
     finally:window.close();w.close_service()
+
+def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
+    import json
+    from PIL import Image
+    from xhs_assistant.storage import write_json
+    from xhs_assistant.library import sha
+    from xhs_assistant.image_processing import ImageProcessing,default_settings
+    from test_image_processing import success_runner
+    root=tmp_path/'persisted'
+    window=MainWindow(Runtime(root));host=window.library;ui=host.production
+    try:
+        track,_,product,_=seed(host,tmp_path)
+        key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
+        service=SkillJobs(host.service);batch=service.prepare(track,key,{})
+        value=result(service,batch);service.receive(batch['id'])
+        service.adopt(batch['id'],[(a['slot_id'],1) for a in service.attempts(batch['id'])])
+        for item in value['items']:
+            out=service.directory(batch)/'output'/(item['slot_id']+'-2.png');Image.new('RGB',(50,70),'yellow').save(out)
+            item['attempts'].append({**item['attempts'][0],'attempt':2,'output':out.relative_to(service.directory(batch)).as_posix(),'sha256':sha(out)})
+        write_json(service.directory(batch)/'result.json',value);service.receive(batch['id'])
+        service.prepare(track,key,{})
+        processor=ImageProcessing(host.service);exe=tmp_path/'fake.exe';exe.write_bytes(b'fixture');settings={**default_settings(),'executable':str(exe)}
+        detail=service.production.detail(track,key)
+        jobs=processor.submit_adopted(track,key,detail['draft']['revision'],[s['id'] for s in detail['slots']],settings)['jobs']
+        processor.run(jobs,settings,runner=success_runner)
+    finally:settle(host);window.close();host.close_service()
+    window=MainWindow(Runtime(root));host=window.library;ui=host.production;panel=ui.skill_workspace
+    try:
+        host.refresh_all(track);settle(host);ui.reload(key);settle(host);drain(panel);drain(panel)
+        ui.content_flow.switch(1)
+        assert panel.batches.currentData()==batch['id']
+        assert all(r['combo'].currentData()==1 for r in panel.rows)
+        assert all(not r['check'].isChecked() for r in panel.rows)
+        panel.rows[0]['combo'].setCurrentIndex(panel.rows[0]['combo'].findData(2))
+        drain(panel);assert panel.rows[0]['combo'].currentData()==2
+        ui.content_flow.switch(2)
+        card=ui.content_flow.clean_cards.rows[0];picture=card['picture']
+        assert picture.comparison and picture.comparison[0]==str(card['original'])
+        picture.begin_compare();assert picture.current_path==str(card['original'])
+        picture.end_compare();assert picture.current_path==str(card['slot']['path'])
+        ui.content_flow.switch(1)
+        assert all(r['combo'].currentData()==1 for r in panel.rows)
+        assert all(not r['after'].source.isNull() for r in panel.rows)
+        ui.content_flow.switch(2);cards=ui.content_flow.clean_cards
+        assert cards.notice.isHidden()
+        ui.content_flow.switch(3);assert ui.content_flow.index==3
+        service=SkillJobs(host.service);new=service.prepare(track,key,{})
+        result(service,new);service.receive(new['id'])
+        target=ui.active_slots()[0]['id'];service.adopt(new['id'],[(target,1)])
+        ui.update_media_record(service.production.detail(track,key));ui.content_flow.refresh()
+        assert '图 1：' in cards.notice.text() and not cards.notice.isHidden()
+        assert ui.content_flow.index==2
+        ui.content_flow.buttons[3].click();assert ui.content_flow.index==2
+        assert '图 1' in ui.content_flow.message.text() and '不能进入下一步' in ui.content_flow.message.text()
+        ui.workspace_switch.setCurrentIndex(3);assert ui.workspace_switch.currentIndex()==2
+        from xhs_assistant.review import Review
+        assert Review(host.service).preview(track,key)['errors']
+        assert cards.rows[0]['status'].text()=='此版本尚未去暗水印'
+        assert all(r['status'].text()=='此版本已去暗水印' for r in cards.rows[1:])
+        current=service.production.detail(track,key);processor=ImageProcessing(host.service)
+        jobs=processor.submit_adopted(track,key,current['draft']['revision'],[target],settings)['jobs']
+        processor.run(jobs,settings,runner=success_runner)
+        ui.update_media_record(service.production.detail(track,key));ui.content_flow.refresh()
+        assert cards.notice.isHidden()
+        assert all(r['status'].text()=='此版本已去暗水印' for r in cards.rows)
+        ui.content_flow.switch(3);assert ui.content_flow.index==3
+
+    finally:settle(host);window.close();host.close_service()

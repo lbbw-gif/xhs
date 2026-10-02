@@ -198,7 +198,6 @@ class SkillJobs:
         """Stage files then atomically adopt and record idempotency in the same revision transaction."""
         with self.library.lock:
             batch = self.batch(key)
-            if self.batches(batch['draft_id'])[0]['id'] != key: raise ValueError('已有新任务包，旧候选保留，请核对后使用新批次')
             request = self.request(batch)
             candidates = {(a['slot_id'],a['attempt']):a for a in self.attempts(key)}
             if not selected or len({s for s,n in selected}) != len(selected): raise ValueError('每个图片位置只能选择一个尝试')

@@ -97,6 +97,9 @@ class ContentWorkspace:
         self.clean_layout.addWidget(self.clean_hint)
         settings = QHBoxLayout(); self.clean_layout.addLayout(settings)
         settings.addWidget(ui.processing.configure); settings.addStretch()
+        from .clean_cards_ui import CleanCards
+        self.clean_cards = CleanCards(self);self.clean_layout.addWidget(self.clean_cards,1)
+        self.clean_layout.addWidget(ui.processing)
         ui.workspaces.addWidget(self.clean_page)
         self.review_page = QScrollArea(); self.review_page.setWidgetResizable(True); self.review_page.setFrameShape(QFrame.NoFrame)
         from .content_review_ui import ReviewPreview
@@ -115,12 +118,13 @@ class ContentWorkspace:
         self.message = label('选择一篇笔记开始'); ft.addWidget(self.message, 1)
         ft.addWidget(ui.processing.stop_button)
         self.primary = button('确认文案并继续', self.advance, ft, True)
+        self.clean_all = self.primary  # One persistent primary action per stage.
         editor.addWidget(self.footer)
         ui.workspace_switch.currentIndexChanged.connect(self.switch)
         ui.tasks.itemChanged.connect(self.schedule_refresh)
         self.refresh_timer = QTimer(ui); self.refresh_timer.setSingleShot(True); self.refresh_timer.timeout.connect(self.refresh)
         for control in ui.copy.editors.values(): control.textChanged.connect(self.copy_changed)
-        ui.skill_workspace.adopt_button.setText('采用选中成品')
+        ui.skill_workspace.adopt_button.hide()
         ui.skill_workspace.summary.setToolTip('Skill 替换耳饰并清理可见水印；采用不会启动去暗水印。')
         ui.single_processing.hide(); ui.processing.hide()
         self.refresh()
@@ -142,13 +146,21 @@ class ContentWorkspace:
             with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(self.index)
             for i,b in enumerate(self.buttons): b.setChecked(i==self.index and not ui.checked_tasks())
             return
+        if index == 3:
+            try:
+                if not ui.detail: raise ValueError('请先选择笔记并完成去暗水印。')
+                d=ui.detail['draft'];self.service.require_clean(d['track_id'],d['id'])
+            except ValueError as exc:
+                with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(self.index)
+                for i,b in enumerate(self.buttons):b.setChecked(i==self.index and not ui.checked_tasks())
+                self.message.setText(str(exc));return
+        if index == 1 and self.index != 1: ui.skill_workspace.restore_confirmed()
         self.index = index
         with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(index)
-        if index == 2:
-            self.clean_layout.addWidget(ui.image_scroll, 1)
-        else:
-            self.image_split.insertWidget(0, ui.image_scroll)
-        ui.image_scroll.setVisible(index == 2 or (index == 1 and self.image_manager.isChecked()))
+        self.image_split.insertWidget(0, ui.image_scroll)
+        ui.image_scroll.setVisible(index == 1 and self.image_manager.isChecked())
+        ui.image_file_tools.setVisible(index == 1)
+        ui.image_order_tools.setVisible(index == 1)
         ui.single_processing.setVisible(index == 2)
         ui.processing.setVisible(index == 2)
         self.refresh()
@@ -174,11 +186,16 @@ class ContentWorkspace:
                 self.state = self.service.state(d['track_id'], d['id'])
                 if ui.copy.dirty: self.state.update(copy=False, review=False)
             state = self.state
+            if self.index == 3 and (not state.get('clean') or state.get('running')):
+                self.index=2
+                with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(2)
+                ui.image_scroll.hide();ui.processing.show()
+            if self.index == 2 and not batch: self.clean_cards.refresh()
             ui.workspaces.setCurrentIndex(4 if batch else self.index)
             self.primary.setVisible(not batch)
             self.history_button.setVisible(not batch and self.index == 0)
             self.image_manager.setVisible(not batch and self.index == 1)
-            ui.resample_button.setVisible(not batch and self.index in (0, 1))
+            ui.resample_button.setVisible(not batch and self.index == 0)
             if batch:
                 self.heading.setText('批量工作区')
                 self.batch_title.setText(f'已选择 {len(checked)} 篇笔记')
@@ -212,8 +229,9 @@ class ContentWorkspace:
                 b.setAccessibleName(title+'，'+hint)
             if not batch:
                 ready = all(state.get(k) for k in ('copy','images','clean'))
-                action = ['确认文案并继续', '确认当前图片并继续', '处理本篇未完成图片', '确认成稿并加入清单'][self.index]
-                if self.index == 2 and state.get('clean'): action = '检查整篇成稿'
+                action = ['确认文案并继续', '采用选中成品并继续' if any(r['check'].isChecked() for r in ui.skill_workspace.rows) else '确认成品并继续', '整篇去除暗水印', '确认成稿并加入清单'][self.index]
+                if self.index == 2:
+                    action = '检查整篇成稿' if state.get('clean') else f'处理选中图片（{len(self.clean_cards.selected())} 张）'
                 if self.index == 3 and state.get('review'): action = '加入本次清单' if not state.get('queued') else '已确认并加入清单'
                 self.primary.setText(action)
                 enabled = bool(detail) and ui.host.future is None and not ui.copy.fill_locked
@@ -221,8 +239,11 @@ class ContentWorkspace:
                 if self.index == 0 and ui.copy.future is not None: enabled = False
                 if self.index == 3: enabled = enabled and ready and not (state.get('review') and state.get('queued'))
                 self.primary.setEnabled(enabled)
+                if self.index == 2 and not state.get('clean'):
+                    self.primary.setEnabled(enabled and bool(self.clean_cards.selected()))
+                self.clean_hint.setText(f"处理已采用成品 {state.get('made',0)} / {state.get('total',0)} 张 · 已去除暗水印 {state.get('processed',0)} 张。批量跳过同参数已完成图片；单张重做始终使用去暗水印前的 AI 成品。")
                 messages = ['标题、正文、话题 · 自动保存，确认后进入图片制作',
-                    'Skill 修图清理可见水印；也可导入外部成品或确认使用当前图',
+                    '勾选本批次成品后点击采用；全部采用后进入去暗水印，也可通过图片管理导入成品',
                     f"已处理 {state.get('processed',0)} / {state.get('total',0)} 张 · 原图和成品版本保留",
                     '核对最终图片与文案后确认 · 加入清单不会立即发布']
                 self.message.setText(messages[self.index] if detail else '选择商品并新建笔记，或选择左侧已有笔记。')
@@ -239,8 +260,24 @@ class ContentWorkspace:
                 self.preview_title.clear(); self.preview_body.clear(); self.preview_topics.clear(); self.preview_image.display()
                 self.review_preview.refresh(None, {}, {}, [])
             self.adapt()
+            self.refresh_clean_sources()
         finally:
             self.refreshing = False
+
+    def refresh_clean_sources(self):
+        from PySide6.QtGui import QIcon, QPixmap
+        ui = self.ui
+        clean = self.index == 2
+        for i, slot in enumerate(ui.active_slots()):
+            item = ui.gallery.item(i)
+            if item is None: continue
+            path = str(slot['path']) if not clean or slot['adopted_version_id'] else ''
+            if item.data(Qt.UserRole) != path:
+                item.setIcon(QIcon(QPixmap(path).scaled(180,180,Qt.KeepAspectRatio,Qt.SmoothTransformation)) if path else QIcon())
+                item.setData(Qt.UserRole,path)
+            item.setText(f"{i+1} · "+(('已采用成品' if clean else '成品图') if slot['adopted_version_id'] else '待采用 AI 成品' if clean else '参考图'))
+            item.setToolTip(path or '请先在图片制作中采用 AI 成品，不处理参考图')
+        if clean: ui.processing.show_status()
 
     def adapt(self):
         ui = self.ui
@@ -268,7 +305,7 @@ class ContentWorkspace:
                 if ui.copy.future is not None: return
                 self.service.confirm(d['track_id'], d['id'], 'copy', ui.copy.current['revision']); self.switch(1)
             elif self.index == 1:
-                self.service.confirm(d['track_id'], d['id'], 'image', d['revision']); self.switch(2)
+                self.confirm_images(d)
             elif self.index == 2:
                 state = self.service.state(d['track_id'], d['id'])
                 if state['clean']: self.switch(3)
@@ -279,13 +316,42 @@ class ContentWorkspace:
                 self.finish(d)
         except Exception as exc: self.message.setText(str(exc))
 
+    def confirm_images(self, draft):
+        ui = self.ui; panel = ui.skill_workspace
+        panel.message.clear()
+        batch = panel.batches.currentData()
+        attempts = panel.snapshot.get('attempts', {}).get(batch, [])
+        selected = [(r['slot'], r['combo'].currentData()) for r in panel.rows if r['check'].isChecked()]
+        usable = {slot for slot, attempt in selected if any(a['slot_id']==slot and a['attempt']==attempt
+            and a['value']['status'] in ('ready','needs_review') and a['value'].get('output') for a in attempts)}
+        missing = [str(i+1) for i,s in enumerate(ui.active_slots()) if not s['adopted_version_id'] and s['id'] not in usable]
+        if missing and not usable:
+            self.message.setText('图 '+ '、'.join(missing)+' 尚未采用成品。请在当前批次勾选已有成品；没有成品时可切换其他批次或通过图片管理导入。')
+            return
+        def finish():
+            if not ui.detail or ui.detail['draft']['id'] != draft['id']: return
+            current = ui.detail['draft']
+            if not ui.active_slots() or any(not s['adopted_version_id'] for s in ui.active_slots()):
+                remaining = [str(i+1) for i,s in enumerate(ui.active_slots()) if not s['adopted_version_id']]
+                self.message.setText('选中成品已保存。图 '+ '、'.join(remaining)+' 尚未采用，请选择其成品后再继续。');return
+            try:
+                self.service.confirm(current['track_id'],current['id'],'image',current['revision'])
+                self.switch(2)
+            except Exception as exc:self.message.setText('确认未完成：'+str(exc))
+        current_versions = {s['id']:s['adopted_version_id'] for s in ui.active_slots()}
+        already_current = all(any(a['slot_id']==slot and a['attempt']==attempt and a['adopted_version']
+            and a['adopted_version']==current_versions.get(slot) for a in attempts) for slot,attempt in selected)
+        if selected and not already_current: panel.adopt(on_done=finish, on_error=lambda e:self.message.setText('采用未完成：'+str(e)))
+        else: finish()
+
     def process_current(self, draft):
         ui = self.ui; processing = ui.processing; service = processing.service
         settings = service.settings()
         def ready(result):
             processing.begin_queue(service, result['jobs'], settings, result['skipped'])
             self.refresh()
-        ui.host.busy(lambda: service.submit_confirmed(draft['track_id'], draft['id'], draft['revision'], settings), ready,
+        selected = self.clean_cards.selected()
+        ui.host.busy(lambda: service.submit_adopted(draft['track_id'], draft['id'], draft['revision'], selected, settings), ready,
             lambda exc: self.message.setText('处理未启动：'+str(exc)), controls=ui.local_controls()+[self.primary])
 
     def finish(self, draft):

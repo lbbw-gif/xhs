@@ -123,7 +123,7 @@ class SkillWorkspace(QWidget):
     def __init__(self, ui):
         super().__init__(ui); self.ui=ui; self.detail=None; self.snapshot={}; self.rows=[]; self.signature=None
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='skill-receive'); self.future=None; self.closed=False
-        self.source=None; self.last_error=''
+        self.source=None; self.last_error=''; self.restore_selection=True
         layout=QVBoxLayout(self); layout.setContentsMargins(8,8,8,8)
         self.summary=QLabel('选择一篇笔记，准备独立修图任务包。'); self.summary.setWordWrap(True); self.summary.hide()
         top=QHBoxLayout(); layout.addLayout(top)
@@ -179,11 +179,29 @@ class SkillWorkspace(QWidget):
         old=self.detail['draft']['id'] if self.detail else None
         self.detail=detail
         if old != (detail['draft']['id'] if detail else None):
-            self.signature=None; self.feedback.clear(); self.message.clear()
+            self.signature=None; self.rows=[]; self.restore_selection=True; self.feedback.clear(); self.message.clear()
         self.prepare_button.setEnabled(bool(detail)); self.sync_batches()
+
+    def confirmed_versions(self):
+        from .image_processing import ImageProcessing
+        versions = {}
+        for slot in (self.detail['slots'] if self.detail else []):
+            if slot['active'] and slot['adopted_version_id']:
+                try: versions[slot['id']] = ImageProcessing(self.ui.host.service).original_input(slot)[1]
+                except ValueError: versions[slot['id']] = slot['adopted_version_id']
+        return versions
+
+    def restore_confirmed(self):
+        self.restore_selection=True; self.signature=None; self.rows=[]; self.sync_batches()
 
     def sync_batches(self):
         selected=self.batches.currentData(); draft=self.detail['draft']['id'] if self.detail else None
+        versions=self.confirmed_versions()
+        candidates=[b for b in self.snapshot.get('batches',[]) if b['draft_id']==draft]
+        if self.restore_selection or not selected:
+            scored=[(sum(bool(a['adopted_version']) and a['adopted_version']==versions.get(a['slot_id']) for a in self.snapshot.get('attempts',{}).get(b['id'],[])),b['id']) for b in candidates]
+            if scored and max(n for n,_ in scored)>0:selected=max(scored,key=lambda pair:pair[0])[1]
+            if candidates:self.restore_selection=False
         with QSignalBlocker(self.batches):
             self.batches.clear()
             for b in self.snapshot.get('batches',[]):
@@ -209,6 +227,7 @@ class SkillWorkspace(QWidget):
         b=next((b for b in self.snapshot.get('batches',[]) if b['id']==key),None)
         self.summary.setText((self.detail['product']['name']+' · 每篇独立执行，其他篇可继续准备。') if self.detail else '选择一篇笔记。')
         values=self.snapshot.get('attempts',{}).get(key,[])
+        confirmed=self.confirmed_versions()
         error=self.snapshot.get('errors',{}).get(key,'')
         self.status.setText((STATES.get(b['state'],'')+' · '+b['message'] if b else '尚未准备任务包')+(' · 拒收：'+error if error else ''))
         if b and self.detail and (self.detail['draft']['revision']!=b['expected_revision'] or self.detail['product']!=json.loads(b['request'])['product_snapshot']):
@@ -266,9 +285,11 @@ class SkillWorkspace(QWidget):
                     row['combo'].addItem(f"尝试 {a['attempt']} · {RESULTS[a['value']['status']]}"+phase,a['attempt'])
                 if not candidates:row['combo'].addItem('尚无结果',None)
                 old=previous.get(row['slot'])
-                if old and candidates and (old[2] is None or candidates[0]['attempt']>old[2]):old=None
+                adopted=next((a for a in candidates if a['adopted_version'] and a['adopted_version']==confirmed.get(row['slot'])),None)
+                if old and old[1] is None and candidates:old=None
+                if not old and adopted:row['combo'].setCurrentIndex(row['combo'].findData(adopted['attempt']))
                 if old and row['combo'].findData(old[1])>=0:row['combo'].setCurrentIndex(row['combo'].findData(old[1]))
-                row['check'].setChecked(old[0] if old else bool(candidates and candidates[0]['value']['status']=='ready' and not candidates[0]['adopted_version']))
+                row['check'].setChecked(old[0] if old else bool(not adopted and candidates and candidates[0]['value']['status']=='ready' and not candidates[0]['adopted_version']))
                 pictures=QHBoxLayout();card_box.addLayout(pictures,1)
                 row['before']=CardImage();row['after']=CardImage()
                 for caption,label in (('原目标图',row['before']),('AI 成品',row['after'])):
@@ -366,7 +387,7 @@ class SkillWorkspace(QWidget):
         key=self.batches.currentData()
         if key:QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.service.directory(key))))
 
-    def adopt(self):
+    def adopt(self, on_done=None, on_error=None):
         if self.ui.host.future is not None or self.ui.processing.running or not self.ui.flush_copy():return
         key=self.batches.currentData();selected=[(r['slot'],r['combo'].currentData()) for r in self.rows if r['check'].isChecked()]
         if not key or not selected:self.message.setText('请勾选要采用的候选图片。');return
@@ -380,7 +401,8 @@ class SkillWorkspace(QWidget):
             self.ui.update_media_record(detail)
             self.message.setText('AI 成品已采用并保存。请进入“去暗水印”步骤，单独启动本地模型处理。')
             self.poll(True)
-        self.ui.host.busy(work,ready,lambda e:self.message.setText('采用未完成：'+str(e)),controls=self.ui.local_controls()+[self])
+            if callable(on_done): on_done()
+        self.ui.host.busy(work,ready,on_error if callable(on_error) else lambda e:self.message.setText('采用未完成：'+str(e)),controls=self.ui.local_controls()+[self])
 
 
 

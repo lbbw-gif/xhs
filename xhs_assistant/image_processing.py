@@ -141,16 +141,30 @@ class ImageProcessing:
             self._save_queue(jobs)
             return jobs
 
-    def submit_confirmed(self, track, draft, revision, settings):
-        """Process adopted products, or reference images explicitly confirmed by the user."""
+    def submit_adopted(self, track, draft, revision, slot_ids, settings, reuse=True):
+        """Queue selected adopted products, always tracing back before CtrlRegen."""
         settings = validate_settings(settings)
         with self.library.lock:
             detail = self.production.detail(track, draft)
             if detail['draft']['revision'] != revision: raise ValueError('图片已变化，请重新核对后提交。')
-            confirmed = self.library.query('SELECT image_revision FROM content_confirmations WHERE draft_id=?', (draft,))
-            raw_allowed = bool(confirmed and confirmed[0]['image_revision'] == revision)
-            slots = [s['id'] for s in detail['slots'] if s['active'] and (raw_allowed or s['adopted_version_id'])]
-            if not slots: raise ValueError('请先采用成品，或在图片制作中确认当前图片。')
+            allowed = {s['id'] for s in detail['slots'] if s['active'] and s['adopted_version_id']}
+            if not slot_ids or any(key not in allowed for key in slot_ids):
+                raise ValueError('请勾选已采用的 AI 成品，不处理参考图。')
+            for slot in detail['slots']:
+                if slot['id'] in slot_ids and self.original_input(slot)[1] is None:
+                    raise ValueError('此图片没有可追溯的 AI 成品，请先采用或导入成品。')
+            jobs, skipped = self._prepare(detail, slot_ids, settings, reuse=reuse)
+            self._save_queue(jobs)
+            return {'jobs': jobs, 'skipped': skipped}
+
+    def submit_confirmed(self, track, draft, revision, settings):
+        """Only process adopted products; step confirmation never authorizes raw references."""
+        settings = validate_settings(settings)
+        with self.library.lock:
+            detail = self.production.detail(track, draft)
+            if detail['draft']['revision'] != revision: raise ValueError('图片已变化，请重新核对后提交。')
+            slots = [s['id'] for s in detail['slots'] if s['active'] and s['adopted_version_id']]
+            if not slots: raise ValueError('请先在“图片制作”中采用 AI 成品，再去除暗水印；不会处理未替换的参考图。')
             jobs, skipped = self._prepare(detail, slots, settings, reuse=True)
             self._save_queue(jobs)
             return {'jobs': jobs, 'skipped': skipped}

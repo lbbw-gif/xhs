@@ -76,7 +76,7 @@ def test_reject_bad_results_without_erasing_received(env,kind):
     assert b['id'] in s.scan()['errors'];assert s.attempts(b['id'])==before
 
 
-@pytest.mark.parametrize('kind',['reorder','remove','replace','copy','product','new_batch'])
+@pytest.mark.parametrize('kind',['reorder','remove','replace','copy','product'])
 def test_conflicts_preserve_candidate_and_current_images(env,kind):
     s,t,ds,tmp=env;b=s.prepare(t,ds[0],{});result(s,b);s.receive(b['id'])
     d=s.production.detail(t,ds[0]);slot=d['slots'][0]
@@ -178,3 +178,15 @@ def test_backup_refuses_executing_skill_without_partial_archive(env):
     with pytest.raises(ValueError,match='执行锁'):s.library.backup(tmp/'busy.zip')
     assert not (tmp/'busy.zip').exists()
     assert not list((s.library.root/'cache').glob('backup-*'))
+
+
+def test_older_batch_with_results_can_be_adopted_when_new_batch_is_empty(env):
+    s,t,ds,tmp=env
+    old=s.prepare(t,ds[0],{});result(s,old);s.receive(old['id'])
+    new=s.prepare(t,ds[0],{})
+    pairs=[(a['slot_id'],a['attempt']) for a in s.attempts(old['id'])]
+    assert not s.attempts(new['id'])
+    s.adopt(old['id'],pairs)
+    assert all(x['adopted_version_id'] for x in s.production.detail(t,ds[0])['slots'])
+    assert all(a['adopted_version'] for a in s.attempts(old['id']))
+    assert len(s.batches(ds[0]))==2

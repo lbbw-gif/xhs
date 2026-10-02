@@ -17,7 +17,7 @@ class ContentProgress:
             confirmation = confirmations[0] if confirmations else {}
             slots = rows(c, """SELECT s.id,s.adopted_version_id,
                 EXISTS(SELECT 1 FROM image_jobs j WHERE j.slot_id=s.id AND j.output_version=s.adopted_version_id AND j.state='succeeded') AS processed
-                FROM image_slots s WHERE draft_id=? AND active=1""", (key,))
+                FROM image_slots s WHERE draft_id=? AND active=1 ORDER BY s.position,s.rowid""", (key,))
             reviewed = bool(c.execute('SELECT 1 FROM reviews WHERE draft_id=? AND valid=1', (key,)).fetchone())
             queued = bool(c.execute('SELECT 1 FROM publication_queue WHERE draft_id=?', (key,)).fetchone())
             jobs = rows(c, "SELECT state FROM image_jobs WHERE draft_id=? ORDER BY rowid DESC", (key,))
@@ -29,9 +29,19 @@ class ContentProgress:
                 images=bool(total and (made == total or confirmation.get('image_revision') == draft[0]['revision'])),
                 clean=bool(total and clean == total), review=reviewed and copy_ok,
                 total=total, made=made, processed=clean, queued=queued,
+                unprocessed=[i for i,s in enumerate(slots,1) if not s['processed']],
                 running=any(j['state'] in ('running','queued') for j in jobs),
                 copy_revision=copy['revision'], image_revision=draft[0]['revision'])
         return self.library.db.submit(read).result()
+
+    def require_clean(self, track, key):
+        state = self.state(track, key)
+        if not state['total']: raise ValueError('请先采用图片并完成去暗水印，才能进入成稿预览。')
+        if state['unprocessed']:
+            numbers = '、'.join(map(str,state['unprocessed']))
+            raise ValueError('图 '+numbers+' 的当前版本尚未完成去暗水印，不能进入下一步。')
+        if state['running']: raise ValueError('图片仍在处理，请等待处理结束后再进入下一步。')
+        return state
 
     def confirm(self, track, key, kind, revision):
         if kind not in ('copy', 'image'):

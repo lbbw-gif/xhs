@@ -165,13 +165,17 @@ class ProcessingPanel(QWidget):
             self.jobs.setCurrentIndex(index if index >= 0 else (0 if self.jobs.count() else -1))
         self.jobs.setPlaceholderText('当前图片暂无处理记录')
         self.show_status()
-        self.retry.setEnabled(not self.running and bool(slot))
+        clean = getattr(getattr(self.ui, 'content_flow', None), 'index', None) == 2
+        self.retry.setEnabled(not self.running and bool(slot) and (not clean or bool(slot['adopted_version_id'])))
 
     def show_status(self):
         job = self.selected(); slot = self.ui.selected_slot()
         self.adopt_button.hide()
         if not slot:
             self.ui.large_preview.display(); self.message.setText('请选择图片。'); return
+        if getattr(getattr(self.ui, 'content_flow', None), 'index', None) == 2 and not slot['adopted_version_id']:
+            self.ui.large_preview.display(); self.ui.large_preview.setText('尚未采用 AI 成品\n请返回“图片制作”，选择成品并点击“采用选中成品”')
+            self.message.setText('此图仍为参考图，不会用于去除暗水印。');self.retry.setEnabled(False);return
         current = next((r for r in self.records if r['slot_id'] == slot['id'] and r['output_version'] == slot['adopted_version_id'] and r['state'] == 'succeeded'), None)
         if current:
             try:
@@ -241,13 +245,19 @@ class ProcessingPanel(QWidget):
         if not self.ui.flush_copy(): return
         slot = self.ui.selected_slot(); slots = [slot] if single and slot else ([] if single else self.ui.active_slots())
         if not slots: self.message.setText('请先选择需要处理的图片'); return
+        if getattr(getattr(self.ui, 'content_flow', None), 'index', None) == 2 and any(not s['adopted_version_id'] for s in slots):
+            self.message.setText('请先采用 AI 成品，不处理未替换的参考图。');return
         service = self.service; settings = settings or service.settings(); draft = dict(self.ui.detail['draft'])
         ids = [s['id'] for s in slots]
         def ready(jobs):
             self.begin_queue(service, jobs, settings)
         def failed(exc): self.message.setText(str(exc))
-        self.ui.host.busy(lambda: service.submit(draft['track_id'], draft['id'], draft['revision'], ids, settings),
-                          ready, failed, controls=self.ui.local_controls())
+        clean_stage = getattr(getattr(self.ui, 'content_flow', None), 'index', None) == 2
+        def work():
+            if clean_stage:
+                return service.submit_adopted(draft['track_id'], draft['id'], draft['revision'], ids, settings, reuse=False)['jobs']
+            return service.submit(draft['track_id'], draft['id'], draft['revision'], ids, settings)
+        self.ui.host.busy(work, ready, failed, controls=self.ui.local_controls())
 
     def poll(self):
         self.update_progress()

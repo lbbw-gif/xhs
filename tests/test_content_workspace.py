@@ -60,7 +60,7 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert flow.state['images'] and not flow.state['clean']
         assert not h.service.query('SELECT * FROM image_jobs')
         APP.processEvents();w.grab().save(str(tmp_path/'images.png'))
-        flow.primary.click();APP.processEvents();assert flow.index==2
+        flow.primary.click();settle(h);APP.processEvents();assert flow.index==2
         w.grab().save(str(tmp_path/'clean.png'))
         fake=tmp_path/'fake.exe';fake.write_bytes(b'fixture')
         settings={**default_settings(),'executable':str(fake)}
@@ -117,9 +117,9 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         ui.tasks.setCurrentRow(other_row);settle(h);assert not flow.state['copy']
         assert not flow.state['images'] and not flow.state['clean']
         flow.switch(3);APP.processEvents()
-        assert preview.gallery.currentRow() == 0
-        assert preview.issues.isVisible() and not flow.primary.isEnabled()
-        assert preview.image.comparison is None
+        assert flow.index!=3 and ui.workspaces.currentIndex()==flow.index
+        assert '不能进入下一步' in flow.message.text()
+        assert not preview.isVisible()
         ui.check_tasks(True);APP.processEvents()
         assert ui.workspaces.currentIndex()==4 and not flow.primary.isVisible()
         assert ui.skill_prepare_checked.isVisible() and not ui.skill_workspace.prepare_button.isVisible()
@@ -134,7 +134,42 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
                 w.grab().save(str(tmp_path/f'{width}-step-{step}.png'))
         monkeypatch.setattr(ui,'flush_copy',lambda:False)
         old=flow.index;flow.switch(0);assert flow.index==old
-    finally:w.close();h.close_service()
+    finally:settle(h);w.close();h.close_service()
+
+
+def test_confirm_images_adopts_before_navigation_and_blocks_missing_results(tmp_path, monkeypatch):
+    from test_production_ui import APP, seed, settle
+    from test_skill_jobs_ui import drain
+    from test_skill_jobs import result
+    from xhs_assistant.app import MainWindow
+    from xhs_assistant.skill_jobs import SkillJobs
+    window=MainWindow(Runtime(tmp_path/'data'));h=window.library;ui=h.production;flow=ui.content_flow
+    try:
+        track,_,product,_=seed(h,tmp_path)
+        key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
+        ui.reload(key);settle(h);flow.switch(1)
+        flow.advance();assert flow.index==1 and '尚未采用' in flow.message.text()
+        service=SkillJobs(h.service);batch=service.prepare(track,key,{})
+        drain(ui.skill_workspace);drain(ui.skill_workspace)
+        flow.advance();assert flow.index==1
+        result(service,batch);drain(ui.skill_workspace);drain(ui.skill_workspace)
+        ui.skill_workspace.rows[0]['check'].setChecked(False)
+        flow.advance();settle(h);assert flow.index==1 and any(s['adopted_version_id'] for s in ui.active_slots())
+        ui.skill_workspace.rows[0]['check'].setChecked(True)
+        with monkeypatch.context() as patch:
+            def fail(*args):raise ValueError('模拟采用失败')
+            patch.setattr(SkillJobs,'adopt',fail)
+            flow.advance();settle(h);assert flow.index==1
+        # A newer empty task must not block explicitly choosing this batch.
+        service.prepare(track,key,{})
+        drain(ui.skill_workspace);drain(ui.skill_workspace)
+        ui.skill_workspace.batches.setCurrentIndex(ui.skill_workspace.batches.findData(batch['id']))
+        flow.advance();settle(h);APP.processEvents()
+        assert flow.index==2 and all(s['adopted_version_id'] for s in ui.active_slots())
+        assert ui.large_preview.current_path==str(ui.selected_slot()['path'])
+        assert not h.service.query('SELECT * FROM image_jobs')
+        assert all(s['versions'][0]['origin']=='Skill AI 成品' for s in ui.active_slots())
+    finally:window.close();h.close_service()
 
 
 def test_partial_skill_adoption_then_cleaning_keeps_remaining_candidates(tmp_path):
@@ -151,13 +186,24 @@ def test_partial_skill_adoption_then_cleaning_keeps_remaining_candidates(tmp_pat
         result(skill,batch);skill.scan()
         attempts=skill.attempts(batch['id'])
         selected=[(a['slot_id'],a['attempt']) for a in attempts]
-        skill.adopt(batch['id'],selected[:1])
         fake=tmp_path/'fake.exe';fake.write_bytes(b'fixture')
         settings={**default_settings(),'executable':str(fake)}
         processing=ImageProcessing(h.service)
         revision=ui.service.detail(track,key)['draft']['revision']
+        ContentProgress(h.service).confirm(track,key,'image',revision)
+        with pytest.raises(ValueError,match='采用 AI 成品'):
+            processing.submit_confirmed(track,key,revision,settings)
+        assert not h.service.query('SELECT * FROM image_jobs')
+        skill.adopt(batch['id'],selected[:1])
+        revision=ui.service.detail(track,key)['draft']['revision']
+        ContentProgress(h.service).confirm(track,key,'image',revision)
         jobs=processing.submit_confirmed(track,key,revision,settings)['jobs']
         assert len(jobs)==1  # Unadopted reference image is excluded.
+        from xhs_assistant.library import sha
+        chosen=next(a for a in attempts if a['slot_id']==jobs[0]['slot_id'])
+        assert sha(jobs[0]['path'])==chosen['value']['sha256']
+        current=next(s for s in ui.service.detail(track,key)['slots'] if s['id']==jobs[0]['slot_id'])
+        assert jobs[0]['input_asset']!=current['source_asset_id']
         processing.run(jobs,settings,runner=success_runner)
         assert skill.batch(batch['id'])['expected_revision']==ui.service.detail(track,key)['draft']['revision']
         assert skill.attempts(batch['id'])[0]['processing_job'] or skill.attempts(batch['id'])[1]['processing_job']
