@@ -13,6 +13,34 @@ class TopicCount(QSpinBox):
     def wheelEvent(self, event): event.ignore()
 
 
+class TopicRange(QWidget):
+    valueChanged=Signal()
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(36)
+        layout=QVBoxLayout(self);layout.setContentsMargins(0,0,0,0)
+        row=QHBoxLayout();layout.addLayout(row)
+        self.minimum=TopicCount();self.maximum=TopicCount()
+        self.minimum.setMinimumHeight(32);self.maximum.setMinimumHeight(32)
+        self.minimum.setAccessibleName('最少话题数量');self.maximum.setAccessibleName('最多话题数量')
+        for label,control in [('最少',self.minimum),('最多',self.maximum)]:
+            text=QLabel(label);text.setBuddy(control);row.addWidget(text);row.addWidget(control)
+            control.valueChanged.connect(lambda _:self.valueChanged.emit())
+        self.setValue((3,5))
+        self.error=QLabel();self.error.setWordWrap(True);self.error.hide();layout.addWidget(self.error)
+        self.valueChanged.connect(self.validate)
+        self.setToolTip('每篇在上下限内独立抽取数量；两值相同为固定数量。')
+    def setValue(self,value):
+        low,high=Topics.bounds(value)
+        self.minimum.setValue(low);self.maximum.setValue(high)
+    def value(self):
+        return self.minimum.value(),self.maximum.value()
+    def validate(self):
+        try:Topics.bounds(self.value());self.error.setText('')
+        except ValueError as exc:self.error.setText(str(exc))
+        self.error.setVisible(bool(self.error.text()))
+
+
 class TopicEditor(QWidget):
     textChanged = Signal()
     def __init__(self, parent=None, inline_add=False, allow_add=True):

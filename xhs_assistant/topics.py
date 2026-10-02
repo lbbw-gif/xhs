@@ -141,14 +141,39 @@ class Topics:
         rows = self.library.query('SELECT quantity FROM topic_preferences WHERE track_id=?', (track,))
         return rows[0]['quantity'] if rows else 5
 
+    @staticmethod
+    def bounds(value):
+        if type(value) is int: value=(value,value)
+        if not isinstance(value,(tuple,list)) or len(value)!=2 or any(type(n) is not int for n in value):
+            raise ValueError('请输入话题数量的整数上下限。')
+        low,high=value
+        if not 1 <= low <= high <= 100:raise ValueError('话题数量须为 1 至 100，最少数量不能大于最多数量。')
+        return low,high
+
+    def quantity_range(self,track):
+        found=self.library.query('SELECT quantity,maximum FROM topic_preferences WHERE track_id=?',(track,))
+        return self.bounds((found[0]['quantity'],found[0]['maximum'])) if found else (3,5)
+
+    @staticmethod
+    def write_range(c,track,value):
+        low,high=Topics.bounds(value)
+        c.execute('''INSERT INTO topic_preferences(track_id,quantity,maximum) VALUES (?,?,?)
+            ON CONFLICT(track_id) DO UPDATE SET quantity=excluded.quantity,maximum=excluded.maximum''',(track,low,high))
+
+    def save_range(self,track,value):
+        value=self.bounds(value);self.library.require_track(track)
+        self.db.submit(lambda c:self.write_range(c,track,value)).result()
+
+    def draw_quantity(self,track,value=None):
+        low,high=self.quantity_range(track) if value is None else self.bounds(value)
+        return random.randint(low,high)
+
     def save_quantity(self, track, number):
         if type(number) is not int or not 1 <= number <= 100: raise ValueError('话题数量须为 1 至 100。')
-        self.library.require_track(track)
-        self.db.submit(lambda c: c.execute('''INSERT INTO topic_preferences VALUES (?,?)
-            ON CONFLICT(track_id) DO UPDATE SET quantity=excluded.quantity''', (track,number))).result()
+        self.save_range(track,number)
 
     def sample(self, track, quantity=None, previous=()):
-        quantity = self.quantity(track) if quantity is None else quantity
+        quantity = self.draw_quantity(track,quantity)
         if type(quantity) is not int or not 1 <= quantity <= 100: raise ValueError('话题数量须为 1 至 100。')
         pool = [t for t in self.list(track) if t['enabled'] and (t['manual'] or t['source_count'])]
         if not pool: raise ValueError('当前赛道没有可用话题，请先添加或导入。')

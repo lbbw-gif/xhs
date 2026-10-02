@@ -23,7 +23,7 @@ class MaterialSampling:
 
     def sample(self, track, kind, quantity, previous=None, creating=False):
         if kind not in KINDS: raise ValueError('取材方式无效。')
-        if type(quantity) is not int or not 1 <= quantity <= 100: raise ValueError('话题数量须为 1 至 100。')
+        quantity=Topics(self.library).draw_quantity(track,quantity)
         previous = previous or {}
         refs = self.production.references(track)
         fields = KINDS[kind]
@@ -62,6 +62,7 @@ class MaterialSampling:
             if pool:
                 sample = service.sample(track, quantity, parse_topics(previous.get('values', {}).get('topics', '')))
                 values['topics'] = ', '.join(t['name'] for t in sample['items']); sources['topics'] = sample
+                hints.append(f'本次抽取 {len(sample["items"])} 个话题（抽中数量 {quantity}）。')
                 if len(pool) < quantity: hints.append(f'可用话题仅 {len(pool)} 个，已取全部。')
             elif creating:
                 values['topics'] = ''; sources['topics'] = None
@@ -76,7 +77,7 @@ class MaterialSampling:
         if material_mode not in ('same', 'mixed'): raise ValueError('初始取材方式无效。')
         with self.library.lock:
             payload = self.production.preview(track, product, mode, target, quantity)
-            number = Topics(self.library).quantity(track) if topic_quantity is None else topic_quantity
+            number = Topics(self.library).quantity_range(track) if topic_quantity is None else Topics.bounds(topic_quantity)
             payload['topic_quantity'] = number
             entries = []; hints = []
             for _ in range(quantity):
@@ -97,7 +98,7 @@ class MaterialSampling:
             before['images'] = [s['path'] for s in detail['slots'] if s['active']]
             prior = previous or dict(values={**before, 'images': [s['source_asset_id'] for s in detail['slots'] if s['active']]},
                                      sources={**json.loads(copy['sources']), 'images': detail['draft']['source_version_id']})
-            result = self.sample(track, kind, Topics(self.library).quantity(track) if quantity is None else quantity, prior)
+            result = self.sample(track, kind, Topics(self.library).quantity_range(track) if quantity is None else quantity, prior)
             if not result['values']: raise ValueError('没有可用来源，原内容保持不变。')
             return dict(result, track=track, key=key, copy_revision=copy['revision'],
                         image_revision=detail['draft']['revision'], before=before)
@@ -140,8 +141,7 @@ class MaterialSampling:
             if text:
                 merged = {**json.loads(copy['sources']), **{f: sources[f] for f in text}}
                 Copywriting.update(c, key, copy, text, '重新取材：'+LABELS[candidate['kind']], merged)
-            if 'topics' in values:
-                c.execute('INSERT INTO topic_preferences VALUES (?,?) ON CONFLICT(track_id) DO UPDATE SET quantity=excluded.quantity', (track,candidate['quantity']))
+            # Adopting a candidate never changes the track's default range.
         with self.library.lock:
             # Resolve file paths outside the database callback (the worker is serialized).
             if 'images' in values and not all(Path(p).is_file() for p in self.library.paths(values['images'])):

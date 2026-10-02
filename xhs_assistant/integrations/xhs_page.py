@@ -121,15 +121,16 @@ class XhsPage:
         self.checkpoint(stage)
         if not image_publish_page(self.page):
             raise FillError('发布页面已切换，停止填写。')
-        if self.page.locator('.user-info .name-box').inner_text().strip() != self.account['account_name']:
+        if self.account.get('identity_mode') != 'window' and self.page.locator('.user-info .name-box').inner_text().strip() != self.account['account_name']:
             raise FillError('页面账号已变化，停止填写。')
 
     def inspect(self, *, timeout=20):
         from playwright.sync_api import expect
         import time
-        expect(self.page.locator('.user-info .name-box')).to_be_visible(timeout=20000)
+        if self.account.get('identity_mode') != 'window':
+            expect(self.page.locator('.user-info .name-box')).to_be_visible(timeout=20000)
         p = self.page
-        account_id = read_account(self.home)['account_id']
+        account_id = '' if self.account.get('identity_mode') == 'window' else read_account(self.home)['account_id']
         deadline = time.monotonic() + timeout
         while True:
             self.guard('等待图文上传控件就绪')
@@ -189,13 +190,37 @@ class XhsPage:
         raise FillError(f'{label}输入结果与原文不一致，第 {index+1} 个字符起：'
                         f'预期 {expected[index:index+8]!r}，实际 {actual[index:index+8]!r}；已停止，页面内容保留。')
 
-    def _fill_topics(self, editor, names, writer):
+    def resume_topics(self, snapshot, files):
+        self.guard('核对未提交图文及已完成话题')
+        copy = snapshot['copy']; names = topic_names(copy['topics']); actual = self.read_copy()
+        self.check_text('标题', copy['title'], self.page.get_by_placeholder('填写标题会有更多赞哦').input_value())
+        self.check_text('正文', copy['body'].replace('\r\n','\n').replace('\r','\n').rstrip(), actual['body'])
+        count = len(actual['topics'])
+        if (actual['topics'] != names[:count] or len(actual['topic_ids']) != count
+            or not all(actual['topic_ids']) or len(set(actual['topic_ids'])) != count):
+            raise FillError('已完成话题不是成稿的完整前缀，未继续。')
+        if self.page.locator('.draggable-good-card-container').count():
+            raise FillError('页面已挂载商品，当前续接仅支持话题阶段停止的页面。')
+        self.uploaded_files = files
+        if not self.images_match(snapshot):
+            raise FillError('原页面图片内容或顺序不一致，未继续。')
+        if self.read_copy() != actual or self.page.get_by_placeholder('填写标题会有更多赞哦').input_value() != copy['title']:
+            raise FillError('核对期间文案已变化，未继续。')
+        from ..pinyin_input import CompositionWriter, dictionary
+        for name in names[count:]: dictionary().plan(name)
+        writer = CompositionWriter(self.page, self.guard)
+        try: self._fill_topics(self.page.locator(EDITOR), names, writer, start_index=count)
+        finally: writer.close()
+
+    def _fill_topics(self, editor, names, writer, start_index=0):
         import time
         from ..pinyin_input import SIGNATURE
         from .topic_search import TopicSearch
+        class TopicCommitted(Exception):
+            """The page has already committed this exact requested topic."""
         p = self.page
         body = self.read_copy()['body']
-        for index, name in enumerate(names, 1):
+        for index, name in enumerate(names[start_index:], start_index+1):
             self.guard(f'填写话题 {index}/{len(names)}：{name}')
             previous = self.read_copy()
             def check_tail(tail):
@@ -226,8 +251,21 @@ class XhsPage:
             if not moved: raise FillError('话题输入或光标已变化，已停止；未修改原有内容。')
             writer.write(editor, '#', '触发完整话题搜索')
             editor.press('Control+End')
-            check_tail('#'+name)
-            TopicSearch(p, self.guard, self.click).choose(name, lambda: check_tail('#'+name))
+            def check_pending():
+                actual = self.read_copy()
+                if (actual['topics'] == names[:index] and actual['body'] == body
+                    and len(actual['topic_ids']) == index
+                    and actual['topic_ids'][:-1] == previous['topic_ids']
+                    and actual['topic_ids'][-1]):
+                    raise TopicCommitted()
+                check_tail('#'+name)
+            try:
+                check_pending()
+                TopicSearch(p, self.guard, self.click).choose(name, check_pending)
+            except TopicCommitted:
+                # A pending search can become a topic chip before our click.
+                # Exact full-copy/prefix/ID checks allow continuing without another click.
+                pass
             deadline = time.monotonic()+12
             while True:
                 self.guard(f'回读话题 {index}/{len(names)}：{name}')
@@ -308,9 +346,11 @@ class XhsPage:
 
     def verify(self, snapshot):
         self.guard('回读核对')
-        p=self.page; self.home.reload(wait_until='domcontentloaded',timeout=30000)
-        if read_account(self.home)['account_id']!=snapshot['account']['account_id']:
-            raise FillError('实际账号已变化，未通过核对。')
+        p=self.page
+        if self.account.get('identity_mode') != 'window':
+            self.home.reload(wait_until='domcontentloaded',timeout=30000)
+            if read_account(self.home)['account_id']!=snapshot['account']['account_id']:
+                raise FillError('实际账号已变化，未通过核对。')
         copy=self.read_copy();card=p.locator('.draggable-good-card-container')
         expected=snapshot['copy']; product=snapshot['product']['external_id']
         verified=(p.get_by_placeholder('填写标题会有更多赞哦').input_value()==expected['title']

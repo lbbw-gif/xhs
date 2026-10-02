@@ -155,8 +155,8 @@ class ProductionPlanWidget(QDialog):
         self.target=QSpinBox();self.target.setRange(1,1000000);self.target.setValue(5);form.addRow('累计发布目标',self.target)
         self.quantity=QSpinBox();self.quantity.setRange(1,1000000);form.addRow('本次制作篇数',self.quantity)
         self.material_mode=QComboBox();self.material_mode.addItem('同篇参考','same');self.material_mode.addItem('独立混合','mixed');form.addRow('初始取材方式',self.material_mode)
-        from .topic_ui import TopicCount
-        self.topic_quantity=TopicCount();form.addRow('每篇话题数量',self.topic_quantity)
+        from .topic_ui import TopicRange
+        self.topic_quantity=TopicRange();form.addRow('每篇话题数量',self.topic_quantity)
         self.material_hint=QLabel('同篇参考：标题、正文和整组图片来自同一篇。独立混合：三者分别取自不同笔记。话题均从话题库独立抽取。');self.material_hint.setWordWrap(True);box.addWidget(self.material_hint)
         self.message=QLabel();self.message.setWordWrap(True);box.addWidget(self.message)
         actions=QHBoxLayout();box.addLayout(actions)
@@ -171,7 +171,7 @@ class ProductionPlanWidget(QDialog):
     def sync(self):
         self.product_id=self.ui.products.currentData()
         from .topics import Topics
-        self.topic_quantity.setValue(Topics(self.ui.host.service).quantity(self.ui.host.current_track()))
+        self.topic_quantity.setValue(Topics(self.ui.host.service).quantity_range(self.ui.host.current_track()))
         self.suggestion()
         if not self.ui.service.references(self.ui.host.current_track()):self.result.setText('没有参考笔记：同篇参考将创建空白草稿；独立混合需补充参考。')
 

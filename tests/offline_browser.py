@@ -106,7 +106,7 @@ def serve_document(context, html):
         url = urlsplit(request.url)
         if (request.method == 'GET' and request.resource_type == 'document'
                 and url.scheme == 'https' and url.netloc == 'creator.xiaohongshu.com'
-                and url.path in ('/publish/publish', '/publish/update', '/new/home')):
+                and url.path in ('/publish/publish', '/publish/update', '/publish/success', '/new/home')):
             route.fulfill(content_type='text/html', body=html)
         else:
             route.abort('blockedbyclient')

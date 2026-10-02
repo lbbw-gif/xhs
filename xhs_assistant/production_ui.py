@@ -15,6 +15,7 @@ from .library_ui import Gallery, button
 from .importers import ImageInput
 from .production import Production
 from .task_table import TaskTable
+from .topics import Topics
 
 
 def display_time(value):
@@ -53,9 +54,9 @@ class PlanPreview(SavingDialog):
             fields=actions
             for f,label in [('title','换标题'),('body','换正文'),('images','换图片'),('topics','换话题')]:
                 button(label,lambda checked=False,key=f:self.random_fields([key]),fields)
-            from .topic_ui import TopicCount
-            fields.addWidget(QLabel('话题数量'));self.topic_quantity=TopicCount()
-            self.topic_quantity.setValue(preview.get('topic_quantity',5));self.topic_quantity.setFixedWidth(64);fields.addWidget(self.topic_quantity)
+            from .topic_ui import TopicRange
+            fields.addWidget(QLabel('话题数量'));self.topic_quantity=TopicRange()
+            self.topic_quantity.setValue(preview.get('topic_quantity',5));fields.addWidget(self.topic_quantity)
         actions.addStretch()
         rv.addWidget(QLabel('标题'))
         self.title_preview=QLineEdit();self.title_preview.setReadOnly(True);self.title_preview.setAccessibleName('当前预览标题');rv.addWidget(self.title_preview)
@@ -123,7 +124,7 @@ class PlanPreview(SavingDialog):
                 else:updated['values'][f]=clean_body(r[f]) if f=='body' else r[f];updated['sources'][f]=r['id']
             message='已更新预览，点击创建并保存后生效。'
             if 'topics' in fields:
-                pool=self.preview.get('topic_pool',[]);number=self.topic_quantity.value()
+                pool=self.preview.get('topic_pool',[]);number=random.randint(*Topics.bounds(self.topic_quantity.value()))
                 if not pool:raise ValueError('当前赛道没有可用话题，请到话题库添加。')
                 items=random.sample(pool,min(number,len(pool)))
                 old=set(parse_topics(updated['values']['topics']))
@@ -132,7 +133,7 @@ class PlanPreview(SavingDialog):
                     if alternatives:items[-1]=random.choice(alternatives)
                 updated['values']['topics']=', '.join(t['name'] for t in items)
                 updated['sources']['topics']={'items':items,'requested':number,'available':len(pool)}
-                self.preview['topic_quantity']=number
+                self.preview['topic_quantity']=self.topic_quantity.value()
                 message+=f' 话题池 {len(pool)} 个，本次 {len(items)} 个。'
                 if {t['name'] for t in items}==old and len(items)==len(pool):message+=' 已包含全部可用话题，无法再换新组合。'
             entry.clear();entry.update(updated);self.show_entry();self.error.setText(message)

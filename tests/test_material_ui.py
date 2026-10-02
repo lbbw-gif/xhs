@@ -40,7 +40,7 @@ def test_candidate_dialog_cancel_quantity_and_adopt_only_current(tmp_path):
             dialog.reject();assert cw.get(track,keys[0])==old
             dialog=MaterialDialog(p,kind)
             if 'topics' in KINDS[kind]:
-                dialog.quantity.setValue(dialog.quantity.value()+1);assert not dialog.adopt_button.isEnabled()
+                dialog.quantity.setValue(tuple(n+1 for n in dialog.quantity.value()));assert not dialog.adopt_button.isEnabled()
                 dialog.roll();assert dialog.adopt_button.isEnabled()
             values=dialog.candidate['values'];dialog.adopt();settle(h)
             assert cw.get(track,keys[1])==other

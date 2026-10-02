@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPlain
 from .library_ui import Gallery, button
 from .material_sampling import MaterialSampling, LABELS, KINDS
 from .topics import Topics
-from .topic_ui import TopicCount
+from .topic_ui import TopicRange
 
 
 class MaterialDialog(QDialog):
@@ -18,7 +18,7 @@ class MaterialDialog(QDialog):
         target=QLabel(f'仅当前笔记：{ui.copy.current["title"] or "未命名"} · {self.key[:8]}\n左侧任务勾选不会扩大范围。采用前不修改草稿；旧图片和文案历史保留。')
         target.setTextFormat(Qt.PlainText);target.setWordWrap(True);layout.addWidget(target)
         controls=QHBoxLayout();layout.addLayout(controls)
-        self.quantity=TopicCount();self.quantity.setValue(Topics(ui.host.service).quantity(self.track))
+        self.quantity=TopicRange();self.quantity.setValue(Topics(ui.host.service).quantity_range(self.track))
         label=QLabel('话题数量');controls.addWidget(label);controls.addWidget(self.quantity)
         label.setVisible('topics' in KINDS[kind]);self.quantity.setVisible('topics' in KINDS[kind])
         self.reroll=button('再换一次',self.roll,controls);controls.addStretch()
@@ -55,7 +55,7 @@ class MaterialDialog(QDialog):
                         paths=values.get(f,[]) if values is candidate['before'] else self.ui.host.service.paths(values.get(f,[]))
                         editor.set_images(paths)
                     else:editor.setPlainText(values.get(f,'（保留当前内容）'))
-            self.candidate=candidate;self.adopt_button.setEnabled(True)
+            self.candidate=candidate;self.candidate_range=self.quantity.value();self.adopt_button.setEnabled(True)
             self.hint.setText('将替换：'+'、'.join({'title':'标题','body':'正文','images':'图片','topics':'话题'}[f] for f in candidate['values'])+'。 '+' '.join(candidate['hints']))
         except Exception as exc:
             self.candidate=None;self.adopt_button.setEnabled(False);self.hint.setText(str(exc))
@@ -63,7 +63,7 @@ class MaterialDialog(QDialog):
     def adopt(self):
         if not self.candidate or self.saving:return
         candidate=self.candidate
-        if candidate['quantity']!=self.quantity.value():self.quantity_changed();return
+        if self.candidate_range!=self.quantity.value():self.quantity_changed();return
         self.saving=True;self.setEnabled(False)
         def success(_):
             self.saving=False;self.setEnabled(True);self.accept()

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 GROUPS = {
     '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道'),
     '内容制作': ('任务编排',),
-    '发布工作台': ('发布前填写', '账号连接', '填写记录'),
+    '发布工作台': ('发布笔记', '发布记录', '窗口连接', '执行日志'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
 }
 
@@ -40,7 +40,7 @@ class WorkspaceNavigation(QWidget):
         self.section = QLabel(); self.section.setObjectName('muted'); side.addWidget(self.section)
         self.items = QListWidget(); self.items.setObjectName('secondaryNav'); self.items.setSpacing(3)
         self.items.currentTextChanged.connect(self.navigate); side.addWidget(self.items, 1)
-        hint = QLabel('填写使用赛道绑定窗口'); hint.setWordWrap(True); hint.setObjectName('muted'); side.addWidget(hint)
+        hint = QLabel('发布使用当前赛道所选窗口'); hint.setWordWrap(True); hint.setObjectName('muted'); side.addWidget(hint)
         body.addWidget(self.sidebar)
         content = QWidget(); cv = QVBoxLayout(content); cv.setContentsMargins(24, 20, 24, 12); cv.setSpacing(12)
         row = QHBoxLayout(); self.page_row=row; self.title = QLabel(); self.title.setObjectName('pageTitle')
@@ -59,6 +59,7 @@ class WorkspaceNavigation(QWidget):
         return [self.top_controls, self.items]
 
     def navigate(self, name):
+        name={'账号连接':'窗口连接','发布前填写':'发布笔记','填写记录':'执行日志'}.get(name,name)
         if name not in self.pages:
             return False
         # Programmatic callers must respect the same operation lock as clicks.
@@ -79,14 +80,15 @@ class WorkspaceNavigation(QWidget):
         with QSignalBlocker(self.host.tabs): self.host.tabs.setCurrentWidget(self.pages[name])
         if name == '管理赛道': self.host.refresh_managed_tracks()
         if name == '话题库': self.host.topic_library.refresh()
-        if name == '账号连接': self.host.refresh_account_panel()
+        if name == '窗口连接': self.host.refresh_account_panel()
         self.search_box.setVisible(name in ('商品库', '对标笔记', '任务编排'))
         if name == '任务编排':
             self.host.production.layout().itemAt(0).layout().addWidget(self.search_box)
         else: self.page_row.addWidget(self.search_box)
-        if name in ('填写记录', '操作日志'):
+        if name == '发布记录':self.host.publication_history.refresh()
+        if name in ('执行日志', '操作日志'):
             log = self.host.operation_log
-            log.source.setCurrentText('浏览器填写' if name == '填写记录' else '全部操作')
+            log.source.setCurrentText('全部操作')
             log.changed()
         self.title.setFocus(Qt.OtherFocusReason)
         return True

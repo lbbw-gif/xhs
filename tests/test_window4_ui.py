@@ -53,9 +53,9 @@ def test_gui_real_mode_binds_only_on_click_and_logs_actual_fill(tmp_path,monkeyp
         p.browser.fill();bind.assert_not_called()
         assert p.browser.current_adapter is None and not p.browser.running
         h.navigate('账号连接');h.account_connect.click();poll(p.browser)
-        bind.assert_called_once();assert 'test four' in h.account_summary.text()
+        bind.assert_called_once();assert h.account_summary.text()=='已连接 4 号窗口'
         h.navigate('发布前填写');assert p.browser.start.isEnabled()
-        p.browser.start.click();poll(p.browser)
+        p.browser.fill();poll(p.browser)  # Explicit fill-only test entry.
         result=BrowserFill(h.service).history(track,key)[0]
         assert result['state']=='filled' and '本地模拟' not in result['message']
         assert '4 号窗口' in h.publish_workspace.preview.toPlainText()

@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 15
+VERSION = 16
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -131,5 +131,8 @@ def migrate(conn, path, version):
             install(conn)
         if version < 15:
             conn.execute('''CREATE TABLE IF NOT EXISTS content_confirmations (draft_id TEXT PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE, copy_revision INTEGER, image_revision INTEGER)''')
+        if version < 16 and 'maximum' not in {r[1] for r in conn.execute('PRAGMA table_info(topic_preferences)')}:
+            conn.execute('ALTER TABLE topic_preferences ADD COLUMN maximum INTEGER')
+            conn.execute('UPDATE topic_preferences SET maximum=quantity')
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

@@ -15,9 +15,9 @@ class PublishWorkspace(QWidget):
         row.addWidget(back)
         self.resolve_button=QPushButton('待核实记录');self.resolve_button.clicked.connect(self.resolve_records);row.addWidget(self.resolve_button);row.addStretch()
         panel=production.browser;panel.setParent(self);layout.addWidget(panel);panel.show()
-        self.result_title = QLabel('填写结果');self.result_title.setWordWrap(True);layout.addWidget(self.result_title)
+        self.result_title = QLabel('发布结果');self.result_title.setWordWrap(True);layout.addWidget(self.result_title)
         self.preview = QPlainTextEdit();self.preview.setReadOnly(True)
-        self.preview.setPlaceholderText('运行后在这里查看填写结果；图片、文案和商品请在浏览器核对，详细过程见填写记录。')
+        self.preview.setPlaceholderText('发布后显示结果、笔记 ID 与商品 ID。历史对应关系在“发布记录”中查询。')
         layout.addWidget(self.preview,1)
         self.refresh()
 
@@ -30,6 +30,7 @@ class PublishWorkspace(QWidget):
         ResolutionDialog(self,p.host.service,track).exec()
         key=p.detail['draft']['id'] if p.detail else None
         p.reload(key);self.refresh()
+        if hasattr(p.host,'publication_history'):p.host.publication_history.refresh()
 
     def showEvent(self, event):
         self.refresh();super().showEvent(event)
@@ -45,15 +46,19 @@ class PublishWorkspace(QWidget):
         self.resolve_button.setEnabled(not panel.running and p.host.future is None and bool(p.host.current_track()))
         real=panel.real_mode
         account = panel.bound_account
-        account_text = ('当前窗口账号：' + account['account_name']) if account else '尚未连接账号，请先到账号连接页连接赛道绑定窗口。'
-        self.hint.setText((account_text + '\n'+panel.window_label+' · 停在发布前；页面已有内容时停止。') if real else
-                          '本地模拟填写 · 不连接平台，不发布内容。\n沿用任务的成品图片、标题、正文和商品信息，检查填写步骤及失败处理。')
+        account_text = ('当前发布窗口：' + str(account['sequence']) + ' 号窗口') if account else '尚未连接窗口，请先到窗口连接页连接赛道绑定窗口。'
+        self.hint.setText((account_text + '\n填写 → 回读核对 → 点击发布 → 保存结果。每次仅发布当前一篇；页面已有内容时停止。') if real else
+                          '本地模拟发布 · 不连接平台，不发布真实内容。\n验证填写、提交与结果处理；模拟记录不进入真实关联表。')
         if panel.running:
-            self.task.setText(f'正在执行：{panel.active_key or "账号读取"}\n切换页面不会重启流程；可在底部随时停止。')
+            self.task.setText(f'正在执行：{panel.active_key or "窗口连接"}\n切换页面不会重启流程；可在底部随时停止。')
         elif p.detail:
             key=p.detail['draft']['id']
-            self.task.setText(f'当前任务：{key}\n开始前会保存文案，检查本次清单、成品图片和商品 ID。')
+            copy=p.copy.editors['title'].toPlainText()
+            product=p.detail.get('product',{})
+            self.task.setText(f'当前笔记：{copy}\n商品：{product.get("name", "")} · 商品 ID：{product.get("external_id", "")}\n任务：{key}\n开始前检查成稿确认、本次清单、图片和所选窗口。')
         else:self.task.setText('尚未选择任务，请先返回任务编排。')
         panel.start.setEnabled(not panel.running and bool(p.detail) and p.host.future is None and (not real or bool(panel.bound_account)))
-        self.result_title.setText(('填写结果' if real else '模拟结果') + (f' · 任务 {panel.last_key}' if panel.last_key else ''))
+        panel.resume.setEnabled(panel.start.isEnabled())
+        self.result_title.setText(('发布结果' if real else '模拟结果') + (f' · 任务 {panel.last_key}' if panel.last_key else ''))
         if self.preview.toPlainText() != panel.last_preview:self.preview.setPlainText(panel.last_preview)
+        if hasattr(p.host,'publication_history'):p.host.publication_history.ensure_context()

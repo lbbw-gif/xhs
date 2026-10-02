@@ -19,7 +19,7 @@ class OperationLogWidget(QWidget):
         hint.setWordWrap(True); layout.addWidget(hint)
         filters=QHBoxLayout();layout.addLayout(filters)
         self.source=QComboBox();self.source.addItem('全部操作','')
-        for name in ('浏览器填写','AI 文案','图片处理','文案保存','图文制作','任务清单','资料管理','系统'):
+        for name in ('发布','浏览器填写','AI 文案','图片处理','文案保存','图文制作','任务清单','资料管理','系统'):
             self.source.addItem(name,name)
         self.level=QComboBox();self.level.addItem('全部级别','')
         for name in ('信息','提醒','错误'):self.level.addItem(name,name)

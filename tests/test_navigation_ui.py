@@ -85,7 +85,7 @@ def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypat
         assert not panel.running and not panel.start.isEnabled()
         assert '连接赛道所选窗口' in panel.status.text();load.assert_not_called()
         h.navigate('填写记录');settle_log(h.operation_log)
-        assert h.operation_log.source.currentText()=='浏览器填写'
+        assert h.operation_log.source.currentText()=='全部操作'
         h.navigate('操作日志');settle_log(h.operation_log)
         assert h.operation_log.source.currentText()=='全部操作'
     finally:window.close();h.close_service()

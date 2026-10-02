@@ -210,10 +210,10 @@ class CopyWorkbench(QDialog):
                 self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
             else:
                 tv.addWidget(QLabel(LABELS[f])); tv.addWidget(editor, 1 if f == 'body' else 0)
-        from .topic_ui import TopicCount
+        from .topic_ui import TopicRange
         topic_actions=QHBoxLayout();tv.addLayout(topic_actions)
         topic_label=QLabel('话题数量');topic_label.hide()
-        self.topic_quantity=TopicCount();self.topic_quantity.setParent(self);self.topic_quantity.hide()
+        self.topic_quantity=TopicRange();self.topic_quantity.setParent(self);self.topic_quantity.hide()
         self.random_topics_button=QPushButton(self);self.random_topics_button.hide()
         topic_actions.addStretch()
         from .title_policy import RULE
@@ -310,7 +310,7 @@ class CopyWorkbench(QDialog):
         for f in FIELDS: self.editors[f].setPlainText(self.current[f])
         from .topics import Topics
         topic_service=Topics(self.library)
-        self.topic_quantity.setValue(topic_service.quantity(self.track))
+        self.topic_quantity.setValue(topic_service.quantity_range(self.track))
         self.editors['topics'].set_suggestions([t['name'] for t in topic_service.list(self.track) if t['enabled']])
         self.loading = False; self.dirty = False
         p = detail['product']; features = p['features'] or '未填写'
@@ -362,7 +362,7 @@ class CopyWorkbench(QDialog):
             self.prefs()
             key, revision = self.key, self.current['revision']
             from .topics import Topics, clean_body
-            Topics(self.library).save_quantity(self.track,self.topic_quantity.value())
+            Topics.bounds(self.topic_quantity.value())
             preview = self.service.independent_preview(self.track, fields or self.preferences['fields'], self.previous_reference,
                 self.topic_quantity.value(),self.editors['topics'].toPlainText())
             self.previous_reference = preview['sources']

@@ -103,7 +103,7 @@ class Production:
         topics=Topics(self.library)
         pool=[dict(id=t['id'],name=t['name'],versions=[s['id'] for s in topics.sources(track,t['id'])])
               for t in topics.list(track) if t['enabled'] and (t['manual'] or t['source_count'])]
-        return {'track': track, 'product_id': product_id, 'mode': mode, 'topic_pool':pool,'topic_quantity':topics.quantity(track),
+        return {'track': track, 'product_id': product_id, 'mode': mode, 'topic_pool':pool,'topic_quantity':topics.quantity_range(track),
                 'target': target if mode == 'spread' else None, 'entries': entries,
                 'statistics': self.statistics(track, product_id, target), 'references': refs}
 
@@ -144,8 +144,8 @@ class Production:
                 keys = []
                 if 'topic_quantity' in preview:
                     number=preview['topic_quantity']
-                    if type(number) is not int or not 1<=number<=100:raise ValueError('话题数量无效。')
-                    c.execute('INSERT INTO topic_preferences VALUES (?,?) ON CONFLICT(track_id) DO UPDATE SET quantity=excluded.quantity',(track,number))
+                    from .topics import Topics
+                    Topics.write_range(c,track,number)
                 for entry in entries:
                     self._reference(c, track, entry['source_version_id'], entry['images'])
                     key = uuid4().hex

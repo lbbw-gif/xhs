@@ -54,3 +54,26 @@ class LocalFillAdapter:
                 + '\n\n正文：\n' + self.copy.get('body', '')
                 + '\n\n话题：' + self.copy.get('topics', '')
                 + '\n商品 ID：' + self.product.get('external_id', ''))
+
+
+class LocalPublicationAdapter(LocalFillAdapter):
+    """Explicit offline injection only; never selected by a production setting."""
+    publication_enabled=True
+    expected_account=SIMULATED_ACCOUNT
+    def __init__(self,stop,scenario='normal',delay=.05):
+        super().__init__(stop,scenario,delay);self.clicks=0
+
+    def prepare_submit(self):
+        self.step('提交前核对')
+        if self.clicks:raise FillError('模拟任务已提交，不能重复点击。')
+
+    def submit(self):self.clicks+=1
+
+    def wait_result(self):
+        from .publication import PublicationResult
+        if self.scenario=='uncertain':return PublicationResult('uncertain',message='模拟结果不明确，需核实。')
+        if self.scenario=='publish_failed':return PublicationResult('failed',message='模拟平台拒绝发布。')
+        return PublicationResult('succeeded','simulated-note-id',message='仅本地模拟，未连接平台。')
+
+    def preview(self):
+        return super().preview().replace('本地模拟结果 · 未发布','本地模拟发布流程 · 未连接平台')

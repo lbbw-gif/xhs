@@ -9,7 +9,7 @@ class CandidateChanged(Exception):
 
 
 class TopicSearch:
-    def __init__(self, page, guard, click, *, timeout=12, quiet=.4):
+    def __init__(self, page, guard, click, *, timeout=5, quiet=.4):
         self.page, self.guard, self.click = page, guard, click
         self.timeout, self.quiet = timeout, quiet
 

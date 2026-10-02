@@ -231,16 +231,18 @@ class LibraryWidget(QWidget):
         plan=ProductionPlanWidget(self.production);self.plan_form=plan
         from .publish_workspace import PublishWorkspace
         fill=PublishWorkspace(self.production);self.publish_workspace=fill
-        self.tabs.addTab(fill,'发布前填写')
-        account,av=page('选择当前赛道绑定的一个窗口并连接。每次只填写到所选窗口，停在发布前。')
+        self.tabs.addTab(fill,'发布笔记')
+        from .publication_history_ui import PublicationHistoryWidget
+        self.publication_history=PublicationHistoryWidget(self);self.tabs.addTab(self.publication_history,'发布记录')
+        account,av=page('选择当前赛道绑定的一个窗口并连接。每次只发布当前一篇，发布后记录笔记与商品对应关系。')
         av.addWidget(QLabel('本次使用的比特浏览器窗口'))
         self.browser_choice=QComboBox();av.addWidget(self.browser_choice)
         self.browser_choice.currentIndexChanged.connect(self.production.browser.selection_changed)
-        self.account_summary=QLabel('尚未连接。启动软件不会自动读取真实账号。')
+        self.account_summary=QLabel('尚未连接。启动软件不会自动连接浏览器。')
         self.account_summary.setTextFormat(Qt.PlainText);self.account_summary.setWordWrap(True);av.addWidget(self.account_summary)
         self.account_connect=button('连接所选窗口',self.production.browser.connect_selected,av)
-        button('返回发布前填写',lambda:self.navigate('发布前填写'),av);av.addStretch()
-        self.tabs.addTab(account,'账号连接')
+        button('返回发布笔记',lambda:self.navigate('发布笔记'),av);av.addStretch()
+        self.tabs.addTab(account,'窗口连接')
         general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
         self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);gv.addWidget(self.shop_name)
         button('修改店铺名称',self.rename_shop,gv);gv.addStretch();self.tabs.addTab(general,'通用设置')
@@ -250,8 +252,8 @@ class LibraryWidget(QWidget):
         self.tabs.addTab(ai,'AI 与图片处理配置')
         self.navigation=WorkspaceNavigation(self,{
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
-            '任务编排':self.production,'发布前填写':fill,
-            '账号连接':account,'填写记录':self.operation_log,'通用设置':general,
+            '任务编排':self.production,'发布笔记':fill,'发布记录':self.publication_history,
+            '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
         layout.addWidget(self.navigation,1)
         self.processing_footer=QWidget();footer=QHBoxLayout(self.processing_footer)
@@ -264,8 +266,8 @@ class LibraryWidget(QWidget):
         self.browser_footer=QWidget();bf=QHBoxLayout(self.browser_footer);bf.setContentsMargins(24,8,24,8)
         self.browser_footer_text=QLabel();self.browser_footer_text.setWordWrap(True);self.browser_footer_text.setTextFormat(Qt.PlainText)
         bf.addWidget(self.browser_footer_text,1)
-        button('返回填写工作台',lambda:self.navigate('发布前填写'),bf)
-        self.browser_footer_stop=button('停止填写',self.production.browser.request_stop,bf)
+        button('返回发布工作台',lambda:self.navigate('发布笔记'),bf)
+        self.browser_footer_stop=button('停止后续操作',self.production.browser.request_stop,bf)
         layout.addWidget(self.browser_footer);self.browser_footer.hide()
 
     def refresh_account_panel(self):
@@ -275,7 +277,7 @@ class LibraryWidget(QWidget):
         self.browser_choice.setEnabled(not panel.running)
         self.account_connect.setEnabled(not panel.running and self.browser_choice.currentData() is not None)
         account=panel.bound_account
-        self.account_summary.setText((str(account['sequence'])+' 号窗口 · '+account['account_name']+'\n账号标识：'+account['account_id'])
+        self.account_summary.setText(('已连接 '+str(account['sequence'])+' 号窗口')
                                      if account else panel.status.text())
 
     def update_browser_footer(self):

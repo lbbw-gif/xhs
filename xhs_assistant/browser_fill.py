@@ -69,7 +69,7 @@ class BrowserFill:
 
     def prepare(self, track, key, account):
         BitBrowser(account['base_url'])
-        if not account.get('profile_id') or not account.get('account_id'):
+        if not account.get('profile_id') or (account.get('identity_mode') != 'window' and not account.get('account_id')):
             raise FillError('请先连接并保存发布账号。')
         def work(c):
             c.execute('BEGIN IMMEDIATE')
@@ -106,7 +106,7 @@ class BrowserFill:
                 evidence = {**(evidence or {}), 'simulation': True}
             self.update(identity, state, stage, message, evidence)
         def claim(c):
-            return c.execute("UPDATE browser_fill_attempts SET stage='连接账号' WHERE id=? AND state='running' AND stage='准备检查'",
+            return c.execute("UPDATE browser_fill_attempts SET stage='连接窗口' WHERE id=? AND state='running' AND stage='准备检查'",
                              (identity,)).rowcount == 1
         if not self.db.submit(claim).result(): return '本次填写已启动或结束，未重复执行。'
         def checkpoint(value):
@@ -117,18 +117,14 @@ class BrowserFill:
             update('running', stage); progress(('本地模拟 · ' if simulated else '') + stage)
         page = None
         try:
-            checkpoint('连接账号')
+            checkpoint('连接窗口')
             with adapter.connect(snapshot['account']) as page:
                 if hasattr(page, 'set_checkpoint'): page.set_checkpoint(checkpoint)
                 checkpoint('检查页面')
                 status = page.inspect()
-                if status.get('account_id') != snapshot['account']['account_id']:
+                if snapshot['account'].get('identity_mode') != 'window' and status.get('account_id') != snapshot['account']['account_id']:
                     raise FillError('浏览器账号与所选账号不一致，未填写。')
-                if not status.get('empty'): raise FillError('页面已有未提交内容，请先在浏览器中处理，未覆盖。')
-                if not status.get('ready'): raise FillError('当前页面不支持完整图文与商品填写，请检查登录及页面。')
-                checkpoint('上传图片'); page.upload(self.files(snapshot))
-                checkpoint('填写文案'); page.fill_copy(dict(snapshot['copy']))
-                checkpoint('挂载商品'); page.attach_product(dict(snapshot['product']))
+                self.fill_page(page, attempt, status, checkpoint)
                 checkpoint('回读核对'); evidence = page.verify(snapshot)
                 if not evidence.get('verified'): raise FillError('页面内容未通过回读核对，请在浏览器检查；未发布。')
                 result = self.complete(page, attempt, checkpoint, update, stop)
@@ -149,6 +145,14 @@ class BrowserFill:
     def complete(self, page, attempt, checkpoint, update, stop):
         """The developer fill-only path stops here; publishing overrides this hook."""
         return None
+
+    def fill_page(self, page, attempt, status, checkpoint):
+        snapshot = attempt['snapshot']
+        if not status.get('empty'): raise FillError('页面已有未提交内容，请先在浏览器中处理，未覆盖。')
+        if not status.get('ready'): raise FillError('当前页面不支持完整图文与商品填写，请检查登录及页面。')
+        checkpoint('上传图片'); page.upload(self.files(snapshot))
+        checkpoint('填写文案'); page.fill_copy(dict(snapshot['copy']))
+        checkpoint('挂载商品'); page.attach_product(dict(snapshot['product']))
 
     def history(self, track, key):
         return self.library.query('''SELECT a.* FROM browser_fill_attempts a JOIN drafts d ON d.id=a.draft_id

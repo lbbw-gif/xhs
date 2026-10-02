@@ -25,7 +25,7 @@ def test_local_workspace_real_snapshot_history_and_cross_page_stop(tmp_path, mon
         w.show();h.navigate('发布前填写');panel=p.browser
         panel.local_scenario = scenario if scenario != 'stop' else 'normal'
         h.publish_workspace.refresh()
-        panel.start.click()
+        panel.fill()  # Explicit legacy fill-only path; publishing is tested separately.
         assert panel.running and h.browser_footer.isVisible()
         assert all(e.isReadOnly() for e in p.copy.editors.values())
         h.navigate('商品库');APP.processEvents()

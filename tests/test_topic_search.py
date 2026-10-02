@@ -46,10 +46,12 @@ def topic_page(page, monkeypatch):
 def test_same_name_priority_or_create_and_preserve_copy(topic_page,mode,create):
     p=topic_page;p.evaluate('(v)=>topicMode=v',mode)
     a=XhsPage(p,p,read_account(p))
+    stages=[];a.set_checkpoint(stages.append)
     a.fill_copy({'title':'标题','body':'原正文🤍\n第二段','topics':'流苏蝴蝶结耳夹,ABC耳饰'})
     assert a.read_copy()['topics']==['流苏蝴蝶结耳夹','ABC耳饰']
     assert a.read_copy()['body']=='原正文🤍\n第二段'
     assert p.evaluate('topicClicks.map(e=>e.create)')==[create,create]
+    assert not any('秒后确认新建' in stage for stage in stages)
     # The topic name is composed before the # trigger; no popup-active composition.
     # The second topic still has an existing tag containing #, so test first separately below.
 
@@ -58,6 +60,64 @@ def test_first_topic_no_composition_with_hash(topic_page):
     p=topic_page;a=XhsPage(p,p,read_account(p))
     a.fill_copy({'title':'标题','body':'正文','topics':'流苏蝴蝶结耳夹'})
     assert p.evaluate('composedWithHash') is False
+
+
+@pytest.mark.parametrize('change',['none','body','topic','id','images','product'])
+def test_resume_only_missing_topics_and_reject_changed_page(topic_page,monkeypatch,change):
+    p=topic_page;a=XhsPage(p,p,read_account(p))
+    copy={'title':'标题','body':'原正文','topics':'耳夹,耳饰'}
+    a.fill_copy({**copy,'topics':'耳夹'})
+    original=a.read_copy()['topic_ids'][:]
+    monkeypatch.setattr(a,'images_match',lambda snapshot:change!='images')
+    if change=='body':p.locator('.tiptap').evaluate("e=>e.append('多余文案')")
+    if change in ('topic','id'):
+        p.locator('a.tiptap-topic').evaluate("(e,field)=>{let t=JSON.parse(e.dataset.topic);t[field]='';e.dataset.topic=JSON.stringify(t)}",'name' if change=='topic' else 'id')
+    if change=='product':p.evaluate("()=>{let e=document.createElement('div');e.className='draggable-good-card-container';document.body.append(e)}")
+    p.evaluate('topicClicks=[]')
+    if change=='none':
+        a.resume_topics({'copy':copy},[])
+        assert a.read_copy()['topics']==['耳夹','耳饰']
+        assert a.read_copy()['topic_ids'][:1]==original
+        assert p.evaluate('topicClicks.map(e=>e.name)')==['耳饰']
+    else:
+        with pytest.raises(FillError):a.resume_topics({'copy':copy},[])
+        assert p.evaluate('topicClicks')==[]
+
+
+@pytest.mark.parametrize('change', ['exact', 'wrong_name', 'changed_body', 'missing_id'])
+def test_topic_committed_during_pending_search(topic_page,change):
+    p=topic_page
+    p.evaluate('''mode=>{
+      topicMode='missing';window.autoCommits=0;
+      const editor=document.querySelector('.tiptap');
+      editor.addEventListener('input',()=>{
+        const match=editor.textContent.match(/#([^#\\s]+)$/);
+        if(!match)return;
+        const name=match[1];
+        setTimeout(()=>{
+          if(!editor.textContent.endsWith('#'+name))return;
+          const tag=document.createElement('a');tag.className='tiptap-topic';tag.contentEditable='false';
+          const actual=mode==='wrong_name'?'相似错误话题':name;
+          tag.dataset.topic=JSON.stringify({id:mode==='missing_id'?'':'auto-'+name,name:actual});
+          tag.textContent='#'+actual;
+          editor.innerHTML=editor.innerHTML.replace('#'+name,tag.outerHTML);
+          if(mode==='changed_body')editor.prepend(document.createTextNode('变更正文'));
+          autoCommits++;
+        },150);
+      });
+    }''',change)
+    a=XhsPage(p,p,read_account(p));clicks=[]
+    a.click=lambda *args,**kwargs:clicks.append(args)
+    value={'title':'标题','body':'原正文🤍\n第二段','topics':'液态素圈耳扣,耳饰分享'}
+    if change=='exact':
+        a.fill_copy(value)
+        assert a.read_copy()=={'body':value['body'],'topics':['液态素圈耳扣','耳饰分享'],
+                               'topic_ids':['auto-液态素圈耳扣','auto-耳饰分享']}
+        assert p.evaluate('autoCommits')==2
+    else:
+        with pytest.raises(FillError):a.fill_copy(value)
+        assert p.evaluate('autoCommits')==1
+    assert not clicks and not p.evaluate('topicClicks')
 
 
 @pytest.mark.parametrize('mode',['similar','missing','duplicate'])

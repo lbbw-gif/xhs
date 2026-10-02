@@ -239,10 +239,10 @@ def test_schema14_upgrade_adds_confirmation_table_and_preserves_content(tmp_path
     again=Runtime(root)
     try:
         library=Library(again)
-        assert library.query('PRAGMA user_version')[0]['user_version']==15
+        assert library.query('PRAGMA user_version')[0]['user_version']==16
         assert Copywriting(library).get(track,key)['current']['title']=='旧标题'
         assert library.query('SELECT * FROM content_confirmations')==[]
-        assert list((root/'backups').glob('before-v15-*.sqlite3'))
+        assert list((root/'backups').glob('before-v16-*.sqlite3'))
     finally:again.close()
 
 
