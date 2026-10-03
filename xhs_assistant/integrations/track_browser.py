@@ -62,4 +62,6 @@ class TrackBrowserAdapter(XhsAdapter):
             else:
                 page=context.new_page();page.goto(PUBLISH,wait_until='domcontentloaded',timeout=30000)
             page.set_default_timeout(12000);page.bring_to_front()
-            yield XhsPage(page,None,{**account,'identity_mode':'window','account_id':'','account_name':''})
+            wrapped=XhsPage(page,None,{**account,'identity_mode':'window','account_id':'','account_name':''})
+            if hasattr(self,'input_cpm'):wrapped.input_cpm=self.input_cpm
+            yield wrapped

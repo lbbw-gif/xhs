@@ -28,7 +28,12 @@ class PublicationPlan:
         return self.library.db.submit(save).result()
 
     def remove(self, track, keys):
+        keys = list(keys)
         def save(c):
+            from .publication_plans import assert_unreserved
+            c.execute('BEGIN IMMEDIATE')
+            for key in keys:
+                assert_unreserved(c, key)
             for key in keys:
                 c.execute('DELETE FROM publication_queue WHERE draft_id=? AND EXISTS(SELECT 1 FROM drafts WHERE id=? AND track_id=?)', (key,key,track))
         self.library.db.submit(save).result()

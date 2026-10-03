@@ -9,6 +9,19 @@ from .publication_plan import STATUS_SQL
 
 
 class Production:
+    def creation_preferences(self, track):
+        raw=self.db.get('creation_preferences:track:'+track)
+        return json.loads(raw) if raw else {}
+
+    def save_creation_preferences(self, track, value):
+        from .topics import Topics
+        if value.get('mode') not in ('spread','boost') or value.get('material_mode') not in ('same','mixed'):
+            raise ValueError('制作方式或取材方式无效。')
+        if any(type(value.get(k)) is not int or not 1<=value[k]<=1000000 for k in ('target','quantity')):
+            raise ValueError('目标与制作篇数须为有效正整数。')
+        bounds=Topics.bounds(value.get('topic_quantity'))
+        self.db.set('creation_preferences:track:'+track,encode({k:value[k] for k in ('mode','target','quantity','material_mode')}|{'topic_quantity':bounds}))
+
     def delete_tasks(self, track, keys):
         """Delete an entire confirmed batch atomically, retaining shared image files."""
         keys = list(dict.fromkeys(keys))
@@ -19,6 +32,8 @@ class Production:
             for key in keys:
                 draft = c.execute('SELECT item_id FROM drafts WHERE id=? AND track_id=?', (key,track)).fetchone()
                 if not draft: raise ValueError('任务不存在或不属于当前赛道，请刷新后重试。')
+                if c.execute('SELECT 1 FROM publication_plan_items WHERE draft_id=?', (key,)).fetchone():
+                    raise ValueError('任务被发布计划或历史记录引用，不能删除；整批任务均已保留。')
                 if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state IN ('succeeded','uncertain')", (key,)).fetchone():
                     raise ValueError('包含已发布或发布结果待核实的任务，不能删除；整批任务均已保留。')
                 for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'"),

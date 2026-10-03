@@ -75,6 +75,30 @@ def test_independent_adopt_preserves_other_values_and_revision(scene):
     assert '[话题]' not in s.get(track,key)['current']['body']
 
 
+def test_backup_restores_topic_pool_and_manual_source(scene, tmp_path):
+    lib, track, product = scene
+    production = Production(lib)
+    copywriting = Copywriting(lib)
+    key = production.create_plan(production.preview(track, product, 'spread', 1, 1))[0]
+    current = copywriting.get(track, key)['current']
+    candidate = copywriting.independent_preview(track, ['topics'], quantity=2)
+    copywriting.adopt_reference(track, key, current['revision'], candidate)
+    archive = tmp_path / 'topic-pool.zip'
+    lib.backup(archive)
+    Library.restore(archive, tmp_path / 'restored-pool')
+
+    def mark_manual(connection):
+        row = connection.execute('SELECT sources FROM copy_drafts WHERE draft_id=?', (key,)).fetchone()
+        sources = json.loads(row[0])
+        sources['topics'] = {'manual': True}
+        connection.execute('UPDATE copy_drafts SET sources=? WHERE draft_id=?', (json.dumps(sources), key))
+
+    lib.db.submit(mark_manual).result()
+    manual_archive = tmp_path / 'manual-topic.zip'
+    lib.backup(manual_archive)
+    Library.restore(manual_archive, tmp_path / 'restored-manual')
+
+
 def test_insufficient_mix_leaves_preview_untouched(scene):
     lib,track,product=scene;p=Production(lib)
     preview=p.preview(track,product,'spread',1,1);preview['references']=preview['references'][:1]

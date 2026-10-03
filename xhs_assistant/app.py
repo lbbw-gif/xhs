@@ -42,6 +42,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "正在处理", "请等当前导入、保存或备份完成后再关闭。")
             event.ignore()
         else:
+            if not self.library.plan_workspace.can_leave():
+                event.ignore(); return
             event.accept()
 
 

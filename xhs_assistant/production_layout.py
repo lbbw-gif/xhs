@@ -143,7 +143,7 @@ class ProductionPlanWidget(QDialog):
     def __init__(self, production):
         from PySide6.QtWidgets import QFormLayout, QSpinBox
         from .library_ui import button
-        super().__init__(production.host); self.ui=production;self.product_id=None
+        super().__init__(production.host); self.ui=production;self.product_id=None;self.loading_preferences=False
         self.setWindowTitle('新建笔记');self.resize(740,440)
         outer=QVBoxLayout(self);outer.setContentsMargins(20,20,20,20);outer.setSpacing(16)
         card=QFrame();card.setObjectName('workspaceCard');card.setMaximumWidth(820)
@@ -157,32 +157,55 @@ class ProductionPlanWidget(QDialog):
         self.material_mode=QComboBox();self.material_mode.addItem('同篇参考','same');self.material_mode.addItem('独立混合','mixed');form.addRow('初始取材方式',self.material_mode)
         from .topic_ui import TopicRange
         self.topic_quantity=TopicRange();form.addRow('每篇话题数量',self.topic_quantity)
-        self.material_hint=QLabel('同篇参考：标题、正文和整组图片来自同一篇。独立混合：三者分别取自不同笔记。话题均从话题库独立抽取。');self.material_hint.setWordWrap(True);box.addWidget(self.material_hint)
+        self.material_hint=QLabel('同篇参考：标题、正文和整组图片来自同一篇。独立混合：三者分别取自不同笔记。每篇分别在所填范围内随机决定话题数量，再从话题库抽取；不同篇可能抽到相同数量。');self.material_hint.setWordWrap(True);box.addWidget(self.material_hint)
         self.message=QLabel();self.message.setWordWrap(True);box.addWidget(self.message)
         actions=QHBoxLayout();box.addLayout(actions)
         self.preview_button=button('创建 1 篇笔记',self.preview,actions)
         button('修改历史发布数',self.baseline,actions);actions.addStretch()
+        self.preference_status=QLabel('设置自动保存，同一赛道的商品共用。');self.preference_status.setWordWrap(True);box.addWidget(self.preference_status)
         self.result=QLabel('创建后直接进入任务编排，逐篇编辑或重新取材。');self.result.setWordWrap(True);box.addWidget(self.result)
         outer.addWidget(card)
-        button('取消',self.reject,outer);outer.addStretch()
+        self.resize(740,self.sizeHint().height())
         self.quantity.valueChanged.connect(lambda n:self.preview_button.setText(f'创建 {n} 篇笔记'))
         self.mode.currentIndexChanged.connect(self.suggestion);self.target.valueChanged.connect(self.suggestion)
+        for control in (self.mode,self.material_mode):control.currentIndexChanged.connect(self.save_settings)
+        for control in (self.target,self.quantity):control.valueChanged.connect(self.save_settings)
+        self.topic_quantity.valueChanged.connect(self.save_settings)
 
     def sync(self):
-        self.product_id=self.ui.products.currentData()
+        product=self.ui.products.currentData()
+        if not product:return
+        self.product_id=product
         from .topics import Topics
-        self.topic_quantity.setValue(Topics(self.ui.host.service).quantity_range(self.ui.host.current_track()))
-        self.suggestion()
+        prefs=self.ui.service.creation_preferences(self.ui.host.current_track())
+        self.loading_preferences=True
+        try:
+            self.mode.setCurrentIndex(self.mode.findData(prefs.get('mode','spread')))
+            self.target.setValue(prefs.get('target',5));self.quantity.setValue(prefs.get('quantity',1))
+            self.material_mode.setCurrentIndex(self.material_mode.findData(prefs.get('material_mode','same')))
+            self.topic_quantity.setValue(prefs.get('topic_quantity',Topics(self.ui.host.service).quantity_range(self.ui.host.current_track())))
+        finally:self.loading_preferences=False
+        self.suggestion();self.save_settings()
         if not self.ui.service.references(self.ui.host.current_track()):self.result.setText('没有参考笔记：同篇参考将创建空白草稿；独立混合需补充参考。')
+
+    def save_settings(self,*_):
+        if self.loading_preferences or not self.product_id or self.product_id!=self.ui.products.currentData():return True
+        try:
+            self.ui.service.save_creation_preferences(self.ui.host.current_track(),
+                dict(mode=self.mode.currentData(),target=self.target.value(),quantity=self.quantity.value(),
+                     material_mode=self.material_mode.currentData(),topic_quantity=self.topic_quantity.value()))
+        except Exception as exc:
+            self.preference_status.setText('设置未保存：'+str(exc));return False
+        self.preference_status.setText('设置已自动保存，同一赛道的商品共用。');return True
 
     def showEvent(self,event):
         self.sync();super().showEvent(event)
 
     def reject(self):
-        if self.ui.host.future is None:super().reject()
+        if self.ui.host.future is None and self.save_settings():super().reject()
 
     def closeEvent(self,event):
-        if self.ui.host.future is not None:event.ignore()
+        if self.ui.host.future is not None or not self.save_settings():event.ignore()
         else:super().closeEvent(event)
 
     def suggestion(self,*_):
@@ -205,7 +228,7 @@ class ProductionPlanWidget(QDialog):
         from .material_sampling import MaterialSampling
         def ready(value):
             self.setEnabled(True)
-            self.result.setText(f"已创建 {len(value['keys'])} 篇笔记。"+' '.join(value['hints']))
+            self.result.setText(f"已创建 {len(value['keys'])} 篇笔记。")
             self.accept()
             self.ui.creation_finished(value['keys'])
             self.ui.queue_hint.setText(self.result.text())

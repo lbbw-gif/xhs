@@ -47,6 +47,11 @@ def test_per_note_draw_and_adoption_preserves_default(setup,monkeypatch):
     monkeypatch.setattr('xhs_assistant.topics.random.randint',lambda low,high:low if low==high else next(draws))
     sampling=MaterialSampling(p);result=sampling.create(t,product,'boost',None,3,topic_quantity=(3,5))
     assert [len(parse_topics(Copywriting(lib).get(t,k)['current']['topics'])) for k in result['keys']]==[3,5,4]
+    assert all(f'第 {i} 篇：{n} 个话题' in ' '.join(result['hints']) for i,n in enumerate((3,5,4),1))
+    monkeypatch.setattr('xhs_assistant.topics.random.randint',lambda low,high:4)
+    same=sampling.create(t,product,'boost',None,2,topic_quantity=(3,5))
+    assert all(f'第 {i} 篇：4 个话题' in ' '.join(same['hints']) for i in (1,2))
+    monkeypatch.setattr('xhs_assistant.topics.random.randint',lambda low,high:low)
     assert svc.quantity_range(t)==(3,5)
     key=result['keys'][0];candidate=sampling.candidate(t,key,'topics',(8,8))
     sampling.adopt(t,key,candidate)

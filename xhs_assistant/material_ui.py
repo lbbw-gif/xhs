@@ -1,11 +1,46 @@
 """Read-only candidate comparison: never a second editing workspace."""
-from PySide6.QtCore import Qt
+from math import ceil
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPlainTextEdit,
                               QScrollArea, QWidget)
 from .library_ui import Gallery, button
 from .material_sampling import MaterialSampling, LABELS, KINDS
 from .topics import Topics
 from .topic_ui import TopicRange
+
+
+class ComparisonGallery(Gallery):
+    """Full-image thumbnails that use the available comparison pane."""
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(180,220)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setResizeMode(self.ResizeMode.Adjust)
+        self.setMovement(self.Movement.Static)
+        self.setSpacing(6)
+
+    def set_images(self, paths):
+        super().set_images(paths)
+        for i in range(self.count()):
+            item=self.item(i)
+            item.setIcon(QIcon(item.data(Qt.UserRole)))
+            item.setText(f'第 {i+1} 张')
+        self.fit_grid()
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        self.fit_grid()
+
+    def fit_grid(self):
+        width=max(150,self.viewport().width()-16)
+        columns=max(1,width//220)
+        cell=width//columns-12
+        rows=max(1,ceil(self.count()/columns))
+        height=max(180,min(330,(self.viewport().height()-16)//rows-12))
+        self.setGridSize(QSize(cell,height))
+        self.setIconSize(QSize(max(100,cell-20),height-36))
 
 
 class MaterialDialog(QDialog):
@@ -22,21 +57,28 @@ class MaterialDialog(QDialog):
         label=QLabel('话题数量');controls.addWidget(label);controls.addWidget(self.quantity)
         label.setVisible('topics' in KINDS[kind]);self.quantity.setVisible('topics' in KINDS[kind])
         self.reroll=button('再换一次',self.roll,controls);controls.addStretch()
-        scroll=QScrollArea();scroll.setWidgetResizable(True);layout.addWidget(scroll,1)
-        content=QWidget();columns=QHBoxLayout(content);scroll.setWidget(content)
+        images_only=kind=='images'
+        content=QWidget();columns=QHBoxLayout(content)
+        if images_only:
+            layout.addWidget(content,1)
+            columns.setContentsMargins(0,8,0,8);columns.setSpacing(16)
+        else:
+            scroll=QScrollArea();scroll.setWidgetResizable(True);layout.addWidget(scroll,1);scroll.setWidget(content)
         self.columns=[]
-        for title in ('当前内容','候选内容'):
+        for title in (('当前图片','候选图片') if images_only else ('当前内容','候选内容')):
             pane=QWidget();col=QVBoxLayout(pane);columns.addWidget(pane,1);col.addWidget(QLabel(title))
             editors={}
             for field in KINDS[kind]:
-                col.addWidget(QLabel({'title':'标题','body':'正文','images':'图片','topics':'话题'}[field]))
-                editor=Gallery() if field=='images' else QPlainTextEdit()
-                if field=='images':editor.setMinimumHeight(145);editor.setMaximumHeight(190)
+                col.addWidget(QLabel('完整显示 · 双击放大' if images_only else {'title':'标题','body':'正文','images':'图片','topics':'话题'}[field]))
+                editor=(ComparisonGallery() if images_only else Gallery()) if field=='images' else QPlainTextEdit()
+                if field=='images' and not images_only:editor.setMinimumHeight(145);editor.setMaximumHeight(190)
+                elif field=='images':pass
                 else:
                     editor.setReadOnly(True);editor.setMinimumHeight(60 if field!='body' else 130)
                     if field!='body':editor.setMaximumHeight(85)
-                col.addWidget(editor,1 if field=='body' else 0);editors[field]=editor
-            col.addStretch();self.columns.append(editors)
+                col.addWidget(editor,1 if field=='body' or images_only else 0);editors[field]=editor
+            if not images_only:col.addStretch()
+            self.columns.append(editors)
         self.hint=QLabel();self.hint.setWordWrap(True);self.hint.setTextFormat(Qt.PlainText);layout.addWidget(self.hint)
         actions=QHBoxLayout();layout.addLayout(actions);actions.addStretch()
         self.adopt_button=button('采用到当前笔记',self.adopt,actions);button('取消',self.reject,actions)

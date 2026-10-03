@@ -232,6 +232,8 @@ class LibraryWidget(QWidget):
         from .publish_workspace import PublishWorkspace
         fill=PublishWorkspace(self.production);self.publish_workspace=fill
         self.tabs.addTab(fill,'发布笔记')
+        from .publication_plans_ui import PublicationPlansWidget
+        self.plan_workspace=PublicationPlansWidget(self);self.tabs.addTab(self.plan_workspace,'发布计划')
         from .publication_history_ui import PublicationHistoryWidget
         self.publication_history=PublicationHistoryWidget(self);self.tabs.addTab(self.publication_history,'发布记录')
         account,av=page('选择当前赛道绑定的一个窗口并连接。每次只发布当前一篇，发布后记录笔记与商品对应关系。')
@@ -245,14 +247,17 @@ class LibraryWidget(QWidget):
         self.tabs.addTab(account,'窗口连接')
         general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
         self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);gv.addWidget(self.shop_name)
-        button('修改店铺名称',self.rename_shop,gv);gv.addStretch();self.tabs.addTab(general,'通用设置')
+        button('修改店铺名称',self.rename_shop,gv)
+        from .input_timing_ui import InputTimingWidget
+        self.input_timing=InputTimingWidget(self);gv.addWidget(self.input_timing)
+        gv.addStretch();self.tabs.addTab(general,'通用设置')
         ai,ai_v=page('配置文案改写与本地图片处理。AI 配置中的“测试连接”会请求真实模型服务。')
         button('文案改写配置',self.production.copy.settings,ai_v)
         button('图片处理配置',self.production.processing.settings_dialog,ai_v);ai_v.addStretch()
         self.tabs.addTab(ai,'AI 与图片处理配置')
         self.navigation=WorkspaceNavigation(self,{
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
-            '任务编排':self.production,'发布笔记':fill,'发布记录':self.publication_history,
+            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,
             '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
         layout.addWidget(self.navigation,1)
@@ -396,6 +401,11 @@ class LibraryWidget(QWidget):
             self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
     def refresh(self,*args):
+        if hasattr(self,'plan_workspace') and self.plan_workspace.context != self.plan_workspace.current_context():
+            if not self.plan_workspace.can_leave():
+                with QSignalBlocker(self.tracks):self.tracks.setCurrentIndex(self.tracks.findData(self.plan_workspace.context[1]))
+                return
+            self.plan_workspace.context_changed()
         if not self.production.flush_copy():
             with QSignalBlocker(self.tracks): self.tracks.setCurrentIndex(self.tracks.findData(self.production.copy.track))
             return
@@ -655,6 +665,10 @@ class LibraryWidget(QWidget):
         path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
         if path:self.use_directory(path)
     def use_directory(self,path):
+        if getattr(self.runtime,'publication_simulation',False):
+            self.status.setText('隔离验收期间不能切换到其他资料目录。'); return
+        if self.future is not None:return
+        if not self.plan_workspace.can_leave():return
         if self.production.browser.running:
             self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if self.production.processing.running:
@@ -679,6 +693,7 @@ class LibraryWidget(QWidget):
             self.production.processing.release_engine()
             self.production.skill_workspace.suspend()
             old=self.runtime;self.runtime=new;self.service=Library(new)
+            self.plan_workspace.context_changed()
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
             from .copywriting import Copywriting
             from .production import Production
@@ -695,6 +710,7 @@ class LibraryWidget(QWidget):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
         self.busy(self.service.audit_assets,finish,operation='素材完整性检查')
     def close_service(self):
+        self.plan_workspace.shutdown()
         self.production.skill_workspace.shutdown()
         self.operation_log.shutdown()
         self.production.browser.shutdown()

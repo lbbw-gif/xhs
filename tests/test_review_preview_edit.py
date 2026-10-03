@@ -33,7 +33,8 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
     from PySide6.QtGui import QFont, QFontDatabase
     QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc')
     APP.setFont(QFont('Microsoft YaHei', 10))
-    w, h, ui, track, _, _, _ = build_embedded(tmp_path)
+    # This test edits the completed note; remaining-task navigation has its own tests.
+    w, h, ui, track, _, _, _ = build_embedded(tmp_path, quantity=1)
     key = ui.copy.key; flow = ui.content_flow; preview = flow.review_preview
     try:
         fake = tmp_path/'fake.exe'; fake.write_bytes(b'fixture')
@@ -51,7 +52,7 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '成稿已确认'
         preview.gallery.setCurrentRow(1)
         preview.image_actions[2].click(); settle(h)
-        assert [s['id'] for s in ui.active_slots()] == ids[::-1]
+        assert [s['id'] for s in ui.active_slots()] == ids[::-1], (flow.message.text(),preview.gallery.currentRow(),preview.image_actions[2].isEnabled(),ui.copy.fill_locked,ui.processing.running)
         assert preview.gallery.currentRow() == 0 and not flow.state['review']
         assert ui.task_filter.currentData() == '制作中' and ui.copy.key == key
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '待核对成稿'

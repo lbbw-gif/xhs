@@ -232,11 +232,13 @@ def test_full_cleanup_notes_versions_assets_and_track(lib,tmp_path):
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 
-def test_track_browser_binding_shared_persistent_and_deleted_with_track(lib):
+def test_track_browser_binding_exclusive_persistent_and_deleted_with_track(lib):
     first=lib.save_track('第一');second=lib.save_track('第二')
-    lib.bind_track_browser(first,7);lib.bind_track_browser(second,7)
-    assert lib.track_browser_sequence(first)==lib.track_browser_sequence(second)==7
-    assert {r['browser_sequence'] for r in lib.track_overview()}=={'7'}
+    lib.bind_track_browser(first,7)
+    with pytest.raises(ValueError,match='其他赛道'):lib.bind_track_browser(second,7)
+    lib.bind_track_browser(second,8)
+    assert lib.track_browser_sequence(first)==7 and lib.track_browser_sequence(second)==8
+    assert {r['browser_sequence'] for r in lib.track_overview()}=={'7','8'}
     for value in (0,-1,True,'7',2147483648):
         with pytest.raises(ValueError):lib.bind_track_browser(first,value)
     lib.bind_track_browser(first,None)

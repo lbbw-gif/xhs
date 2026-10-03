@@ -44,6 +44,9 @@ class Publication(BrowserFill):
             c.execute('UPDATE publication_records SET state=?,evidence=? WHERE id=?',(decision,encode(evidence),record_id))
             if decision=='succeeded':c.execute('DELETE FROM publication_queue WHERE draft_id=?',(key,))
             self.log(c,key,'人工核实：'+('已发布' if decision=='succeeded' else '确认未发布'),basis)
+            from .publication_plans import _settle
+            for (plan_id,) in c.execute('SELECT plan_id FROM publication_plan_items WHERE attempt_id=?',(record_id,)).fetchall():
+                _settle(c,plan_id,keep_running=True)
         self.db.submit(write).result()
 
     def prepare(self, track, key, account):
@@ -77,19 +80,21 @@ class Publication(BrowserFill):
         self.db.submit(intent).result()
         # Once a click is attempted, a transport exception cannot prove no submission.
         # Do not run fill checkpoints: the durable uncertain record intentionally blocks new fills.
+        failure_scope='item'
         try:
             if stop.is_set():
                 result = PublicationResult('failed', message='提交前已停止，未点击发布。')
             else:
                 page.submit()
                 result = page.wait_result()
-        except Exception:
+        except Exception as exc:
+            failure_scope=getattr(exc,'failure_scope','system')
             result = PublicationResult('uncertain', message='提交后未取得明确结果，请核实；未自动重试。')
         if not isinstance(result, PublicationResult) or result.state not in ('succeeded', 'failed', 'uncertain'):
             result = PublicationResult('uncertain', message='发布回执无法识别，请核实；未自动重试。')
         if result.state == 'succeeded' and not result.note_id.strip():
             result = PublicationResult('uncertain', message='缺少可核对的笔记标识，请核实。')
-        evidence = dict(phase='receipt', state=result.state, note_id=result.note_id, url=result.url,
+        evidence = dict(phase='receipt', state=result.state, note_id=result.note_id, url=result.url,failure_scope=failure_scope,
                         message=safe_text(result.message), simulation=bool(snapshot['account'].get('simulation')))
         def finish(c):
             c.execute('BEGIN IMMEDIATE')

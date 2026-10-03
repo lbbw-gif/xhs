@@ -100,6 +100,12 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
             zoom_patch.setattr(QDialog, 'exec', inspect_zoom)
             preview.enlarge()
         flow.primary.click();settle(h)
+        assert ui.task_filter.currentData()=='制作中' and ui.copy.key==keys[1]
+        assert ui.tasks.count()==1
+        # Inspect the completed note explicitly; automatic navigation continues B.
+        ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
+        from PySide6.QtCore import Qt
+        ui.tasks.setCurrentRow(next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id']==keys[0]));settle(h)
         assert all(flow.state[k] for k in ('copy','images','clean','review','queued'))
         assert not h.service.query('SELECT * FROM publication_records')
         w.grab().save(str(tmp_path/'review.png'))
@@ -239,10 +245,11 @@ def test_schema14_upgrade_adds_confirmation_table_and_preserves_content(tmp_path
     again=Runtime(root)
     try:
         library=Library(again)
-        assert library.query('PRAGMA user_version')[0]['user_version']==16
+        from xhs_assistant.storage import SCHEMA_VERSION
+        assert library.query('PRAGMA user_version')[0]['user_version']==SCHEMA_VERSION
         assert Copywriting(library).get(track,key)['current']['title']=='旧标题'
         assert library.query('SELECT * FROM content_confirmations')==[]
-        assert list((root/'backups').glob('before-v16-*.sqlite3'))
+        assert list((root/'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'))
     finally:again.close()
 
 

@@ -68,23 +68,30 @@ class BrowserFill:
         return files
 
     def prepare(self, track, key, account):
+        def work(c):
+            c.execute('BEGIN IMMEDIATE')
+            return self._prepare(c, track, key, account)
+        return self.db.submit(work).result()
+
+    def _prepare(self, c, track, key, account, *, plan_item_id=None):
         BitBrowser(account['base_url'])
         if not account.get('profile_id') or (account.get('identity_mode') != 'window' and not account.get('account_id')):
             raise FillError('请先连接并保存发布账号。')
-        def work(c):
-            c.execute('BEGIN IMMEDIATE')
-            if c.execute("SELECT 1 FROM browser_fill_attempts WHERE state='running'").fetchone():
-                raise FillError('已有一篇正在填写，请等待结束。')
-            snapshot = self._current(c, track, key)
-            from .integrations.xhs_page import validate_content
-            validate_content(snapshot)
-            self.files(snapshot)
-            snapshot['account'] = dict(account)
-            identity = uuid4().hex
-            c.execute('INSERT INTO browser_fill_attempts VALUES (?,?,?,?,?,?,?,?,?)',
-                      (identity, key, encode(snapshot), 'running', '准备检查', '【本地模拟】' if account.get('simulation') else '', '{}', now(), now()))
-            return {'id': identity, 'snapshot': snapshot}
-        return self.db.submit(work).result()
+        from .publication_plans import assert_execution_allowed
+        assert_execution_allowed(c, key, account, plan_item_id)
+        if c.execute("SELECT 1 FROM browser_fill_attempts WHERE state='running'").fetchone():
+            raise FillError('已有一篇正在填写，请等待结束。')
+        if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state='succeeded'", (key,)).fetchone():
+            raise FillError('此任务已经发布，不重复提交。')
+        snapshot = self._current(c, track, key)
+        from .integrations.xhs_page import validate_content
+        validate_content(snapshot)
+        self.files(snapshot)
+        snapshot['account'] = dict(account)
+        identity = uuid4().hex
+        c.execute('INSERT INTO browser_fill_attempts VALUES (?,?,?,?,?,?,?,?,?)',
+                  (identity, key, encode(snapshot), 'running', '准备检查', '【本地模拟】' if account.get('simulation') else '', '{}', now(), now()))
+        return {'id': identity, 'snapshot': snapshot}
 
     def unchanged(self, snapshot):
         def check(c):
@@ -139,7 +146,10 @@ class BrowserFill:
             message = str(exc) if isinstance(exc, FillError) else '浏览器操作未完成，请检查连接及页面已有内容；未自动重试。'
             state = 'stale' if changed else ('interrupted' if stop.is_set() else 'failed')
             update(state, stage, message,
-                        {'product_search': getattr(page, 'product_diagnostics', [])})
+                        {'product_search': getattr(page, 'product_diagnostics', []),
+                         'failure_scope':getattr(exc,'failure_scope',
+                             'item' if changed else 'window' if isinstance(exc,FillError) and stage in ('连接窗口','检查页面')
+                             else 'item' if isinstance(exc,FillError) else 'system')})
             return message
 
     def complete(self, page, attempt, checkpoint, update, stop):

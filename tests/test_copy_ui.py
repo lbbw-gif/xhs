@@ -32,10 +32,12 @@ def wait_ai(dialog):
 def test_autosave_switch_close_reopen_preserves_all_fields(tmp_path):
     window, host, dialog, keys = build(tmp_path)
     try:
+        assert dialog.save_button.isHidden()
         dialog.editors['body'].setPlainText('最新正文✨')
         end = time.monotonic()+3
         while dialog.dirty and time.monotonic() < end: APP.processEvents(); time.sleep(.02)
         assert not dialog.dirty and '已保存' in dialog.save_status.text()
+        assert dialog.save_button.isHidden()
         dialog.editors['title'].setPlainText('切换前的标题')
         dialog.tasks.setCurrentIndex(1)
         assert dialog.key == keys[1] and dialog.editors['title'].toPlainText() != '切换前的标题'
@@ -91,6 +93,13 @@ def test_save_failure_keeps_edits_and_blocks_switch_and_close(tmp_path, monkeypa
         assert dialog.key == keys[0] and dialog.tasks.currentData() == keys[0]
         dialog.reject(); assert dialog.isVisible() and '保存失败' in dialog.save_status.text()
         assert dialog.editors['body'].toPlainText() == '不能丢失的输入'
+        assert dialog.save_button.isVisible() and dialog.save_button.text()=='重试保存'
+        dialog.save_button.click()
+        assert dialog.dirty and dialog.save_button.isVisible()
+        monkeypatch.setattr(dialog.service, 'save', save)
+        dialog.save_button.click()
+        assert not dialog.dirty and dialog.save_button.isHidden()
+        assert dialog.service.get(dialog.track,keys[0])['current']['body']=='不能丢失的输入'
     finally:
         monkeypatch.setattr(dialog.service, 'save', save)
         dialog.reject(); window.close(); host.close_service()
@@ -168,10 +177,10 @@ def test_prompt_only_save_preserves_existing_connection_parameters(tmp_path):
     assert fresh['json_mode'] is False and fresh['temperature'] is None
 
 
-def build_embedded(tmp_path):
+def build_embedded(tmp_path, quantity=2):
     window = MainWindow(Runtime(tmp_path/'data')); host = window.library
     track, other, product, photos = seed(host, tmp_path)
-    keys = Production(host.service).create_plan(Production(host.service).preview(track, product, 'spread', 5, 2))
+    keys = Production(host.service).create_plan(Production(host.service).preview(track, product, 'spread', 5, quantity))
     host.production.reload(); settle(host)
     window.show(); host.tabs.setCurrentWidget(host.production); APP.processEvents()
     return window, host, host.production, track, other, product, keys

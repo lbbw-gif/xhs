@@ -18,7 +18,7 @@ def test_direct_create_clears_filters_and_selects_first(tmp_path):
         assert p.copy.key==keys[0]['id'] and p.tasks.count()==3
         assert not h.search.text() and p.task_filter.currentData()=='制作中'
         assert not p.queue_only.isChecked()
-        assert '话题库为空' in p.queue_hint.text()
+        assert p.queue_hint.text()=='已创建 3 篇笔记。'
         assert len(p.resample_button.menu().actions())==6
         assert p.copy.random_button.isHidden() and p.copy.random_topics_button.isHidden()
         assert p.copy.generate_button.text()=='AI 改写所选字段'

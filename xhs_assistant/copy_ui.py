@@ -146,6 +146,7 @@ class CopyWorkbench(QDialog):
         if embedded:
             self.setWindowFlags(Qt.Widget); self.setMinimumSize(0, 0)
         self.random_candidate = None
+        self.candidate_job_id=None;self.candidate_loading=False;self.candidate_pending=False
         self.fill_locked_key = None; self.candidate_adoptable = False
         self.library = library; self.track = track; self.service = Copywriting(library); self.production = Production(library)
         self.store = AISettings(library.root); self.preferences = self.service.preferences(track)
@@ -207,6 +208,7 @@ class CopyWorkbench(QDialog):
                 candidate = TopicEditor() if f == 'topics' else QPlainTextEdit(); candidate.setTabChangesFocus(True); candidate.setReadOnly(True); candidate.setMinimumHeight(32)
                 if f == 'title': candidate.setMaximumHeight(32)
                 self.candidate_editors[f] = candidate; self.text_grid.addWidget(candidate, row, 2)
+                candidate.textChanged.connect(self.candidate_changed)
                 self.text_grid.setRowStretch(row, 1 if f == 'body' else 0)
             else:
                 tv.addWidget(QLabel(LABELS[f])); tv.addWidget(editor, 1 if f == 'body' else 0)
@@ -230,7 +232,8 @@ class CopyWorkbench(QDialog):
         actions = QHBoxLayout(); tv.addLayout(actions)
         self.generate_button = button('AI 改写所选字段', self.generate, actions)
         self.adopt_button = button('采用所选结果', self.adopt_candidate if embedded else self.adopt, actions)
-        self.save_button = button('保存草稿', self.flush, actions)
+        self.save_button = button('重试保存', self.flush, actions)
+        self.save_button.hide()
         actions.addStretch()
         self.save_status = QLabel(); self.save_status.setWordWrap(True); layout.addWidget(self.save_status)
         self.ai_status = StatusHint(); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
@@ -259,6 +262,9 @@ class CopyWorkbench(QDialog):
         self.random_topics_button.setEnabled(not locked)
         self.topic_quantity.setEnabled(not locked)
         self.save_button.setEnabled(not locked)
+        if self.embedded:
+            for f,editor in self.candidate_editors.items():
+                editor.setReadOnly(locked or not self.candidate_job_id or not self.candidate_adoptable or f not in self.diff_values)
         self.generate_button.setEnabled(not locked and self.future is None)
         self.adopt_button.setEnabled(not locked and (self.candidate_adoptable if self.embedded else True))
         self.update_title_count()
@@ -278,8 +284,10 @@ class CopyWorkbench(QDialog):
 
     def flush(self):
         self.autosave.stop()
+        if not self.flush_candidate():return False
         if not self.key or not self.dirty: return True
         self.save_status.setText('正在保存…')
+        self.save_button.hide()
         try:
             revision = self.service.save(self.track, self.key, self.current['revision'], self.values())
             self.current.update(self.values()); self.current['revision'] = revision; self.dirty = False
@@ -289,7 +297,7 @@ class CopyWorkbench(QDialog):
         except Exception as exc:
             from .operation_log import OperationLog
             OperationLog(self.library.db).record('文案保存','保存失败',str(exc),self.key, '错误')
-            self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); return False
+            self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); self.save_button.show(); return False
 
     def switch_task(self, *args, loaded=None):
         key = self.tasks.currentData()
@@ -324,7 +332,7 @@ class CopyWorkbench(QDialog):
         from .content_progress import ContentProgress
         completed = self.embedded and ContentProgress(self.library).state(self.track, key)['copy']
         self.refresh_jobs(auto_show=not completed)
-        self.save_status.setText('已保存'); self.refresh_editability()
+        self.save_status.setText('已保存'); self.save_button.hide(); self.refresh_editability()
 
     def refresh_jobs(self, auto_show=True):
         old = self.jobs.currentData()
@@ -379,6 +387,7 @@ class CopyWorkbench(QDialog):
                 self.random_candidate = (key, revision, preview)
                 display_values={**preview['values']}
                 if preview.get('clean_body'):display_values['body']=clean_body(self.current['body'])
+                self.candidate_job_id=None
                 self.show_candidate(display_values, '随机参考', True)
                 self.ai_status.setText(hint); return
             dialog = CompareDialog(self, {}, self.values(), preview['values'], label, '随机参考', hint)
@@ -420,6 +429,7 @@ class CopyWorkbench(QDialog):
     def compare(self):
         if not self.flush(): return
         job = self.selected_job(); candidate = json.loads(job['result']) if job else {}
+        if job and job['state']=='succeeded':candidate=self.service.candidate_values(self.track,self.key,job['id'])
         source = {f: self.state['sources'][f][f] if self.state['sources'][f] else '' for f in FIELDS}
         dialog = CompareDialog(self, source, self.values(), candidate)
         if job:
@@ -465,6 +475,7 @@ class CopyWorkbench(QDialog):
         with QSignalBlocker(self.tasks): self.tasks.clear()
         with QSignalBlocker(self.jobs): self.jobs.clear()
         self.save_status.setText('选择任务继续编辑，或点击“新建笔记”。')
+        self.save_button.hide()
         if self.embedded: self.hide_candidate(); self.setEnabled(False)
 
     def toggle_candidate(self):
@@ -473,6 +484,8 @@ class CopyWorkbench(QDialog):
 
     def hide_candidate(self):
         if not self.embedded: return
+        if not self.flush_candidate():return
+        self.candidate_job_id=None
         self.diff_values = {}; self.diff_legend.hide()
         for f in FIELDS: paint_pair(self.editors[f], self.candidate_editors[f], False)
         self.random_candidate = None; self.candidate_title.hide()
@@ -483,6 +496,7 @@ class CopyWorkbench(QDialog):
         self.candidate_toggle.setText('查看候选')
 
     def show_candidate(self, values, title, adoptable):
+        self.candidate_loading=True
         self.diff_values = dict(values); self.diff_legend.show()
         self.candidate_title.setText(title); self.candidate_title.show()
         self.text_grid.setColumnStretch(2, 1)
@@ -493,6 +507,25 @@ class CopyWorkbench(QDialog):
         self.adopt_button.setText('采用'+'、'.join(LABELS[f] for f in FIELDS if f in values))
         self.candidate_adoptable = adoptable
         self.adopt_button.setEnabled(adoptable and not self.fill_locked)
+        self.candidate_loading=False
+        self.refresh_editability()
+
+    def candidate_changed(self):
+        if self.candidate_loading or not self.candidate_job_id:return
+        self.diff_values={f:self.candidate_editors[f].toPlainText() for f in self.diff_values}
+        self.paint_candidate_diff();self.candidate_pending=True
+        self.flush_candidate()
+
+    def flush_candidate(self):
+        if not self.candidate_pending:return True
+        try:
+            self.service.save_candidate(self.track,self.key,self.candidate_job_id,self.diff_values)
+            self.candidate_pending=False
+            if not self.dirty:self.save_button.hide()
+            self.ai_status.setText('候选修改已保存，采用后才更新当前文案。')
+            return True
+        except Exception as exc:
+            self.ai_status.setText('候选保存失败，修改仍保留：'+str(exc));self.save_button.show();return False
 
     def paint_candidate_diff(self):
         for f in FIELDS:
@@ -500,10 +533,15 @@ class CopyWorkbench(QDialog):
 
     def show_job_candidate(self, *args):
         if not self.embedded: return
+        if not self.flush_candidate():
+            with QSignalBlocker(self.jobs):self.jobs.setCurrentIndex(self.jobs.findData(self.candidate_job_id))
+            return
         self.random_candidate = None
         job = self.selected_job()
         if not job or job['state'] == 'running': self.hide_candidate(); return
-        self.show_candidate(json.loads(job['result']), 'AI 候选' if job['state'] == 'succeeded' else 'AI 未完成（不可采用）', job['state'] == 'succeeded')
+        self.candidate_job_id=job['id'] if job['state']=='succeeded' else None
+        values=self.service.candidate_values(self.track,self.key,job['id']) if self.candidate_job_id else json.loads(job['result'])
+        self.show_candidate(values, 'AI 候选 · 可直接编辑，修改自动保存' if self.candidate_job_id else 'AI 未完成（不可采用）', job['state'] == 'succeeded')
 
     def adopt_candidate(self):
         if self.fill_locked: return

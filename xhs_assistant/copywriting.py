@@ -174,6 +174,19 @@ class Copywriting:
                                          (encode(result), state, error, now(), job))).result()
         return job
 
+    def candidate_values(self, track, key, job_id):
+        self.library.require_track(track)
+        found=self.library.query("SELECT result FROM copy_jobs WHERE id=? AND draft_id=? AND state='succeeded' AND draft_id IN (SELECT id FROM drafts WHERE track_id=?)",(job_id,key,track))
+        if not found:raise ValueError('只有完整成功的本任务结果可以编辑。')
+        saved=self.db.get('copy_candidate:'+job_id)
+        return json.loads(saved or found[0]['result'])
+
+    def save_candidate(self, track, key, job_id, values):
+        original=self.candidate_values(track,key,job_id)
+        if set(values)!=set(original) or any(not isinstance(v,str) for v in values.values()):
+            raise ValueError('候选字段不匹配。')
+        self.db.set('copy_candidate:'+job_id,encode(values))
+
     def adopt_job(self, track, key, revision, job_id, force=False):
         def write(c):
             row = self.require(c, track, key)
@@ -181,7 +194,10 @@ class Copywriting:
             found = rows(c, "SELECT * FROM copy_jobs WHERE id=? AND draft_id=? AND state='succeeded'", (job_id, key))
             if not found: raise ValueError('只有完整成功的本任务结果可以采用。')
             job = found[0]; payload = json.loads(job['input']); values = json.loads(job['result'])
+            edited=c.execute('SELECT value FROM app_meta WHERE key=?',('copy_candidate:'+job_id,)).fetchone()
+            if edited:values=json.loads(edited[0])
             if set(values) != set(payload['fields']): raise ValueError('结果字段不完整。')
+            if any(not isinstance(v,str) or not v.strip() for v in values.values()):raise ValueError('候选内容不能为空，请补充后采用。')
             draft = rows(c, 'SELECT * FROM drafts WHERE id=?', (key,))[0]
             product = rows(c, 'SELECT * FROM products WHERE id=?', (draft['product_id'],))[0]
             stale = row['revision'] != payload['revision'] or draft['revision'] != payload['draft_revision'] or product != payload['product']

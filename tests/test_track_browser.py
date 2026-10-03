@@ -39,12 +39,12 @@ def test_binding_multi_migration_and_restore(tmp_path):
     runtime=Runtime(tmp_path/'data');lib=Library(runtime)
     try:
         assert lib.track_browser_sequences(a)==[4]
-        lib.bind_track_browsers(a,[4,1,3,1]);lib.bind_track_browsers(b,[1,4])
+        lib.bind_track_browsers(a,[4,1,3,1]);lib.bind_track_browsers(b,[5,6])
         assert lib.track_browser_sequences(a)==[1,3,4]
         with pytest.raises(ValueError):lib.bind_track_browsers(a,[2,0])
         assert lib.track_browser_sequences(a)==[1,3,4]
         backup=tmp_path/'backup.zip';lib.backup(backup);Library.restore(backup,tmp_path/'restored')
-        lib.delete_track(a);assert lib.track_browser_sequences(b)==[1,4]
+        lib.delete_track(a);assert lib.track_browser_sequences(b)==[5,6]
     finally:runtime.close()
     runtime=Runtime(tmp_path/'restored')
     try:assert Library(runtime).track_browser_sequences(a)==[1,3,4]
@@ -78,7 +78,7 @@ def test_ui_selection_and_stale_connection(tmp_path,monkeypatch):
     monkeypatch.setattr(TrackBrowserAdapter,'bind',bind)
     try:
         settle(h);a=h.service.save_track('A');b=h.service.save_track('B')
-        h.service.bind_track_browsers(a,[1,2,3,4]);h.service.bind_track_browsers(b,[1])
+        h.service.bind_track_browsers(a,[1,2,3,4]);h.service.bind_track_browsers(b,[5])
         h.refresh_all(a);settle(h);h.navigate('账号连接')
         assert calls==[] and not h.account_connect.isEnabled()
         h.browser_choice.setCurrentIndex(h.browser_choice.findData(1))
@@ -88,13 +88,13 @@ def test_ui_selection_and_stale_connection(tmp_path,monkeypatch):
         gate.set();poll(p)
         assert p.bound_account is None
         h.account_connect.click();poll(p)
-        assert p.bound_account['sequence']==1
-        h.service.bind_track_browsers(b,[1,4]);p.notify_workspace()
+        assert p.bound_account['sequence']==5
+        h.service.bind_track_browsers(b,[5,8]);p.notify_workspace()
         assert p.bound_account is None and not p.start.isEnabled()
-        h.browser_choice.setCurrentIndex(h.browser_choice.findData(4))
+        h.browser_choice.setCurrentIndex(h.browser_choice.findData(8))
         h.account_connect.click();poll(p)
-        assert p.bound_account['sequence']==4
-        h.browser_choice.setCurrentIndex(h.browser_choice.findData(1))
+        assert p.bound_account['sequence']==8
+        h.browser_choice.setCurrentIndex(h.browser_choice.findData(5))
         assert p.bound_account is None and not p.start.isEnabled()
-        assert calls==[1,1,4]
+        assert calls==[1,5,8]
     finally:gate.set();poll(p);settle(h);w.close();h.close_service()

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 GROUPS = {
     '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道'),
     '内容制作': ('任务编排',),
-    '发布工作台': ('发布笔记', '发布记录', '窗口连接', '执行日志'),
+    '发布工作台': ('发布计划', '发布笔记', '发布记录', '窗口连接', '执行日志'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
 }
 
@@ -67,6 +67,9 @@ class WorkspaceNavigation(QWidget):
             self.restore_selection()
             return False
         if name != self.current and self.current and not self.host.production.flush_copy():
+            self.restore_selection()
+            return False
+        if name != self.current and self.current == '发布计划' and not self.host.plan_workspace.can_leave():
             self.restore_selection()
             return False
         group = next(g for g, names in GROUPS.items() if name in names)

@@ -114,6 +114,12 @@ class XhsPage:
 
     def set_checkpoint(self, callback): self.checkpoint = callback
 
+    def composition_writer(self):
+        from ..pinyin_input import CompositionWriter
+        writer=CompositionWriter(self.page,self.guard)
+        if hasattr(self,'input_cpm'):writer.chars_per_minute=self.input_cpm
+        return writer
+
     def click(self, target, stage='定位页面控件', before_click=lambda: None):
         move_click(self.page, target, lambda: self.guard(stage), before_click)
 
@@ -166,7 +172,7 @@ class XhsPage:
         from ..pinyin_input import CompositionWriter, dictionary
         names = topic_names(copy['topics'])
         for value in (copy['title'], copy['body'], *names): dictionary().plan(value)
-        writer = CompositionWriter(p, self.guard)
+        writer = self.composition_writer()
         try:
             writer.write(p.get_by_placeholder('填写标题会有更多赞哦'), copy['title'], '拼音填写标题')
             self.guard('核对标题')
@@ -208,7 +214,7 @@ class XhsPage:
             raise FillError('核对期间文案已变化，未继续。')
         from ..pinyin_input import CompositionWriter, dictionary
         for name in names[count:]: dictionary().plan(name)
-        writer = CompositionWriter(self.page, self.guard)
+        writer = self.composition_writer()
         try: self._fill_topics(self.page.locator(EDITOR), names, writer, start_index=count)
         finally: writer.close()
 

@@ -24,8 +24,11 @@ class TopicRange(QWidget):
         self.minimum.setMinimumHeight(32);self.maximum.setMinimumHeight(32)
         self.minimum.setAccessibleName('最少话题数量');self.maximum.setAccessibleName('最多话题数量')
         for label,control in [('最少',self.minimum),('最多',self.maximum)]:
-            text=QLabel(label);text.setBuddy(control);row.addWidget(text);row.addWidget(control)
+            group=QHBoxLayout();group.setSpacing(6)
+            text=QLabel(label);text.setBuddy(control);group.addWidget(text);group.addWidget(control)
+            row.addLayout(group)
             control.valueChanged.connect(lambda _:self.valueChanged.emit())
+        row.setSpacing(20);row.addStretch()
         self.setValue((3,5))
         self.error=QLabel();self.error.setWordWrap(True);self.error.hide();layout.addWidget(self.error)
         self.valueChanged.connect(self.validate)

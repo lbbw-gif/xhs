@@ -325,7 +325,10 @@ class ProductionWidget(QWidget):
     def remove_from_queue(self):
         if not self.flush_copy(): return
         from .publication_plan import PublicationPlan
-        PublicationPlan(self.host.service).remove(self.host.current_track(), [r['id'] for r in self.checked_tasks()])
+        try:
+            PublicationPlan(self.host.service).remove(self.host.current_track(), [r['id'] for r in self.checked_tasks()])
+        except ValueError as exc:
+            self.queue_hint.setText(str(exc)); return
         self.refresh_review_states(); self.filter_product(); self.queue_hint.success('已移出清单')
 
     def checked_tasks(self):
@@ -385,7 +388,7 @@ class ProductionWidget(QWidget):
             if record['id'] == key:
                 record['copy_title'] = title; self.tasks.update_record(i, record)
 
-    def refresh_review_states(self):
+    def refresh_review_states(self, *, follow_current=True):
         track = self.host.current_track()
         if not track: return
         updated = {r['id']: r for r in self.service.list_drafts(track)}
@@ -399,7 +402,7 @@ class ProductionWidget(QWidget):
             self.stats[product] = self.service.statistics(track, product)
         self.render_summary()
         if hasattr(self, "content_flow"): self.content_flow.refresh()
-        self.sync_task_categories()
+        if follow_current:self.sync_task_categories()
 
     def matches_task_filter(self, record):
         mode = self.task_filter.currentData()

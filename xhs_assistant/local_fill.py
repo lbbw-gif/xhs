@@ -77,3 +77,17 @@ class LocalPublicationAdapter(LocalFillAdapter):
 
     def preview(self):
         return super().preview().replace('本地模拟结果 · 未发布','本地模拟发布流程 · 未连接平台')
+
+
+class LocalPlanAdapter(LocalPublicationAdapter):
+    """Explicit plan UI test injection; accepts only its synthetic window identity."""
+    def __init__(self,stop,sequence,scenario='normal'):
+        super().__init__(stop,scenario,delay=0)
+        self.expected_account=dict(base_url='http://127.0.0.1:54345', sequence=sequence,
+            profile_id=f'publication-simulation-{sequence}', identity_mode='window', simulation=True)
+
+    @contextmanager
+    def connect(self,account):
+        if account!=self.expected_account:
+            raise FillError('计划模拟器拒绝非合成窗口身份。')
+        yield self

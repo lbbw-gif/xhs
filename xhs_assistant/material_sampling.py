@@ -80,13 +80,15 @@ class MaterialSampling:
             number = Topics(self.library).quantity_range(track) if topic_quantity is None else Topics.bounds(topic_quantity)
             payload['topic_quantity'] = number
             entries = []; hints = []
-            for _ in range(quantity):
+            for index in range(quantity):
                 candidate = self.sample(track, material_mode, number, creating=True)
                 values = candidate['values']; sources = candidate['sources']
                 entries.append(dict(source_version_id=sources['images'], images=values['images'],
                                     values={f: values[f] for f in ('title','body','topics')},
                                     sources={f: sources[f] for f in ('title','body','topics')}))
-                hints.extend(candidate['hints'])
+                actual=len(parse_topics(values.get('topics','')))
+                hints.append(f'第 {index+1} 篇：{actual} 个话题（独立抽中 {candidate["quantity"]} 个）。')
+                hints.extend(h for h in candidate['hints'] if not h.startswith('本次抽取 '))
             payload['entries'] = entries
             return dict(keys=self.production.create_plan(payload), hints=list(dict.fromkeys(hints)))
 

@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 import hashlib
 import unicodedata
+import time
 
 from PySide6.QtCore import QTextBoundaryFinder
 from .browser_fill import FillError
@@ -140,14 +141,26 @@ class CompositionWriter:
 
         try:
             for item in plan:
+                rate=getattr(self,'chars_per_minute',None)
+                step_ms=(60000*len(list(graphemes(item.text)))/rate/(len(item.pinyin)+1)) if rate else self.delay_ms
+                started=time.monotonic()
+                def pause():
+                    if not rate:
+                        self.page.wait_for_timeout(step_ms);return
+                    deadline=started+step_ms/1000
+                    while (remaining:=deadline-time.monotonic())>0:
+                        guard()
+                        self.page.wait_for_timeout(min(remaining*1000,100))
                 guard()
                 if item.pinyin:
                     for length in range(1, len(item.pinyin) + 1):
+                        started=time.monotonic()
                         guard()
                         self.cdp.send('Input.imeSetComposition', dict(text=item.pinyin[:length],
                                       selectionStart=length, selectionEnd=length))
                         active = True; capture()
-                        self.page.wait_for_timeout(self.delay_ms)
+                        pause()
+                    started=time.monotonic()
                     guard()
                     self.cdp.send('Input.insertText', {'text': self.engine.choose(item.pinyin, item.text)})
                     active = False
@@ -165,7 +178,7 @@ class CompositionWriter:
                     # A whole grapheme: ZWJ emoji, skin tones, flags, combining marks stay intact.
                     self.cdp.send('Input.insertText', {'text': item.text})
                 capture()
-                self.page.wait_for_timeout(self.delay_ms)
+                pause()
             guard()
             return expected
         except Exception:

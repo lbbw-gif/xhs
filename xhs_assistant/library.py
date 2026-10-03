@@ -51,6 +51,8 @@ class Library:
             c.execute('BEGIN IMMEDIATE')
             if not c.execute('SELECT 1 FROM tracks WHERE id=?',(track,)).fetchone():
                 raise ValueError('赛道不存在，请刷新后重试。')
+            if c.execute('SELECT 1 FROM publication_plans WHERE track_id=?',(track,)).fetchone():
+                raise ValueError('赛道有发布计划或历史记录，不能删除。')
             counts=[(label,c.execute(f'SELECT count(*) FROM {table} WHERE track_id=?',(track,)).fetchone()[0])
                     for table,label in (('products','商品'),('notes','对标笔记'),('drafts','任务'))]
             if any(count for _,count in counts):
@@ -75,12 +77,26 @@ class Library:
         def save(c):
             c.execute('BEGIN IMMEDIATE')
             if not c.execute('SELECT 1 FROM tracks WHERE id=?',(track,)).fetchone():raise ValueError('赛道不存在。')
+            previous={r[0] for r in c.execute('SELECT sequence FROM track_browser_bindings WHERE track_id=?',(track,))}
+            if previous == set(sequences):
+                return
+            for sequence in set(sequences)-previous:
+                if c.execute('SELECT 1 FROM track_browser_bindings WHERE sequence=? AND track_id!=?',(sequence,track)).fetchone():
+                    raise ValueError('窗口已属于其他赛道，请先解除原归属。')
+            if c.execute("SELECT 1 FROM publication_plans WHERE track_id=? AND started=1 AND state NOT IN ('completed','cancelled')",(track,)).fetchone():
+                raise ValueError('该赛道有已开始的发布计划，请结束后修改窗口归属。')
             c.execute('DELETE FROM track_browser_bindings WHERE track_id=?',(track,))
             c.executemany('INSERT INTO track_browser_bindings VALUES (?,?)',[(track,v) for v in sequences])
         self.db.submit(save).result()
 
     def track_browser_sequences(self, track):
         return [r['sequence'] for r in self.query('SELECT sequence FROM track_browser_bindings WHERE track_id=? ORDER BY sequence',(track,))]
+
+    def track_browser_conflicts(self):
+        return self.query('''SELECT b.sequence,b.track_id,t.name FROM track_browser_bindings b
+            JOIN tracks t ON t.id=b.track_id WHERE b.sequence IN
+            (SELECT sequence FROM track_browser_bindings GROUP BY sequence HAVING count(*)>1)
+            ORDER BY b.sequence,t.name''')
 
     def track_browser_sequence(self, track):
         found=self.query('SELECT sequence FROM track_browser_bindings WHERE track_id=?',(track,))
@@ -345,6 +361,8 @@ class Library:
             temporary=destination.with_name(destination.name+'.'+uuid4().hex+'.tmp')
             try:
                 def snapshot(c):
+                    from .publication_plans import validate_integrity
+                    validate_integrity(c)
                     with closing(sqlite3.connect(database)) as target: c.backup(target)
                 self.db.submit(snapshot).result()
                 files.insert(0,('xhs.sqlite3',database))
@@ -397,6 +415,9 @@ class Library:
                         raise ValueError('备份数据库身份或版本不符。')
                     if c.execute('PRAGMA quick_check').fetchone()[0]!='ok' or c.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('备份数据库检查失败。')
                     asset_ids=set()
+                    if manifest['schema'] >= 17:
+                        from .publication_plans import validate_integrity
+                        validate_integrity(c)
                     if manifest['schema'] >= 14:
                         for key,request_sha in c.execute('SELECT id,request_sha FROM skill_batches'):
                             if files.get('skill-jobs/'+key+'/request.json')!=request_sha:
@@ -423,9 +444,27 @@ class Library:
                             sources=json.loads(raw)
                             if not isinstance(sources,dict) or set(sources)!={'title','body','topics'}:
                                 raise ValueError('备份文案来源记录格式不符。')
-                            for version in sources.values():
-                                if version is not None and not c.execute('''SELECT 1 FROM note_versions v JOIN notes n ON n.id=v.note_id
-                                    JOIN drafts d ON d.track_id=n.track_id WHERE d.id=? AND v.id=?''',(draft_id,version)).fetchone():
+                            for field, version in sources.items():
+                                if isinstance(version, dict):
+                                    # Topic pool and manual-topic provenance are snapshots, not note version IDs.
+                                    manual = version == {'manual': True}
+                                    sampled = (set(version) == {'items', 'requested', 'available'}
+                                               and type(version['requested']) is int
+                                               and type(version['available']) is int
+                                               and isinstance(version['items'], list)
+                                               and bool(version['items'])
+                                               and all(isinstance(item, dict)
+                                                       and set(item) == {'id', 'name', 'versions'}
+                                                       and isinstance(item['id'], str)
+                                                       and isinstance(item['name'], str)
+                                                       and isinstance(item['versions'], list)
+                                                       and all(isinstance(key, str) for key in item['versions'])
+                                                       for item in version['items']))
+                                    if field != 'topics' or not (manual or sampled):
+                                        raise ValueError('备份文案来源格式不符。')
+                                    continue
+                                if version is not None and (not isinstance(version, str) or not c.execute('''SELECT 1 FROM note_versions v JOIN notes n ON n.id=v.note_id
+                                    JOIN drafts d ON d.track_id=n.track_id WHERE d.id=? AND v.id=?''',(draft_id,version)).fetchone()):
                                     raise ValueError('备份文案来源与任务赛道不符。')
                     if manifest['schema'] >= 6:
                         from .review import Review

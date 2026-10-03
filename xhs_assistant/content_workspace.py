@@ -336,11 +336,24 @@ class ContentWorkspace:
         from .review import Review
         from .publication_plan import PublicationPlan
         revision = ui.copy.current['revision']; product = dict(ui.detail['product'])
+        continue_making = ui.task_filter.currentData() == '制作中'
         def work():
             Review(ui.host.service).finish(draft['track_id'], draft['id'], draft['revision'], revision, product)
             PublicationPlan(ui.host.service).add(draft['track_id'], [draft['id']])
         def ready(_):
-            ui.refresh_review_states(); self.refresh(); self.message.setText('本篇成稿已确认并加入本次清单，尚未发布。')
+            ui.refresh_review_states(follow_current=not continue_making)
+            if continue_making:
+                remaining=any(r['product_id']==draft['product_id'] and r.get('task_category')=='制作中' for r in ui.records)
+                if not remaining:
+                    # Follow the completed note without clearing its preview/editor.
+                    ui.sync_task_categories()
+                else:
+                    ui.filter_product()
+                if remaining and not ui.tasks.count():
+                    with QSignalBlocker(ui.host.search), QSignalBlocker(ui.queue_only):
+                        ui.host.search.clear();ui.queue_only.setChecked(False)
+                    ui.filter_product()
+            self.refresh(); self.message.setText('本篇成稿已确认并加入本次清单，尚未发布。')
         ui.host.busy(work, ready, lambda exc: self.message.setText('未完成确认：'+str(exc)), controls=ui.local_controls()+[ui.copy,self.primary])
 
     def copy_history(self):

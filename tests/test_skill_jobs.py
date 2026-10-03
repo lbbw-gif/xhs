@@ -166,8 +166,9 @@ def test_schema_13_upgrade_backup_preserves_drafts(tmp_path):
     runtime=Runtime(tmp_path/'data')
     try:
         lib=Library(runtime);assert lib.query('SELECT id FROM tracks')[0]['id']==track
-        assert list((runtime.root/'backups').glob('before-v16-*.sqlite3'))
-        assert lib.query('PRAGMA user_version')[0]['user_version']==16
+        from xhs_assistant.storage import SCHEMA_VERSION
+        assert list((runtime.root/'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'))
+        assert lib.query('PRAGMA user_version')[0]['user_version']==SCHEMA_VERSION
         assert SkillJobs(lib).batches()==[]
     finally:runtime.close()
 

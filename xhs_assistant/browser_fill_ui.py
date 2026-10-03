@@ -50,6 +50,9 @@ class BrowserPanel(QWidget):
 
     def launch(self, work, callback):
         if self.running: return False
+        plan=getattr(self.production.host,'plan_workspace',None)
+        if plan and plan.runner.running:
+            self.status.setText('发布计划正在连接或执行，请先暂停计划。');return False
         self.stop.clear(); self.callback = callback
         self.configure.setEnabled(False); self.start.setEnabled(False); self.cancel.setEnabled(True)
         self.status.setText(self.window_label+' · 准备检查' if self.real_mode else '本地模拟 · 准备检查'); self.future = self.pool.submit(work); self.timer.start(); self.notify_workspace()
@@ -132,6 +135,8 @@ class BrowserPanel(QWidget):
         self.start.setText('发布当前笔记到'+self.window_label if self.bound_account else '发布当前笔记')
 
     def connect_selected(self):
+        if getattr(self.production.host.runtime,'publication_simulation',False):
+            self.status.setText('隔离计划验收入口禁用真实窗口连接。'); return
         if self.running: return
         from .integrations.track_browser import TrackBrowserAdapter
         self.sync_binding()
@@ -174,6 +179,9 @@ class BrowserPanel(QWidget):
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
         account=dict(self.bound_account) if self.real_mode else dict(SIMULATED_ACCOUNT)
         adapter=WorkbenchPublisher(account) if self.real_mode else LocalPublicationAdapter(self.stop,self.local_scenario)
+        from .input_timing import load, sample
+        try:adapter.input_cpm=sample(load(library))
+        except ValueError as exc:self.status.setText(str(exc));return
         self.current_adapter=adapter;service=WorkbenchPublication(library)
         self.active_key=self.last_key=key;self.last_preview='';self.active_publishing=True
         def work():
@@ -221,6 +229,9 @@ class BrowserPanel(QWidget):
         if not p.flush_copy(): return
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
         adapter = self.adapter()
+        from .input_timing import load, sample
+        try:adapter.input_cpm=sample(load(library))
+        except ValueError as exc:self.status.setText(str(exc));return
         account = (dict(self.bound_account) if self.real_mode else
                    (dict(SIMULATED_ACCOUNT) if isinstance(adapter, LocalFillAdapter) else BrowserSettings(library.root).load()))
         service=BrowserFill(library)
