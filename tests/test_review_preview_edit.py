@@ -19,6 +19,7 @@ def test_completed_copy_hides_history_but_new_and_manual_candidates_open(tmp_pat
             def rewrite(self, *args): return '候选标题'
         panel.service.run_job(job, payload, config, client=Client())
         progress = ContentProgress(h.service)
+        panel.editors['body'].setPlainText('已手动核对正文');panel.flush()
         progress.confirm(track, key, 'copy', panel.current['revision'])
         panel.clear_view(); panel.activate(track, key)
         assert panel.jobs.count() == 1 and panel.candidate_title.isHidden()
@@ -44,8 +45,10 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         jobs = processing.submit(track, key, ui.detail['draft']['revision'], ids, settings)
         processing.run(jobs, settings, runner=success_runner)
         ui.reload(key); settle(h)
+        ui.copy.editors['title'].setPlainText('已核对成稿标题');ui.copy.flush()
         flow.service.confirm(track, key, 'copy', ui.copy.current['revision'])
         flow.switch(3); APP.processEvents(); assert flow.index == 3
+        assert not preview.product_image.pixmap().isNull()
         flow.advance(); settle(h); assert flow.state['review']
         assert ui.task_filter.currentData() == '待发布'
         assert ui.tasks.count() == 1 and ui.copy.key == key

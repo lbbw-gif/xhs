@@ -36,8 +36,8 @@ def validate_content(snapshot):
     if len(snapshot['images']) > 18: raise FillError('图片超过当前平台支持的 18 张。')
     for image in snapshot['images']:
         if image['size'] > 32*1024*1024: raise FillError('存在超过 32MB 的图片，请先调整。')
-    from ..pinyin_input import dictionary
-    for value in (text['title'], text['body'], *topics): dictionary().plan(value)
+    from ..text_input import validate_text
+    for value in (text['title'], text['body'], *topics): validate_text(value)
 
 
 def creator_page(page, path):
@@ -114,11 +114,9 @@ class XhsPage:
 
     def set_checkpoint(self, callback): self.checkpoint = callback
 
-    def composition_writer(self):
-        from ..pinyin_input import CompositionWriter
-        writer=CompositionWriter(self.page,self.guard)
-        if hasattr(self,'input_cpm'):writer.chars_per_minute=self.input_cpm
-        return writer
+    def text_writer(self):
+        from ..text_input import TextWriter
+        return TextWriter(self.page, self.guard)
 
     def click(self, target, stage='定位页面控件', before_click=lambda: None):
         move_click(self.page, target, lambda: self.guard(stage), before_click)
@@ -169,15 +167,17 @@ class XhsPage:
         p = self.page; editor = p.locator(EDITOR)
         if p.get_by_placeholder('填写标题会有更多赞哦').input_value() or editor.inner_text().strip():
             raise FillError('页面文案已被填写，停止以免覆盖。')
-        from ..pinyin_input import CompositionWriter, dictionary
+        from ..text_input import validate_text
         names = topic_names(copy['topics'])
-        for value in (copy['title'], copy['body'], *names): dictionary().plan(value)
-        writer = self.composition_writer()
+        for value in (copy['title'], copy['body'], *names): validate_text(value)
+        writer = self.text_writer()
         try:
-            writer.write(p.get_by_placeholder('填写标题会有更多赞哦'), copy['title'], '拼音填写标题')
+            writer.write(p.get_by_placeholder('填写标题会有更多赞哦'), copy['title'], '填写标题', replace=True, require_empty=True)
+            writer.press(p.get_by_placeholder('填写标题会有更多赞哦'), 'Escape', '关闭标题输入提示')
             self.guard('核对标题')
             self.check_text('标题', copy['title'], p.get_by_placeholder('填写标题会有更多赞哦').input_value())
-            writer.write(editor, copy['body'] + ('\n\n' if names else ''), '拼音填写正文')
+            writer.write(editor, copy['body'], '填写正文', replace=True, require_empty=True)
+            writer.press(editor, 'Escape', '关闭正文输入提示')
             self.guard('核对正文')
             self.check_text('正文', copy['body'].replace('\r\n','\n').replace('\r','\n').rstrip(), self.read_copy()['body'])
             self._fill_topics(editor, names, writer)
@@ -212,15 +212,14 @@ class XhsPage:
             raise FillError('原页面图片内容或顺序不一致，未继续。')
         if self.read_copy() != actual or self.page.get_by_placeholder('填写标题会有更多赞哦').input_value() != copy['title']:
             raise FillError('核对期间文案已变化，未继续。')
-        from ..pinyin_input import CompositionWriter, dictionary
-        for name in names[count:]: dictionary().plan(name)
-        writer = self.composition_writer()
+        from ..text_input import validate_text
+        for name in names[count:]: validate_text(name)
+        writer = self.text_writer()
         try: self._fill_topics(self.page.locator(EDITOR), names, writer, start_index=count)
         finally: writer.close()
 
     def _fill_topics(self, editor, names, writer, start_index=0):
         import time
-        from ..pinyin_input import SIGNATURE
         from .topic_search import TopicSearch
         class TopicCommitted(Exception):
             """The page has already committed this exact requested topic."""
@@ -235,28 +234,12 @@ class XhsPage:
                     or not actual['body'].endswith(tail)
                     or actual['body'][:-len(tail)].rstrip() != body):
                     raise FillError(f'话题“{name}”输入内容或已有文案不一致，已停止；未新建错误名称。')
-            # Finish dictionary composition before introducing the topic trigger.
-            # This avoids the popup re-rendering while a pinyin composition is active.
-            signature = writer.write(editor, (' ' if index>1 else '')+name,
-                                     f'拼音填写话题 {index}/{len(names)}', position_end=True)
-            check_tail(name)
-            self.guard('核对话题输入')
-            moved = editor.evaluate('''(el,args)=>{
-                const signature = '''+SIGNATURE+''';
-                if(JSON.stringify(signature(el))!==JSON.stringify(args.expected))return false;
-                const walk=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
-                const nodes=[];let node;
-                while(node=walk.nextNode())if(!node.parentElement.closest('a.tiptap-topic'))nodes.push(node);
-                const text=nodes.map(n=>n.textContent).join('');
-                if(!text.endsWith(args.name))return false;
-                let offset=text.length-args.name.length;
-                for(const n of nodes){if(offset<n.length){const range=document.createRange();
-                    range.setStart(n,offset);range.collapse(true);const s=getSelection();
-                    s.removeAllRanges();s.addRange(range);return true;}offset-=n.length;}return false;
-            }''', {'name':name,'expected':signature})
-            if not moved: raise FillError('话题输入或光标已变化，已停止；未修改原有内容。')
-            writer.write(editor, '#', '触发完整话题搜索')
-            editor.press('Control+End')
+            # VL enters topic text normally from the end. Never rewrite DOM selection.
+            writer.press(editor, 'Enter' if index == 1 else 'Space',
+                         '准备话题输入', position_end=True)
+            if self.read_copy() != previous:
+                raise FillError('话题输入前正文或已有话题已变化，已停止。')
+            writer.write(editor, '#'+name, f'输入话题 {index}/{len(names)}', mode='keys')
             def check_pending():
                 actual = self.read_copy()
                 if (actual['topics'] == names[:index] and actual['body'] == body
@@ -292,7 +275,13 @@ class XhsPage:
         if p.locator('.draggable-good-card-container').count():raise FillError('页面已挂载商品，停止以免覆盖。')
         self.click(p.get_by_text('添加商品',exact=True), '打开商品选择')
         modal=p.locator('.d-modal:visible').filter(has=p.get_by_text('选择商品',exact=True))
-        search=modal.get_by_placeholder('搜索商品ID 或 商品名称');self.click(search, '定位商品搜索');search.fill(identity);search.press('Enter')
+        search=modal.get_by_placeholder('搜索商品ID 或 商品名称')
+        writer = self.text_writer()
+        try:
+            writer.write(search, identity, '输入商品搜索', replace=True, mode='insert')
+            self.check_text('商品搜索', identity, search.input_value())
+            writer.press(search, 'Enter', '提交商品搜索')
+        finally: writer.close()
         results=ProductSearch(p,modal,search,identity,lambda: self.guard('等待商品搜索结果稳定'), self.product_diagnostics.append)
         card=results.wait()
         results.validate(checked=False)
@@ -330,6 +319,9 @@ class XhsPage:
             const copy=el.cloneNode(true);
             copy.querySelectorAll('a.tiptap-topic,.ProseMirror-separator,.ProseMirror-trailingBreak').forEach(e=>e.remove());
             const read=n=>{if(n.nodeType===3)return n.textContent;if(n.nodeName==='BR')return '\\n';
+                // Chromium plain-text paste uses <div><br></div> for an empty
+                // paragraph. Its BR is a caret placeholder, not a second line.
+                if(['P','DIV'].includes(n.nodeName)&&n.childNodes.length===1&&n.firstChild.nodeName==='BR')return '';
                 let out='';for(const child of n.childNodes){
                     if(['P','DIV'].includes(child.nodeName)&&out&&!out.endsWith('\\n'))out+='\\n';
                     out+=read(child);
@@ -360,7 +352,7 @@ class XhsPage:
         copy=self.read_copy();card=p.locator('.draggable-good-card-container')
         expected=snapshot['copy']; product=snapshot['product']['external_id']
         verified=(p.get_by_placeholder('填写标题会有更多赞哦').input_value()==expected['title']
-                  and copy['body']==expected['body'].replace('\r\n','\n').rstrip()
+                  and copy['body']==expected['body'].replace('\r\n','\n').replace('\r','\n').rstrip()
                   and copy['topics']==topic_names(expected['topics'])
                   and self.images_match(snapshot)
                   and card.count()==1 and card.get_by_text('商品ID: '+product,exact=True).count()==1

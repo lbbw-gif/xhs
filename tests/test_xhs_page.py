@@ -84,51 +84,56 @@ def test_update_page_guard_and_body_readback_preserve_linebreaks(page):
     with pytest.raises(FillError,match='已切换'):adapter.guard('检查')
 
 
-def test_composition_mixed_body_and_title_no_paste(page, monkeypatch):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    original = CompositionWriter.__init__
-    monkeypatch.setattr(CompositionWriter, '__init__', lambda self,p,c: original(self,p,c,delay_ms=0))
-    page.evaluate('''()=>{window.inputs=[];for(const t of ['compositionend','paste','input'])
-      document.addEventListener(t,e=>inputs.push({type:e.type,data:e.data}));}''')
+def test_mixed_line_endings_survive_fill_and_final_verification(page, monkeypatch):
+    account={'identity_mode':'window','account_id':''}
+    adapter=XhsPage(page,None,account)
+    copy={'title':'换行验证','body':'第一段\r\n\r第二段\r第三段','topics':''}
+    adapter.fill_copy(copy)
+    adapter.attach_product({'external_id':'exact-id','specs':''})
+    monkeypatch.setattr(adapter,'images_match',lambda snapshot:True)
+    receipt=adapter.verify({'account':account,'copy':copy,
+                            'product':{'external_id':'exact-id'},'images':[]})
+    assert receipt['verified'] is True
+    assert adapter.read_copy()['body']=='第一段\n\n第二段\n第三段'
+
+
+@pytest.mark.parametrize('html,expected',[
+    ('<p>第一行<br>第二行</p><p><br></p><p>第三行</p>','第一行\n第二行\n\n第三行'),
+    ('<p><br></p><p>正文</p>','\n正文'),
+    ('<p>第一行<br><br>第三行</p>','第一行\n\n第三行'),
+    ('<p><br>第二行</p>','\n第二行'),
+])
+def test_body_readback_distinguishes_empty_paragraph_from_soft_linebreak(page,html,expected):
+    page.locator('.tiptap').evaluate('(e,html)=>e.innerHTML=html',html)
+    assert XhsPage(page,page,read_account(page)).read_copy()['body']==expected
+
+
+def test_copy_pastes_each_complete_field_without_composition_or_editor_commands(page):
+    page.evaluate('''()=>{
+      window.inputs=[];window.editorReads=0;
+      for(const t of ['compositionstart','compositionupdate','compositionend','paste','input','keydown'])
+        document.addEventListener(t,e=>inputs.push({type:e.type,data:e.data,key:e.key,
+          inputType:e.inputType,target:e.target.tagName,
+          pasted:e.clipboardData?.getData('text/plain')}));
+      Object.defineProperty(document.querySelector('.tiptap'),'editor',{get(){
+        editorReads++;throw Error('Internal editor commands must not be accessed');
+      }});
+    }''')
     adapter = XhsPage(page,page,read_account(page))
     copy = dict(title='四叶草耳饰', body='正文👩🏻‍💻 (｡･ω･｡)ﾉ♡\n\n925银针\n第二段🇨🇳❤️', topics='')
     adapter.fill_copy(copy)
     assert adapter.read_copy()['body'] == copy['body']
     events = page.evaluate('window.inputs')
-    assert not any(e['type'] == 'paste' for e in events)
-    assert any(e['type'] == 'compositionend' and e['data'] == '四叶草' for e in events)
-    assert any(e['type'] == 'input' and e['data'] == '👩🏻‍💻' for e in events)
+    assert page.get_by_placeholder('填写标题会有更多赞哦').input_value() == copy['title']
+    assert [(e['target'],e['pasted'].replace('\r\n','\n')) for e in events if e['type']=='paste'] == [
+        ('INPUT',copy['title']),('DIV',copy['body'])]
+    assert not any(e['type'].startswith('composition') for e in events)
+    assert not any(e['type']=='keydown' and e['key']=='Enter' for e in events)
+    assert page.evaluate('editorReads') == 0
     assert not page.evaluate('window.submitted === true')
 
 
-def test_stop_cancels_only_uncommitted_composition(page):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    field = page.get_by_placeholder('填写标题会有更多赞哦')
-    def stop(stage):
-        if field.input_value() == 'li': raise FillError('停止')
-    writer = CompositionWriter(page, stop, delay_ms=0)
-    try:
-        with pytest.raises(FillError, match='停止'): writer.write(field, '林', '标题')
-        assert field.input_value() == ''
-    finally: writer.close()
-
-
-def test_user_edit_is_preserved_and_stops_writer(page):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    field = page.get_by_placeholder('填写标题会有更多赞哦')
-    def interrupt(stage):
-        if field.input_value() == 'li': field.fill('用户修改')
-    writer = CompositionWriter(page, interrupt, delay_ms=0)
-    try:
-        with pytest.raises(FillError, match='已变化'): writer.write(field, '林', '标题')
-        assert field.input_value() == '用户修改'
-    finally: writer.close()
-
-
-def test_topic_matching_after_composition_keeps_body(page, monkeypatch):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    original = CompositionWriter.__init__
-    monkeypatch.setattr(CompositionWriter, '__init__', lambda self,p,c: original(self,p,c,delay_ms=0))
+def test_topic_matching_after_key_input_keeps_body(page):
     page.evaluate('''()=>{
       const box=document.createElement('div');box.id='creator-editor-topic-container';document.body.append(box);
       for(const name of ['耳','耳饰','小众']){
@@ -147,38 +152,6 @@ def test_topic_matching_after_composition_keeps_body(page, monkeypatch):
     adapter.fill_copy(dict(title='耳饰',body='正文👩🏻‍💻\n第二段',topics='耳饰,小众'))
     assert adapter.read_copy()['topics'] == ['耳饰','小众']
     assert adapter.read_copy()['body'] == '正文👩🏻‍💻\n第二段'
-
-
-def test_topic_decoration_rewrap_and_class_changes_are_not_user_edits(page):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    field = page.locator('.tiptap')
-    page.evaluate('''()=>{
-      const e=document.querySelector('.tiptap');
-      e.addEventListener('compositionend',()=>setTimeout(()=>{
-        const span=document.createElement('span');span.className='suggestion';
-        span.dataset.decorationId=String(Math.random());
-        while(e.firstChild)span.append(e.firstChild);e.append(span);
-        const r=document.createRange();r.selectNodeContents(e);r.collapse(false);
-        const s=getSelection();s.removeAllRanges();s.addRange(r);
-      },25));
-    }''')
-    writer = CompositionWriter(page, lambda stage: None, delay_ms=50)
-    try:
-        writer.write(field, '#耳饰分享', '正文')
-        assert field.inner_text() == '#耳饰分享'
-    finally: writer.close()
-
-
-def test_caret_move_still_stops_without_changing_text(page):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    field = page.get_by_placeholder('填写标题会有更多赞哦')
-    def move(stage):
-        if field.input_value() == 'li': field.evaluate('e=>e.setSelectionRange(0,0)')
-    writer = CompositionWriter(page, move, delay_ms=0)
-    try:
-        with pytest.raises(FillError, match='已变化'): writer.write(field, '林', '标题')
-        assert field.input_value() == 'li'
-    finally: writer.close()
 
 
 def test_pointer_emits_movement_before_click_and_can_stop(page):
@@ -204,23 +177,6 @@ def test_pointer_emits_movement_before_click_and_can_stop(page):
         if calls == 3: raise FillError('停止移动')
     with pytest.raises(FillError): move_click(page, field, stop)
     assert not any(e['type']=='mousedown' for e in page.evaluate('pointerLog'))
-
-
-def test_paragraph_command_avoids_topic_enter_handler(page):
-    from xhs_assistant.pinyin_input import CompositionWriter
-    field = page.locator('.tiptap')
-    page.evaluate('''()=>{
-      const e=document.querySelector('.tiptap');window.newlines=0;window.enterKeys=0;
-      e.editor={commands:{splitBlock:()=>{window.newlines++;return document.execCommand('insertParagraph');}}};
-      e.addEventListener('keydown',ev=>{if(ev.key==='Enter'){window.enterKeys++;ev.preventDefault();}});
-    }''')
-    writer = CompositionWriter(page, lambda stage: None, delay_ms=0)
-    try:
-        writer.write(field, '#耳饰\n#小众', '正文')
-        assert page.evaluate('newlines') == 1
-        assert page.evaluate('enterKeys') == 0
-        assert XhsPage(page,page,read_account(page)).read_copy()['body'] == '#耳饰\n#小众'
-    finally: writer.close()
 
 
 def test_pointer_retargets_after_layout_moves(page):
@@ -361,9 +317,6 @@ def test_full_service_fill_and_log_on_isolated_dom(chromium, scene, monkeypatch)
     from threading import Event
     from test_browser_fill import ready
     from xhs_assistant.operation_log import OperationLog
-    from xhs_assistant.pinyin_input import CompositionWriter
-    original=CompositionWriter.__init__
-    monkeypatch.setattr(CompositionWriter,'__init__',lambda self,p,c:original(self,p,c,delay_ms=0))
     service,attempt=ready(scene)
     context=chromium.new_context()
     # Fixture starts with an empty editor; no user's logged-in profile is used.

@@ -82,9 +82,6 @@ class PlanExecution(QObject):
         if simulated and not getattr(p.host.runtime,'publication_simulation',False):return
         if QMessageBox.question(p,'开始发布计划',f"将按计划{'模拟' if simulated else '实际'}发布 {sum(i['state']=='queued' for i in p.items)} 篇，使用 {len(self.needed())} 个窗口。暂停或结束会等待当前篇完成。继续？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         lib=p.host.service;plan=deepcopy(p.plan);track=p.host.current_track()
-        from .input_timing import load, sample
-        try:input_range=load(lib)
-        except ValueError as exc:p.status.setText(str(exc));return
         scenario=p.scenario.currentData() if simulated else None
         def factory(attempt):
             if simulated:
@@ -97,9 +94,7 @@ class PlanExecution(QObject):
             def log(message):
                 from .operation_log import OperationLog
                 OperationLog(lib.db).record('发布计划','页面清理',message,attempt['snapshot']['draft_id'])
-            adapter=PlanPublisher(attempt['snapshot']['account'],persisted,log)
-            adapter.input_cpm=sample(input_range)
-            return adapter
+            return PlanPublisher(attempt['snapshot']['account'],persisted,log)
         scheduler=PublicationScheduler(lib,track,plan['id'],self.accounts,factory,progress=self.events.put)
         self.scheduler=scheduler
         def work():scheduler.start(plan['revision']);scheduler.run()

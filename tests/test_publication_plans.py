@@ -177,11 +177,12 @@ def test_schema16_upgrade_preserves_old_queue_records_and_conflicts(scene):
     again=Runtime(root)
     try:
         fresh=Library(again)
-        assert fresh.query('PRAGMA user_version')[0]['user_version']==17
+        from xhs_assistant.schema import VERSION
+        assert fresh.query('PRAGMA user_version')[0]['user_version']==VERSION
         assert fresh.query('SELECT draft_id FROM publication_queue')==[{'draft_id':key}]
         assert fresh.query('SELECT id FROM publication_records')==[{'id':'old'}]
         assert len(fresh.track_browser_conflicts())==2
-        assert list((root/'backups').glob('before-v17-*.sqlite3'))
+        assert list((root/'backups').glob(f'before-v{VERSION}-*.sqlite3'))
     finally:again.close()
 
 
@@ -192,7 +193,8 @@ def test_developer_initializer_refuses_existing_or_outside_paths(tmp_path):
     with pytest.raises(ValueError):initialize('relative')
     target=Path(__file__).resolve().parents[1]/'artifacts'/'publication-plans-dev'/uuid4().hex
     result=initialize(target)
-    assert result['mode']=='offline-simulation-only' and result['schema_version']==17
+    from xhs_assistant.schema import VERSION
+    assert result['mode']=='offline-simulation-only' and result['schema_version']==VERSION
     with pytest.raises(FileExistsError):initialize(target)
 
 

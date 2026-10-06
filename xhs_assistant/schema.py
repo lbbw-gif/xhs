@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 17
+VERSION = 18
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -137,5 +137,20 @@ def migrate(conn, path, version):
         if version < 17:
             from .publication_plans import install
             install(conn)
+        if version < 18:
+            import json
+            for product_id, raw in conn.execute('SELECT product_id,value FROM skill_preferences').fetchall():
+                prefs = json.loads(raw)
+                product = conn.execute('SELECT images,specs FROM products WHERE id=?',(product_id,)).fetchone()
+                if not product: continue
+                images = json.loads(product[0]); seen = set(); merged = []
+                for asset in images + prefs.get('product_assets', []):
+                    digest = conn.execute('SELECT sha256 FROM assets WHERE id=?',(asset,)).fetchone()
+                    identity = digest[0] if digest else asset
+                    if identity not in seen: merged.append(asset); seen.add(identity)
+                conn.execute('UPDATE products SET images=?,specs=? WHERE id=?',
+                    (json.dumps(merged),product[1] or prefs.get('product_size',''),product_id))
+                prefs.pop('product_assets',None);prefs.pop('product_paths',None);prefs.pop('product_size',None)
+                conn.execute('UPDATE skill_preferences SET value=? WHERE product_id=?',(json.dumps(prefs,ensure_ascii=False),product_id))
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

@@ -6,6 +6,33 @@ import os
 import socket
 import time
 import re
+import weakref
+
+
+OWNED_CONTEXTS = weakref.WeakSet()
+
+
+class OfflineClipboard:
+    """Headless browser's clipboard, never the user's Windows clipboard."""
+    def __init__(self, page):
+        if page.context not in OWNED_CONTEXTS:
+            raise RuntimeError('Clipboard fixture requires an owned offline context')
+        self.page = page
+
+    def lease(self):
+        from contextlib import nullcontext
+        return nullcontext()
+
+    def write(self, text):
+        self.page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        self.page.evaluate('(text)=>navigator.clipboard.writeText(text)', text)
+        return text
+
+    def matches(self, token):
+        # Chromium exposes Windows clipboard line endings as CRLF; compare
+        # the same text convention without ignoring any other content change.
+        actual = self.page.evaluate('()=>navigator.clipboard.readText()')
+        return actual.replace('\r\n', '\n') == token.replace('\r\n', '\n')
 
 
 class OfflineHarness:
@@ -79,6 +106,7 @@ def offline_args():
 
 
 def isolate_context(context):
+    OWNED_CONTEXTS.add(context)
     context.set_offline(True)
     context.route('**/*', lambda route: route.abort('blockedbyclient'))
     context.route_web_socket('**/*', lambda ws: None)
@@ -92,6 +120,7 @@ class OfflineBrowser:
     def new_context(self):
         context = self._browser.new_context(offline=True, service_workers='block',
                                             accept_downloads=False)
+        OWNED_CONTEXTS.add(context)
         context.route('**/*', lambda route: route.abort('blockedbyclient'))
         # A routed socket never connects unless connect_to_server is called.
         context.route_web_socket('**/*', lambda ws: None)

@@ -12,14 +12,16 @@ def test_confirmation_revisions_restart_backup_and_delete(scene, tmp_path):
     runtime, lib, production, processing, track, key, settings = scene
     progress = ContentProgress(lib)
     assert not progress.state(track,key)['copy']
-    progress.confirm(track,key,'copy',1)
+    with pytest.raises(ValueError,match='手动编辑'): progress.confirm(track,key,'copy',1)
+    Copywriting(lib).save(track,key,1,{'title':'已核对标题'})
+    progress.confirm(track,key,'copy',2)
     progress.confirm(track,key,'image',1)
     assert progress.state(track,key)['copy'] and progress.state(track,key)['images']
     archive=tmp_path/'confirmed.zip'; lib.backup(archive);Library.restore(archive,tmp_path/'restored')
     restored=Runtime(tmp_path/'restored')
     try: assert ContentProgress(Library(restored)).state(track,key)['copy']
     finally: restored.close()
-    Copywriting(lib).save(track,key,1,{'title':'修改标题'})
+    Copywriting(lib).save(track,key,2,{'title':'修改标题'})
     assert not progress.state(track,key)['copy']
     with pytest.raises(ValueError,match='变化'):progress.confirm(track,key,'copy',1)
     with pytest.raises(ValueError,match='赛道'):progress.confirm('other',key,'copy',2)
@@ -131,6 +133,7 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert ui.workspaces.count()==4 and not hasattr(ui, 'skill_prepare_checked')
         flow.switch(0); APP.processEvents()
         current=ui.copy.key; others=[r['id'] for r in ui.checked_tasks() if r['id']!=current]
+        ui.copy.editors['title'].setPlainText('已核对第二篇')
         flow.advance();settle(h);assert flow.index==1 and flow.state['copy']
         assert all(not flow.service.state(track,key)['copy'] for key in others)
         assert ui.skill_workspace.prepare_button.isVisible()
@@ -159,7 +162,8 @@ def test_confirm_images_adopts_before_navigation_and_blocks_missing_results(tmp_
     try:
         track,_,product,_=seed(h,tmp_path)
         key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
-        ui.reload(key);settle(h);flow.switch(1)
+        ui.reload(key);settle(h)
+        ui.copy.editors['title'].setPlainText('已核对图片任务');ui.copy.flush();flow.switch(1)
         flow.advance();assert flow.index==1 and '未生成' in flow.message.text()
         service=SkillJobs(h.service);batch=service.prepare(track,key,{})
         drain(ui.skill_workspace);drain(ui.skill_workspace)

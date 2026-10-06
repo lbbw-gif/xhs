@@ -16,6 +16,7 @@ def test_exclusive_categories_queue_intersection_and_restart(tmp_path):
         assert ui.task_filter.currentData() == '制作中'
         assert all(r['pending_step']=='待确认文案' for r in ui.records)
         key=ui.copy.key
+        ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush()
         ContentProgress(h.service).confirm(track,key,'copy',ui.copy.current['revision'])
         ui.refresh_review_states()
         assert next(r for r in ui.records if r['id']==key)['pending_step']=='待制作图片'

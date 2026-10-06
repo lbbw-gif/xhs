@@ -12,6 +12,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def isolated_text_clipboard(monkeypatch):
+    # All DOM input tests use a clipboard owned by their ephemeral headless
+    # browser. No test copies text into the desktop user's Windows clipboard.
+    from xhs_assistant import text_input
+    from offline_browser import OfflineClipboard
+    monkeypatch.setattr(text_input, 'clipboard_for', OfflineClipboard)
+
+
+@pytest.fixture(autouse=True)
 def dispose_qt_test_windows_on_gui_thread():
     """Closed test windows must not survive to a later worker's cyclic GC."""
     yield

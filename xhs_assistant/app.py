@@ -75,9 +75,8 @@ def main(argv=None) -> int:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as driver:
                 browser_driver_ready = driver.chromium.name == 'chromium'
-            from .pinyin_input import dictionary
-            pinyin_ready = dictionary().choose('lin', '林') == '林'
-            dictionary().plan('耳饰👩🏻‍💻 (｡･ω･｡)ﾉ♡\n925银针')
+            from .text_input import dependency_ready
+            clipboard_ready = dependency_ready()
             elapsed = {"ticks": 0}
             def finish_test():
                 elapsed["ticks"] += 1
@@ -86,13 +85,14 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and browser_driver_ready and pinyin_ready
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and browser_driver_ready and clipboard_ready
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
                     "browser_driver_ready": browser_driver_ready,
-                    "pinyin_dictionary_ready": pinyin_ready,
+                    "clipboard_input_ready": clipboard_ready,
+                    "input_mode": "clipboard_and_keys",
                     "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
                 })
                 window.close()

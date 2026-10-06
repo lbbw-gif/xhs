@@ -12,7 +12,7 @@ from xhs_assistant.importers import ImageInput
 from xhs_assistant.skill_jobs import SkillJobs
 
 
-def test_four_card_layout_topics_and_preserved_actions(tmp_path, monkeypatch):
+def test_comparison_gallery_topics_and_preserved_actions(tmp_path, monkeypatch):
     QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc')
     prior_font=APP.font();APP.setFont(QFont('Microsoft YaHei', 10))
     w=MainWindow(Runtime(tmp_path/'data'));h=w.library;ui=h.production;flow=ui.content_flow
@@ -57,11 +57,23 @@ def test_four_card_layout_topics_and_preserved_actions(tmp_path, monkeypatch):
         panel=ui.skill_workspace;drain(panel);drain(panel)
         assert len(panel.rows)==4 and all(r['after'].text()=='等待生成' for r in panel.rows)
         result(service,batch);drain(panel);drain(panel);APP.processEvents()
-        assert panel.card_grid.columns==2
+        viewer=panel.card_grid
+        assert viewer.gallery.count()==4 and viewer.stack.currentIndex()==0
+        assert not viewer.previous.isEnabled()
+        assert all(r['display_status']=='已生成' for r in panel.rows)
+        assert '已有 AI 图 4 / 4' in panel.rows[0]['overview'].text()
+        viewer.following.click();assert viewer.stack.currentIndex()==1
+        panel.rows[1]['check'].setChecked(True)
+        viewer.gallery.setCurrentRow(3);assert not viewer.following.isEnabled()
+        assert panel.rows[1]['check'].isChecked() and '重做' in viewer.gallery.item(1).text()
+        panel.next_pending();assert viewer.gallery.currentRow()==1
+        viewer.gallery.setCurrentRow(3)
+        panel.rows[1]['check'].setChecked(False)
         assert not panel.rows[0]['after'].source.isNull()
         panel.rows[0]['check'].setChecked(False)
         panel.reference_toggle.setChecked(True);panel.signature=(panel.signature[0],'changed','changed');panel.render()
         APP.processEvents();assert not panel.rows[0]['check'].isChecked()
+        assert panel.card_grid.gallery.currentRow()==3
         assert panel.reference_toggle.isChecked();panel.reference_toggle.setChecked(False);APP.processEvents()
         w.grab().save(str(tmp_path/'images.png'))
         # Size changes must reflow existing controls, retaining user selection.
@@ -75,9 +87,17 @@ def test_four_card_layout_topics_and_preserved_actions(tmp_path, monkeypatch):
             w.grab().save(str(tmp_path/f'images-{width}.png'))
         w.resize(1920,1440)
         for _ in range(6): APP.processEvents()
-        assert panel.rows[0]['before'].height()>200
+        assert panel.rows[-1]['before'].height()>200
         last=panel.rows[-1]['card']
-        assert abs(last.mapTo(panel.scroll.viewport(),QPoint(0,last.height())).y()-panel.scroll.viewport().height())<12
+        assert panel.card_grid.gallery.geometry().right()<panel.card_grid.stack.geometry().left()
+        assert panel.card_grid.gallery.isVisible()
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QEnterEvent
+        from PySide6.QtCore import QPointF
+        APP.sendEvent(panel.card_grid,QEnterEvent(QPointF(),QPointF(),QPointF()))
+        assert panel.card_grid.previous.isVisible() and panel.card_grid.following.isVisible()
+        APP.sendEvent(panel.card_grid,QEvent(QEvent.Leave))
+        assert panel.card_grid.previous.isHidden()
         w.grab().save(str(tmp_path/'images-tall.png'))
         def inspect(dialog):
             following=next(b for b in dialog.findChildren(QPushButton) if b.text()=='下一张')

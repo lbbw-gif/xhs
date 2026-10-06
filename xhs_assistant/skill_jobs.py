@@ -46,6 +46,19 @@ def verify_image(path, digest=None):
     return info
 
 
+def product_matches_request(product, request):
+    """Allow only the exact schema-18 reference merge, not arbitrary product edits."""
+    original=request['product_snapshot']
+    if product==original:return True
+    if any(product.get(k)!=v for k,v in original.items() if k not in ('images','specs')):return False
+    if set(product)!=set(original):return False
+    try:
+        old=json.loads(original['images']);current=json.loads(product['images'])
+        expected=list(dict.fromkeys(old+[r['sha256'] for r in request['references'] if r['role']=='product']))
+        return current==expected and product['specs']==(original['specs'] or request.get('product_size',''))
+    except (KeyError,TypeError,ValueError):return False
+
+
 class SkillJobs:
     def __init__(self, library):
         self.library = library
@@ -72,15 +85,41 @@ class SkillJobs:
         value=json.loads(found[0]['value']) if found else {}
         for role in ('product','wearing'):
             if role+'_assets' in value:value[role+'_paths']=list(map(str,self.library.paths(value.pop(role+'_assets'))))
+        record=self.library.query('SELECT images,specs FROM products WHERE id=?',(product,))
+        if record:
+            value['product_paths']=list(map(str,self.library.paths(json.loads(record[0]['images']))))
+            value['product_size']=record[0]['specs']
         return value
+
+    def save_references(self, track, product_id, config):
+        with self.library.lock:
+            product=self.library.query('SELECT * FROM products WHERE id=? AND track_id=?',(product_id,track))
+            if not product: raise ValueError('商品不属于当前赛道。')
+            product=product[0]
+            assets={role:[self.library.stage_asset(ImageInput(str(p))) for p in config.get(role+'_paths',[])] for role in ('product','wearing')}
+            prefs={'wearing_assets':[a['id'] for a in assets['wearing']], 'instructions':config.get('instructions','')}
+            def save(c):
+                current=rows(c,'SELECT * FROM products WHERE id=? AND track_id=?',(product_id,track))
+                if not current or current[0]!=product: raise ValueError('商品已变化，请重新打开后保存。')
+                self.library.register(c,assets['product']+assets['wearing'])
+                images=encode([a['id'] for a in assets['product']]);specs=config.get('product_size',product['specs'])
+                if images!=product['images'] or specs!=product['specs']:
+                    c.execute('UPDATE products SET images=?,specs=?,updated=? WHERE id=?',
+                        (images,specs,now(),product_id))
+                c.execute('INSERT OR REPLACE INTO skill_preferences VALUES (?,?)',(product_id,encode(prefs)))
+            self.db.submit(save).result()
 
     def prepare(self, track, draft, config):
         with self.library.lock:
             detail = self.production.detail(track, draft)
             product = detail['product']; slots = [s for s in detail['slots'] if s['active']]
+            config={**self.preferences(product['id']),**config}
             if not slots: raise ValueError('当前笔记没有图片')
-            references = config.get('product_paths') or detail['product_paths']
+            references = config.get('product_paths', detail['product_paths'])
             if not references: raise ValueError('请补充商品参考图')
+            if 'product_paths' in config:
+                self.save_references(track,product['id'],config)
+                detail=self.production.detail(track,draft);product=detail['product']
             key = uuid4().hex; directory = self.directory(key)
             directory.mkdir(parents=True); (directory/'input').mkdir(); (directory/'output').mkdir()
             def copy(path, label):
@@ -99,8 +138,7 @@ class SkillJobs:
                 'product_snapshot':product}
             write_json(directory/'request.json', request)
             reference_assets=[(ref['role'],self.library.stage_asset(ImageInput(str(directory/ref['path'])))) for ref in refs]
-            preferences={k:config.get(k,'') for k in ('instructions','product_size')}
-            for role in ('product','wearing'):preferences[role+'_assets']=[asset['id'] for r,asset in reference_assets if r==role]
+            preferences={'instructions':config.get('instructions',''), 'wearing_assets':[asset['id'] for r,asset in reference_assets if r=='wearing']}
             copy_revision = self.library.query('SELECT revision FROM copy_drafts WHERE draft_id=?',(draft,))[0]['revision']
             def save(c):
                 self.library.register(c,[asset for _,asset in reference_assets])
@@ -158,7 +196,11 @@ class SkillJobs:
                         output = safe_path(directory,a['output'],True)
                         if not isinstance(a.get('sha256'),str) or len(a['sha256']) != 64: raise ValueError('缺少图片哈希')
                         info = verify_image(output,a['sha256'])
-                        if info != (a.get('width'),a.get('height'),a.get('format')): raise ValueError('图片尺寸或格式不符')
+                        # Compare format names case-insensitively without changing
+                        # the manifest payload used for immutable attempt history.
+                        declared_format = a.get('format')
+                        if not isinstance(declared_format, str) or info != (a.get('width'),a.get('height'),declared_format.upper()):
+                            raise ValueError('图片尺寸或格式不符')
                     elif a.get('status') in ('ready','needs_review') or any(a.get(f) is not None for f in ('sha256','width','height','format')):
                         raise ValueError('候选图片缺失或空结果元数据无效')
                     pair = (item['slot_id'],number); payload = encode(a)
@@ -191,7 +233,7 @@ class SkillJobs:
         request = json.loads(batch['request'])
         copy_revision = self.library.query('SELECT revision FROM copy_drafts WHERE draft_id=?', (batch['draft_id'],))[0]['revision']
         if (detail['draft']['revision'] != batch['expected_revision'] or copy_revision != batch['copy_revision']
-                or detail['product'] != request['product_snapshot']
+                or not product_matches_request(detail['product'], request)
                 or [s['id'] for s in detail['slots'] if s['active']] != [t['slot_id'] for t in request['targets']]):
             raise ValueError('当前图文或商品已变化，旧任务包不能继续复制执行指令；请重新准备任务包。')
         text = '$xhs-app-image-assistant\n请处理单篇任务包：'+str(self.directory(batch)/'request.json')
@@ -223,7 +265,7 @@ class SkillJobs:
             def change(c,draft):
                 if draft['product_id'] != batch['product_id']: raise ValueError('商品已改变')
                 product = rows(c,'SELECT * FROM products WHERE id=?',(batch['product_id'],))[0]
-                if product != request['product_snapshot']: raise ValueError('商品资料已变化，请重新打包')
+                if not product_matches_request(product, request): raise ValueError('商品资料已变化，请重新打包')
                 if c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(draft['id'],)).fetchone()[0] != batch['copy_revision']:
                     raise ValueError('笔记文案已变化，请重新打包核对')
                 active = rows(c,'SELECT * FROM image_slots WHERE draft_id=? AND active=1 ORDER BY position,rowid',(draft['id'],))

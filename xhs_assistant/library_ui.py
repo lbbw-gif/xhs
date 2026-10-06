@@ -167,6 +167,7 @@ class LibraryWidget(QWidget):
         button('全选当前列表',lambda:self.check_notes(True),nt)
         button('清空勾选',lambda:self.check_notes(False),nt)
         self.delete_notes_button=button('删除勾选笔记',self.delete_notes,nt);nt.addStretch()
+        self.note_count=QLabel('当前赛道共 0 篇笔记 · 已勾选 0 篇');nt.addWidget(self.note_count)
         nv.addWidget(QLabel('对标笔记可重复使用；勾选后可删除未被任务引用的笔记。这里只显示当前赛道的资料。'))
         ns=QSplitter();nv.addWidget(ns,1);self.note_list=QListWidget();ns.addWidget(self.note_list)
         nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
@@ -193,6 +194,7 @@ class LibraryWidget(QWidget):
         self.tracks.currentIndexChanged.connect(self.refresh);self.search.textChanged.connect(self.render_lists)
         self.product_list.currentRowChanged.connect(self.show_product);self.product_list.itemDoubleClicked.connect(self.edit_product)
         self.note_list.currentRowChanged.connect(self.show_note);self.version.currentIndexChanged.connect(self.show_version)
+        self.note_list.itemChanged.connect(self.update_note_count)
         self.refresh_all()
 
     def build_navigation(self, layout, product, note, settings):
@@ -447,6 +449,13 @@ class LibraryWidget(QWidget):
             item=QListWidgetItem(label+'\n'+str(len(json.loads(n['images'])))+' 张图片'+(' · 有缺失项' if warnings else ''))
             item.setData(Qt.UserRole,n);item.setFlags(item.flags()|Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Unchecked);self.note_list.addItem(item)
+        self.update_note_count()
+
+    def update_note_count(self, *_):
+        checked=sum(self.note_list.item(i).checkState()==Qt.Checked for i in range(self.note_list.count()))
+        filtered=f' · 搜索结果 {self.note_list.count()} 篇' if self.search.text().strip() else ''
+        self.note_count.setText(f'当前赛道共 {len(self.notes)} 篇笔记'+filtered+f' · 已勾选 {checked} 篇')
+
     def show_product(self,*args):
         item=self.product_list.currentItem()
         self.delete_product_button.setEnabled(item is not None)

@@ -73,8 +73,12 @@ class ReviewPreview(QWidget):
         self.text.setAccessibleName('成稿标题、正文和话题'); self.text.setFrameShape(QFrame.NoFrame)
         right.addWidget(self.text, 1)
         self.product = QLabel(); self.product.setTextFormat(Qt.PlainText); self.product.setWordWrap(True)
-        self.product.setStyleSheet('background:#f4f7f5; padding:14px; border-radius:8px;')
-        right.addWidget(self.product)
+        product_card=QFrame();product_card.setStyleSheet('background:#f4f7f5;border-radius:8px;')
+        product_layout=QHBoxLayout(product_card);product_layout.setContentsMargins(12,10,12,10)
+        self.product_image=QLabel('暂无图片');self.product_image.setFixedSize(76,76)
+        self.product_image.setAlignment(Qt.AlignCenter);self.product_image.setAccessibleName('关联商品图片')
+        product_layout.addWidget(self.product_image);product_layout.addWidget(self.product,1)
+        right.addWidget(product_card)
         self.status = QLabel(); self.status.setWordWrap(True); right.addWidget(self.status)
         self.split.addWidget(words); self.split.setSizes([600, 460])
 
@@ -102,6 +106,11 @@ class ReviewPreview(QWidget):
         self.metrics.setText(title_hint(values.get('title', ''))+f'  ·  {len(slots)} 张图片')
         product = detail['product'] if detail else {}
         self.product.setText('关联商品\n'+(product.get('name') or product.get('external_id') or '未选择商品')+'\n'+product.get('external_id', ''))
+        paths=detail.get('product_paths',[]) if detail else []
+        pix=QPixmap(str(paths[0])) if paths else QPixmap()
+        self.product_image.clear()
+        if pix.isNull():self.product_image.setText('暂无图片')
+        else:self.product_image.setPixmap(pix.scaled(76,76,Qt.KeepAspectRatio,Qt.SmoothTransformation))
         self.status.setText('已确认并加入发布清单' if state.get('review') and state.get('queued') else
             '内容已变更，需重新确认后再发布。' if state.get('queued') and not state.get('review') else
             '请核对封面、图片细节和全文，再确认加入发布清单。')

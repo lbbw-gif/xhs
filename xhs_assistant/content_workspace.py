@@ -1,6 +1,6 @@
 """Four production stages around the existing persistent business controllers."""
 import json
-from PySide6.QtCore import Qt, QSignalBlocker, QTimer
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, QTimer
 from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSplitter, QScrollArea, QDialog, QComboBox, QPlainTextEdit, QSizePolicy)
 from .content_progress import ContentProgress
@@ -73,6 +73,17 @@ class ContentWorkspace:
         self.preview_image = ImagePreview(); self.preview_image.setFixedHeight(230)
         self.preview_image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         pv.addWidget(self.preview_image)
+        from .library_ui import Gallery
+        self.preview_counter = label('暂无图片'); pv.addWidget(self.preview_counter)
+        self.preview_gallery = Gallery()
+        self.preview_gallery.setIconSize(QSize(48, 60))
+        self.preview_gallery.setGridSize(QSize(66, 82)); self.preview_gallery.setSpacing(3)
+        self.preview_gallery.setFixedHeight(110); self.preview_gallery.setWrapping(False)
+        self.preview_gallery.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.preview_gallery.setAccessibleName('笔记图片，选择缩略图切换，双击放大')
+        self.preview_gallery.currentRowChanged.connect(self.select_preview_image)
+        self.preview_signature = None; self.preview_slots = []
+        pv.addWidget(self.preview_gallery)
         self.preview_title = label(); self.preview_title.setObjectName('sectionHeading'); pv.addWidget(self.preview_title)
         self.preview_body = label(); pv.addWidget(self.preview_body)
         self.preview_topics = label(); self.preview_topics.setStyleSheet('color: #2578a0;'); pv.addWidget(self.preview_topics)
@@ -129,6 +140,8 @@ class ContentWorkspace:
 
     def copy_changed(self):
         if self.ui.copy.loading: return
+        if self.index == 0:
+            self.primary.setEnabled(self.ui.host.future is None and self.ui.copy.future is None and not self.ui.copy.fill_locked)
         self.schedule_refresh()
 
     def switch(self, index):
@@ -146,6 +159,12 @@ class ContentWorkspace:
                 with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(self.index)
                 for i,b in enumerate(self.buttons):b.setChecked(i==self.index)
                 self.message.setText(str(exc));return
+        if index > 0 and ui.detail:
+            d = ui.detail['draft']
+            if not self.service.state(d['track_id'], d['id'])['copy_edited']:
+                with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(self.index)
+                for i,b in enumerate(self.buttons): b.setChecked(i==self.index)
+                self.message.setText('请先手动编辑文案，或采用 AI 改写结果，再继续。'); return
         if index == 1 and self.index != 1: ui.skill_workspace.restore_confirmed()
         self.index = index
         with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(index)
@@ -176,6 +195,9 @@ class ContentWorkspace:
                 self.state = self.service.state(d['track_id'], d['id'])
                 if ui.copy.dirty: self.state.update(copy=False, review=False)
             state = self.state
+            if detail and self.index > 0 and not state.get('copy_edited'):
+                self.index = 0
+                with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(0)
             if self.index == 3 and (not state.get('clean') or state.get('running')):
                 self.index=2
                 with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(2)
@@ -213,7 +235,7 @@ class ContentWorkspace:
             self.primary.setText(action)
             enabled = bool(detail) and ui.host.future is None and not ui.copy.fill_locked
             if self.index in (1,2,3) and ui.processing.running: enabled = False
-            if self.index == 0 and ui.copy.future is not None: enabled = False
+            if self.index == 0 and (ui.copy.future is not None or not (state.get('copy_edited') or ui.copy.dirty)): enabled = False
             if self.index == 3: enabled = enabled and ready and not (state.get('review') and state.get('queued'))
             image_error = ui.skill_workspace.adoption_plan()[1] if self.index == 1 else ''
             if image_error: enabled = False
@@ -225,6 +247,8 @@ class ContentWorkspace:
                 image_error or '默认采用各图当前展示的成品；只有不满意的图片才勾选“需要重做”',
                 f"已处理 {state.get('processed',0)} / {state.get('total',0)} 张 · 原图和成品版本保留",
                 '核对最终图片与文案后确认 · 加入清单不会立即发布']
+            if self.index == 0 and not (state.get('copy_edited') or ui.copy.dirty):
+                messages[0] = '请先手动编辑文案，或采用 AI 改写结果，再继续。'
             self.message.setText(messages[self.index] if detail else '选择商品并新建笔记，或选择左侧已有笔记。')
             if detail:
                 values = ui.copy.values()
@@ -232,16 +256,38 @@ class ContentWorkspace:
                 self.preview_title.setText(values['title']); self.preview_body.setText(values['body'])
                 self.preview_topics.setText('  '.join('#'+topic for topic in parse_topics(values['topics'])) or '暂无话题')
                 slots = ui.active_slots()
-                self.preview_image.display(slots[0]['path'] if slots else None)
+                self.refresh_preview_images(d['id'], slots)
                 if self.index == 3:
                     self.review_preview.refresh(detail, values, state, slots)
             else:
                 self.preview_title.clear(); self.preview_body.clear(); self.preview_topics.clear(); self.preview_image.display()
+                self.refresh_preview_images(None, [])
                 self.review_preview.refresh(None, {}, {}, [])
             self.adapt()
             self.refresh_clean_sources()
         finally:
             self.refreshing = False
+
+    def refresh_preview_images(self, key, slots):
+        signature = (key, tuple((s['id'], str(s['path'])) for s in slots))
+        if signature == self.preview_signature: return
+        previous = self.preview_gallery.currentRow()
+        selected = self.preview_slots[previous]['id'] if 0 <= previous < len(self.preview_slots) else None
+        if not self.preview_signature or self.preview_signature[0] != key: selected = None
+        self.preview_signature = signature; self.preview_slots = slots
+        with QSignalBlocker(self.preview_gallery):
+            self.preview_gallery.set_images([s['path'] for s in slots])
+            for i in range(len(slots)):
+                self.preview_gallery.item(i).setText('封面' if i == 0 else str(i+1))
+            row = next((i for i,s in enumerate(slots) if s['id'] == selected), 0) if slots else -1
+            self.preview_gallery.setCurrentRow(row)
+        self.select_preview_image(row)
+
+    def select_preview_image(self, row):
+        total = len(self.preview_slots)
+        valid = 0 <= row < total
+        self.preview_image.display(self.preview_slots[row]['path'] if valid else None)
+        self.preview_counter.setText((('封面' if row == 0 else '图片')+f' · {row+1} / {total} · 双击缩略图放大') if valid else '暂无图片')
 
     def refresh_clean_sources(self):
         from PySide6.QtGui import QIcon, QPixmap
@@ -393,6 +439,7 @@ QWidget#contentWorkspace QPushButton:hover { background:#edf5f0; border-color:#9
 QWidget#contentWorkspace QPushButton:focus { border:2px solid #246e60; }
 QWidget#contentWorkspace QPushButton#flowPrimary { background:#246e60; color:white; border-color:#246e60; font-weight:600; }
 QWidget#contentWorkspace QPushButton:disabled { background:#f2f4f2; color:#7a8780; }
+QWidget#contentWorkspace QPushButton#flowPrimary:disabled { background:#f2f4f2; color:#7a8780; border-color:#dce5df; }
 QWidget#contentWorkspace QPushButton#flowStep { border-color:transparent; background:transparent; text-align:left; padding:9px 16px; }
 QWidget#contentWorkspace QPushButton#flowStep[complete=true] { color:#246e60; }
 QWidget#contentWorkspace QPushButton#flowStep:checked { background:#eaf3ee; border-color:#b9d5c6; color:#246e60; }

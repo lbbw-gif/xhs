@@ -4,17 +4,14 @@ from test_xhs_page import chromium, page
 from xhs_assistant.browser_fill import FillError
 from xhs_assistant.integrations.xhs_page import XhsPage, read_account
 from xhs_assistant.integrations.topic_search import TopicSearch
-from xhs_assistant.pinyin_input import CompositionWriter
 
 
 @pytest.fixture
 def topic_page(page, monkeypatch):
-    original = CompositionWriter.__init__
-    monkeypatch.setattr(CompositionWriter,'__init__',lambda self,p,c: original(self,p,c,delay_ms=0))
     original_search = TopicSearch.__init__
     monkeypatch.setattr(TopicSearch,'__init__',lambda self,p,g,c: original_search(self,p,g,c,timeout=.6,quiet=.05))
     page.evaluate('''()=>{
-      window.topicMode='new';window.topicClicks=[];window.composedWithHash=false;
+      window.topicMode='new';window.topicClicks=[];window.inputEvents=[];window.editorReads=0;
       const box=document.createElement('div');box.id='creator-editor-topic-container';document.body.append(box);
       window.renderTopics=(name,mode)=>{
         box.replaceChildren();
@@ -34,7 +31,10 @@ def topic_page(page, monkeypatch):
         if(mode==='similar')add(name+'相似',false);
       };
       const editor=document.querySelector('.tiptap');
-      editor.addEventListener('compositionstart',()=>{if(editor.innerText.includes('#'))composedWithHash=true;});
+      for(const type of ['compositionstart','compositionupdate','compositionend','paste','input','keydown'])
+        editor.addEventListener(type,e=>inputEvents.push({type:e.type,key:e.key,data:e.data,
+          text:editor.innerText,inputType:e.inputType}));
+      Object.defineProperty(editor,'editor',{get(){editorReads++;throw Error('Forbidden editor command');}});
       const update=()=>{const copy=editor.cloneNode(true);copy.querySelectorAll('a.tiptap-topic').forEach(e=>e.remove());
         const match=copy.textContent.match(/#([^#\\s]+)$/);if(match)renderTopics(match[1],topicMode);};
       editor.addEventListener('input',update);editor.addEventListener('keyup',update);
@@ -52,14 +52,19 @@ def test_same_name_priority_or_create_and_preserve_copy(topic_page,mode,create):
     assert a.read_copy()['body']=='原正文🤍\n第二段'
     assert p.evaluate('topicClicks.map(e=>e.create)')==[create,create]
     assert not any('秒后确认新建' in stage for stage in stages)
-    # The topic name is composed before the # trigger; no popup-active composition.
-    # The second topic still has an existing tag containing #, so test first separately below.
+    assert p.evaluate('editorReads') == 0
 
 
-def test_first_topic_no_composition_with_hash(topic_page):
+def test_topic_keys_start_with_hash_and_are_separated_without_composition(topic_page):
     p=topic_page;a=XhsPage(p,p,read_account(p))
-    a.fill_copy({'title':'标题','body':'正文','topics':'流苏蝴蝶结耳夹'})
-    assert p.evaluate('composedWithHash') is False
+    a.fill_copy({'title':'标题','body':'正文','topics':'流苏蝴蝶结耳夹,ABC耳饰'})
+    events=p.evaluate('inputEvents')
+    assert not any(e['type'].startswith('composition') for e in events)
+    assert sum(e['type']=='paste' for e in events) == 1  # The complete body only.
+    typed=[e['data'] for e in events if e['type']=='input' and e['inputType']=='insertText']
+    assert ''.join(typed) == '#流苏蝴蝶结耳夹 #ABC耳饰'
+    assert any(e['type']=='keydown' and e['key']=='Enter' for e in events)
+    assert p.evaluate('editorReads') == 0
 
 
 @pytest.mark.parametrize('change',['none','body','topic','id','images','product'])
@@ -135,15 +140,11 @@ def test_wrong_new_topic_readback_stops_without_retry(topic_page):
     assert len(p.evaluate('topicClicks'))==1
 
 
-def test_residual_or_user_edit_never_creates(topic_page, monkeypatch):
-    original=CompositionWriter.write
-    def corrupt(self,field,text,stage,**kwargs):
-        result=original(self,field,text,stage,**kwargs)
-        if stage.startswith('拼音填写话题'):
-            field.evaluate("e=>e.append(document.createTextNode('lius'))")
-        return result
-    monkeypatch.setattr(CompositionWriter,'write',corrupt)
+def test_residual_or_user_edit_never_creates(topic_page):
     p=topic_page
+    p.evaluate('''()=>document.querySelector('.tiptap').addEventListener('input',e=>{
+      if(e.currentTarget.textContent.endsWith('#耳饰'))e.currentTarget.append('额外输入');
+    })''')
     with pytest.raises(FillError,match='输入内容'):
         XhsPage(p,p,read_account(p)).fill_copy({'title':'标题','body':'正文','topics':'耳饰'})
     assert p.evaluate('topicClicks')==[]

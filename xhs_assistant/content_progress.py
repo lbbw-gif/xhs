@@ -1,6 +1,7 @@
 """Persistent production progress, derived from the current business revisions."""
 from .library import rows
 from .title_policy import count_title
+from .copywriting import copy_was_edited
 
 
 class ContentProgress:
@@ -25,7 +26,9 @@ class ContentProgress:
             made = sum(bool(s['adopted_version_id']) for s in slots)
             clean = sum(bool(s['processed']) for s in slots)
             total = len(slots)
-            return dict(copy=copy_ok and (confirmation.get('copy_revision') == copy['revision'] or reviewed),
+            edited = copy_was_edited(c, key)
+            return dict(copy=copy_ok and edited and (confirmation.get('copy_revision') == copy['revision'] or reviewed),
+                copy_edited=edited,
                 images=bool(total and (made == total or confirmation.get('image_revision') == draft[0]['revision'])),
                 clean=bool(total and clean == total), review=reviewed and copy_ok,
                 copy_valid=copy_ok, total=total, made=made, processed=clean, queued=queued,
@@ -52,6 +55,8 @@ class ContentProgress:
             if not draft: raise ValueError('任务不属于当前赛道。')
             value = rows(c, 'SELECT * FROM copy_drafts WHERE draft_id=?', (key,))[0] if kind == 'copy' else draft[0]
             if value['revision'] != revision: raise ValueError('内容已变化，请刷新后重新确认。')
+            if kind == 'copy' and not copy_was_edited(c, key):
+                raise ValueError('请先手动编辑文案，或采用 AI 改写结果，再继续。')
             if kind == 'copy' and (not value['title'].strip() or not value['body'].strip() or count_title(value['title']) > 20):
                 raise ValueError('请填写正文以及 20 字以内的标题。')
             if kind == 'image' and not c.execute('SELECT 1 FROM image_slots WHERE draft_id=? AND active=1', (key,)).fetchone():

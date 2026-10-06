@@ -503,10 +503,10 @@ class ProductionWidget(QWidget):
         def load():
             products = self.host.service.list_products(track)
             return products, service.list_drafts(track), {p['id']: service.statistics(track, p['id']) for p in products}, {
-                p['id']: self.host.service.paths(p['images']) for p in products}
+                p['id']: self.host.service.paths(p['images']) for p in products}, self.host.service.db.get('last_content_product:'+track)
         def finish(value):
             if track != self.host.current_track(): return
-            products, self.records, self.stats, paths = value
+            products, self.records, self.stats, paths, remembered = value
             with QSignalBlocker(self.products):
                 for p in products:
                     self.products.addItem((p['name'] or '未命名商品')+' · '+p['external_id'], p['id'])
@@ -514,6 +514,7 @@ class ProductionWidget(QWidget):
                     self.products.setItemData(self.products.count()-1, dict(name=p['name'],external_id=p['external_id'],paths=[str(path) for path in paths[p['id']]]), PRODUCT_ROLE)
                     self.products.setItemData(self.products.count()-1, p['name']+'\nID：'+p['external_id'], Qt.ToolTipRole)
                 i = self.products.findData(product)
+                if i < 0: i = self.products.findData(remembered)
                 if i >= 0: self.products.setCurrentIndex(i)
             self.host.plan_form.sync()
             self.filter_product(select=False)
@@ -529,6 +530,14 @@ class ProductionWidget(QWidget):
             with QSignalBlocker(self.task_filter): self.task_filter.setCurrentIndex(self.task_filter.findData(self.active_filter))
             with QSignalBlocker(self.queue_only): self.queue_only.setChecked(self.active_queue_only)
             return
+        track=self.host.current_track();product=self.products.currentData()
+        if track and product:
+            try:
+                preference='last_content_product:'+track
+                if self.host.service.db.get(preference)!=product:self.host.service.db.set(preference,product)
+            except Exception as exc:
+                with QSignalBlocker(self.products):self.products.setCurrentIndex(self.products.findData(self.active_product))
+                self.saved.setText('商品选择未保存：'+str(exc));return
         selected = self.copy.key
         self.copy.clear_view(); self.clear_detail()
         self.active_product = self.products.currentData(); self.active_filter = self.task_filter.currentData()

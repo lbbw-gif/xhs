@@ -2,11 +2,12 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QUrl, Signal, QSize
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices, QPixmap, QIcon
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QScrollArea, QCheckBox, QLineEdit, QPlainTextEdit, QDialog,
-    QDialogButtonBox, QFileDialog, QApplication, QFormLayout, QSizePolicy, QGridLayout, QFrame)
-from .skill_jobs import SkillJobs, safe_path
+    QDialogButtonBox, QFileDialog, QApplication, QFormLayout, QSizePolicy, QStackedWidget, QListWidget, QListWidgetItem, QFrame,
+    QStyledItemDelegate, QStyleOptionViewItem, QStyle)
+from .skill_jobs import SkillJobs, safe_path, product_matches_request
 
 
 STATES = {'prepared':'已准备／等待执行','running':'修图中','paused':'已暂停','awaiting_review':'等待确认'}
@@ -48,24 +49,75 @@ class CardImage(QLabel):
         super().keyPressEvent(event)
 
 
+class ThumbnailTileDelegate(QStyledItemDelegate):
+    def sizeHint(self,option,index): return QSize(140,120)
+
+    def paint(self,painter,option,index):
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QColor
+        painter.save();rect=option.rect
+        painter.fillRect(rect,QColor('#eaf1fd' if option.state & QStyle.State_Selected else '#ffffff'))
+        icon=index.data(Qt.DecorationRole)
+        if icon:
+            pix=icon.pixmap(QSize(62,70))
+            painter.drawPixmap(rect.x()+(rect.width()-pix.width())//2,rect.y()+4,pix)
+        brush=index.data(Qt.ForegroundRole)
+        painter.setPen(brush.color() if brush else QColor('#314e45'))
+        painter.drawText(QRect(rect.x(),rect.y()+76,rect.width(),40),Qt.AlignCenter,index.data(Qt.DisplayRole) or '')
+        if option.state & QStyle.State_HasFocus:
+            painter.setPen(QColor('#245dc1'));painter.drawRect(rect.adjusted(1,1,-2,-2))
+        painter.restore()
+
+
 class CardGrid(QWidget):
-    """Reflow existing cards without recreating their selections or versions."""
+    """One comparison at a time; all version and redo controls stay alive."""
     def __init__(self):
-        super().__init__(); self.cards = []; self.columns = 0
-        self.grid = QGridLayout(self); self.grid.setContentsMargins(0,0,0,0); self.grid.setSpacing(12)
+        super().__init__(); self.cards = []
+        layout=QHBoxLayout(self);layout.setContentsMargins(0,0,0,0)
+        self.stack=QStackedWidget();layout.addWidget(self.stack,1)
+        self.gallery=QListWidget();self.gallery.setViewMode(QListWidget.ListMode)
+        self.gallery.setItemDelegate(ThumbnailTileDelegate(self.gallery))
+        self.gallery.setIconSize(QSize(62,70));self.gallery.setGridSize(QSize(144,120))
+        self.gallery.setWrapping(False);self.gallery.setFixedWidth(164)
+        self.gallery.setWordWrap(True);self.gallery.setTextElideMode(Qt.ElideNone)
+        self.gallery.setResizeMode(QListWidget.Adjust)
+        self.gallery.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.gallery.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.gallery.setAccessibleName('选择要对照的图片，方向键切换')
+        layout.insertWidget(0,self.gallery);self.gallery.currentRowChanged.connect(self.select)
+        self.previous=QPushButton('‹',self.stack);self.following=QPushButton('›',self.stack)
+        for button,title,step in ((self.previous,'上一张',-1),(self.following,'下一张',1)):
+            button.setFixedSize(42,64);button.setToolTip(title);button.setAccessibleName(title)
+            button.setStyleSheet('QPushButton {background:#314e45;color:white;border-radius:12px;font-size:30px;} QPushButton:disabled {background:#aebbb6;}')
+            button.clicked.connect(lambda checked=False,d=step:self.gallery.setCurrentRow(self.gallery.currentRow()+d))
+            button.hide()
 
     def reflow(self):
-        columns = 2 if self.width() >= 680 else 1
-        if columns == self.columns: return
-        self.columns = columns
-        while self.grid.count(): self.grid.takeAt(0)
-        for i in range(self.grid.rowCount()): self.grid.setRowStretch(i,0)
-        for i, card in enumerate(self.cards): self.grid.addWidget(card, i//columns, i%columns)
-        for i in range((len(self.cards)+columns-1)//columns): self.grid.setRowStretch(i,1)
-        self.grid.setColumnStretch(0, 1); self.grid.setColumnStretch(1, 1 if columns == 2 else 0)
+        for card in self.cards:
+            if self.stack.indexOf(card)<0:self.stack.addWidget(card)
+        self.position_buttons()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event); self.reflow()
+    def position_buttons(self):
+        y=max(0,(self.stack.height()-64)//2)
+        self.previous.move(12,y);self.following.move(max(12,self.stack.width()-54),y)
+        self.previous.raise_();self.following.raise_()
+
+    def select(self,index):
+        if not 0<=index<self.stack.count():return
+        self.stack.setCurrentIndex(index)
+        self.gallery.scrollToItem(self.gallery.item(index),QListWidget.PositionAtCenter)
+        self.previous.setEnabled(index>0);self.following.setEnabled(index<self.stack.count()-1)
+        self.position_buttons()
+
+    def enterEvent(self,event):
+        super().enterEvent(event)
+        if self.stack.count()>1:self.previous.show();self.following.show();self.position_buttons()
+
+    def leaveEvent(self,event):
+        super().leaveEvent(event);self.previous.hide();self.following.hide()
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event);self.position_buttons()
 
 
 class ResultMessage(QLabel):
@@ -78,7 +130,7 @@ class ResultMessage(QLabel):
 class ReferenceDialog(QDialog):
     def __init__(self, parent, detail, config):
         super().__init__(parent); self.setWindowTitle('确认商品参考与修图要求'); self.resize(720,540)
-        self.config = config; self.product_paths = list(config.get('product_paths') or map(str,detail['product_paths']))
+        self.config = config; self.product_paths = list(config.get('product_paths', map(str,detail['product_paths'])))
         self.wearing_paths = list(config.get('wearing_paths',[]))
         layout = QVBoxLayout(self)
         name = QLabel(detail['product']['name']+' · '+detail['product']['external_id']); name.setWordWrap(True); layout.addWidget(name)
@@ -88,11 +140,13 @@ class ReferenceDialog(QDialog):
         for label,role in [('选择商品参考图','product'),('补充佩戴参考','wearing')]:
             button = QPushButton(label); row.addWidget(button); button.clicked.connect(lambda _,r=role:self.choose(r))
         clear = QPushButton('清空佩戴参考'); row.addWidget(clear); clear.clicked.connect(self.clear_wearing)
+        self.remove_button=QPushButton('移除选中参考');row.addWidget(self.remove_button)
+        self.remove_button.clicked.connect(self.remove_selected)
         self.count = QLabel(); layout.addWidget(self.count)
         form = QFormLayout(); layout.addLayout(form)
         self.size = QLineEdit(config.get('product_size',detail['product'].get('specs',''))); form.addRow('尺寸信息',self.size)
         self.instructions = QPlainTextEdit(config.get('instructions','替换耳饰，保留人物、场景、数量与构图。')); form.addRow('修改要求',self.instructions)
-        hint = QLabel('本次确认按商品记忆；每篇冻结独立快照。修改后需生成新包，旧包保留。'); hint.setWordWrap(True); layout.addWidget(hint)
+        hint = QLabel('商品图和尺寸与商品库共用，保存后同步；佩戴参考与修图要求按商品记忆。旧任务包保留原快照，新包使用新资料。移除不删除原始文件。'); hint.setWordWrap(True); layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); layout.addWidget(buttons)
         buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject); self.refresh()
 
@@ -105,13 +159,21 @@ class ReferenceDialog(QDialog):
 
     def clear_wearing(self): self.wearing_paths=[]; self.refresh()
 
+    def remove_selected(self):
+        item=self.gallery.currentItem()
+        if item is None:return
+        role,index=item.data(Qt.UserRole+1)
+        paths=self.product_paths if role=='商品' else self.wearing_paths
+        paths.pop(index);self.refresh()
+
     def refresh(self):
         from PySide6.QtWidgets import QListWidgetItem
         from PySide6.QtGui import QIcon
         self.gallery.clear()
         for role,paths in [('商品',self.product_paths),('佩戴',self.wearing_paths)]:
-            for path in paths:
-                item=QListWidgetItem(QIcon(QPixmap(path)),role); item.setToolTip(path); self.gallery.addItem(item)
+            for index,path in enumerate(paths):
+                item=QListWidgetItem(QIcon(QPixmap(path)),role); item.setToolTip(path)
+                item.setData(Qt.UserRole,path);item.setData(Qt.UserRole+1,(role,index));self.gallery.addItem(item)
         self.count.setText(f'商品参考 {len(self.product_paths)} 张 · 佩戴参考 {len(self.wearing_paths)} 张')
 
     def value(self):
@@ -138,7 +200,9 @@ class SkillWorkspace(QWidget):
         self.batches.currentIndexChanged.connect(self.render)
         status_row=QHBoxLayout();layout.addLayout(status_row)
         self.status=QLabel(); self.status.setWordWrap(True); self.status.setTextFormat(Qt.PlainText); status_row.addWidget(self.status,1)
-        self.reference_toggle=QPushButton('商品参考、尺寸与要求');self.reference_toggle.setCheckable(True);status_row.addWidget(self.reference_toggle)
+        self.reference_toggle=QPushButton('本任务包参考（快照）');self.reference_toggle.setCheckable(True);status_row.addWidget(self.reference_toggle)
+        self.edit_references_button=QPushButton('编辑商品参考、尺寸与要求');status_row.addWidget(self.edit_references_button)
+        self.edit_references_button.clicked.connect(self.edit_references)
         self.reference_panel=None
         self.reference_toggle.toggled.connect(lambda shown:self.reference_panel.setVisible(shown) if self.reference_panel else None)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); layout.addWidget(self.scroll,1)
@@ -198,7 +262,8 @@ class SkillWorkspace(QWidget):
     def sync_batches(self):
         selected=self.batches.currentData(); draft=self.detail['draft']['id'] if self.detail else None
         versions=self.confirmed_versions()
-        candidates=[b for b in self.snapshot.get('batches',[]) if b['draft_id']==draft and self.batch_current(b)]
+        candidates=[b for b in self.snapshot.get('batches',[]) if b['draft_id']==draft]
+        candidates.sort(key=lambda b:not self.batch_current(b))
         if self.restore_selection or not selected:
             scored=[(sum(bool(a['adopted_version']) and a['adopted_version']==versions.get(a['slot_id']) for a in self.snapshot.get('attempts',{}).get(b['id'],[])),b['id']) for b in candidates]
             if scored and max(n for n,_ in scored)>0:selected=max(scored,key=lambda pair:pair[0])[1]
@@ -206,7 +271,7 @@ class SkillWorkspace(QWidget):
         with QSignalBlocker(self.batches):
             self.batches.clear()
             for b in candidates:
-                self.batches.addItem(b['created'][:19]+' · '+b['id'][:8]+' · '+STATES.get(b['state'],b['state']),b['id'])
+                self.batches.addItem(b['created'][:19]+' · '+b['id'][:8]+' · '+STATES.get(b['state'],b['state'])+(' · 仅查看旧结果' if not self.batch_current(b) else ''),b['id'])
             index=self.batches.findData(selected); self.batches.setCurrentIndex(index if index>=0 else 0)
         self.render()
 
@@ -227,7 +292,7 @@ class SkillWorkspace(QWidget):
         if not batch or not self.detail: return False
         request=json.loads(batch['request']);copy=self.ui.copy
         return (self.detail['draft']['revision']==batch['expected_revision']
-                and self.detail['product']==request['product_snapshot']
+                and product_matches_request(self.detail['product'],request)
                 and copy.current and not copy.dirty and copy.current['revision']==batch['copy_revision']
                 and [s['id'] for s in self.detail['slots'] if s['active']]==[t['slot_id'] for t in request['targets']])
 
@@ -244,7 +309,6 @@ class SkillWorkspace(QWidget):
         if b and not current:
             self.status.setText('所选任务包已过期，无法复制执行指令。请按当前用图重新准备任务包；旧结果保留。')
         self.status.setStyleSheet('color:#a65b00;font-weight:bold;' if b and not current else '')
-        if not current:b=None;values=[]
         related_jobs={a['processing_job']:self.snapshot.get('jobs',{}).get(a['processing_job']) for a in values if a['processing_job']}
         signature=(key,encode_view(values),encode_view(related_jobs),current,
                    tuple((s['id'],str(s['path'])) for s in self.detail['slots'] if s['active']) if self.detail else ())
@@ -252,6 +316,10 @@ class SkillWorkspace(QWidget):
         previous={r['slot']: (r['check'].isChecked(),r['combo'].currentData(),r['combo'].itemData(0)) for r in self.rows}
         if self.signature and self.signature[0]!=key:previous={}
         same_batch=bool(self.signature and self.signature[0]==key)
+        selected_slot=None
+        if same_batch and hasattr(self,'card_grid'):
+            index=self.card_grid.gallery.currentRow()
+            if 0<=index<len(self.rows):selected_slot=self.rows[index]['slot']
         self.signature=signature; self.rows=[]
         scroll_position=self.scroll.verticalScrollBar().value()
         reference_open=getattr(self, 'reference_toggle', None)
@@ -266,7 +334,7 @@ class SkillWorkspace(QWidget):
             reference_panel=QWidget();reference_box=QVBoxLayout(reference_panel);reference_box.setContentsMargins(0,0,0,0)
             self.reference_panel=reference_panel
             box.addWidget(reference_panel);reference_panel.setVisible(reference_open)
-            info=QLabel('尺寸：'+(request.get('product_size') or '按参考核对')+'\n要求：'+request['instructions']); info.setWordWrap(True); info.setTextFormat(Qt.PlainText); reference_box.addWidget(info)
+            info=QLabel('本任务包创建时的参考快照。修改或移除请点“编辑商品参考、尺寸与要求”，之后准备新包。\n尺寸：'+(request.get('product_size') or '按参考核对')+'\n要求：'+request['instructions']); info.setWordWrap(True); info.setTextFormat(Qt.PlainText); reference_box.addWidget(info)
             from .library_ui import Gallery
             from PySide6.QtWidgets import QListWidgetItem
             from PySide6.QtGui import QIcon
@@ -274,7 +342,9 @@ class SkillWorkspace(QWidget):
             references=Gallery();references.setIconSize(QSize(56,56));references.setFixedHeight(104);references.setWrapping(False);reference_box.addWidget(references)
             for ref in request['references']:
                 item=QListWidgetItem('商品参考' if ref['role']=='product' else '佩戴参考')
-                try:item.setIcon(QIcon(QPixmap(str(safe_path(self.service.directory(b),ref['path'])))))
+                try:
+                    path=str(safe_path(self.service.directory(b),ref['path']))
+                    item.setIcon(QIcon(QPixmap(path)));item.setData(Qt.UserRole,path)
                 except Exception:item.setText('缺少参考')
                 references.addItem(item)
             box.addWidget(self.card_grid,1)
@@ -282,12 +352,13 @@ class SkillWorkspace(QWidget):
                 card=QFrame();card.setObjectName('skillImageCard')
                 card.setStyleSheet('QFrame#skillImageCard {background: white; border: 1px solid #dce5e1; border-radius: 10px;}')
                 self.card_grid.cards.append(card)
+                thumb=QListWidgetItem();self.card_grid.gallery.addItem(thumb)
                 card_box=QVBoxLayout(card);card_box.setContentsMargins(10,10,10,10);card_box.setSpacing(6)
-                row={'slot':target['slot_id'], 'card':card}; heading=QHBoxLayout();card_box.addLayout(heading)
+                row={'slot':target['slot_id'], 'card':card, 'thumb':thumb, 'position':target['position']}; heading=QHBoxLayout();card_box.addLayout(heading)
                 heading.addWidget(QLabel('图 '+str(target['position'])+(' · 封面' if target['position']==1 else '')))
                 heading.addStretch()
                 row['check']=QCheckBox('需要重做');row['check'].setAccessibleName('需要重做图 '+str(target['position']));heading.addWidget(row['check'])
-                row['check'].setEnabled(bool(b))
+                row['check'].setEnabled(bool(current))
                 row['combo']=QComboBox();row['combo'].setMinimumContentsLength(8)
                 row['combo'].setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
                 row['combo'].setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
@@ -312,16 +383,34 @@ class SkillWorkspace(QWidget):
                 row['check'].toggled.connect(lambda checked,k=key,slot=row['slot']:self.set_redo(k,slot,checked))
                 pictures=QHBoxLayout();card_box.addLayout(pictures,1)
                 row['before']=CardImage();row['after']=CardImage()
+                row['before'].setMinimumHeight(180);row['after'].setMinimumHeight(180)
+                row['before'].setAlignment(Qt.AlignRight|Qt.AlignVCenter)
+                row['after'].setAlignment(Qt.AlignLeft|Qt.AlignVCenter)
+                for image in (row['before'],row['after']):
+                    image.setStyleSheet('background:transparent;')
                 for caption,label in ((('任务包原图' if b else '当前笔记用图'),row['before']),('AI 成品',row['after'])):
-                    column=QVBoxLayout();pictures.addLayout(column,1);column.addWidget(QLabel(caption))
+                    column=QVBoxLayout();pictures.addLayout(column,1)
+                    caption_label=QLabel(caption)
+                    caption_label.setAlignment(Qt.AlignRight if label is row['before'] else Qt.AlignLeft)
+                    column.addWidget(caption_label)
                     label.setAccessibleName('图 '+str(target['position'])+' '+caption+'，点击放大');column.addWidget(label)
                     label.clicked.connect(lambda r=row,t=target,batch=b:self.compare(batch,t,r['combo'].currentData()))
+                overview=QWidget();overview.setFixedWidth(170);overview_box=QVBoxLayout(overview)
+                overview_box.addStretch()
+                row['overview']=QLabel();row['overview'].setWordWrap(True)
+                row['overview'].setStyleSheet('color:#314e45;font-size:14px;')
+                overview_box.addWidget(row['overview'])
+                row['next_pending']=QPushButton('查看下一张待处理')
+                row['next_pending'].clicked.connect(self.next_pending)
+                overview_box.addWidget(row['next_pending']);overview_box.addStretch()
+                pictures.addWidget(overview)
                 try:row['before'].display(safe_path(self.service.directory(b),target['path']) if b else target['path'], '原图缺失')
                 except Exception:row['before'].display(placeholder='原图缺失')
                 actions=QHBoxLayout();card_box.addLayout(actions);actions.addWidget(row['combo'],1);actions.addWidget(enlarge)
                 row['issues']=QLabel();row['issues'].setTextFormat(Qt.PlainText);row['issues'].setWordWrap(True);card_box.addWidget(row['issues'])
                 def show(_,r=row,items=candidates,batch=b):
                     a=next((a for a in items if a['attempt']==r['combo'].currentData()),None)
+                    r['result_status']=a['value']['status'] if a else 'pending'
                     r['after'].display(placeholder='等待生成' if batch else '请按当前用图准备任务包');r['issues'].clear();r['issues'].hide()
                     if a:
                         v=a['value']; r['issues'].setText('；'.join(v['issues']));r['issues'].setVisible(bool(v['issues']))
@@ -330,12 +419,16 @@ class SkillWorkspace(QWidget):
                             try:r['after'].display(safe_path(self.service.directory(batch),v['output'],True), '结果文件不可用')
                             except Exception:r['after'].display(placeholder='结果文件不可用')
                         else:r['after'].display(placeholder=RESULTS.get(v['status'],'暂无成品'))
+                    self.update_thumbnail(r)
+                    self.update_overview()
                 row['combo'].currentIndexChanged.connect(show)
                 row['combo'].currentIndexChanged.connect(self.notify_flow)
                 show(0);self.rows.append(row)
         else:
             hint=QLabel('准备任务包后，在此逐张对照原图与 AI 成品。');hint.setWordWrap(True);box.addWidget(hint)
         self.card_grid.reflow()
+        self.update_overview()
+        self.card_grid.gallery.setCurrentRow(next((i for i,r in enumerate(self.rows) if r['slot']==selected_slot),0) if self.rows else -1)
         if not self.rows: box.addStretch()
         old=self.scroll.takeWidget()
         if old:old.deleteLater()
@@ -346,12 +439,55 @@ class SkillWorkspace(QWidget):
     def notify_flow(self, *_):
         if hasattr(self.ui, 'content_flow'): self.ui.content_flow.schedule_refresh()
 
+    def update_thumbnail(self,row):
+        from PySide6.QtGui import QIcon, QColor
+        pix=row['after'].source if not row['after'].source.isNull() else row['before'].source
+        row['thumb'].setIcon(QIcon(pix.scaled(62,70,Qt.KeepAspectRatio,Qt.SmoothTransformation)))
+        label='封面' if row['position']==1 else '图 '+str(row['position'])
+        status=row.get('result_status','pending')
+        available=not row['after'].source.isNull()
+        if row['check'].isChecked():state,color='需要重做','#a04a14'
+        elif status=='failed':state,color='生成失败','#bd3535'
+        elif status=='needs_input':state,color='待补充','#a04a14'
+        elif available and status=='needs_review':state,color='已生成 · 需复核','#a46a0a'
+        elif available and status=='ready':state,color='已生成','#23764d'
+        elif status in ('ready','needs_review'):state,color='文件异常','#bd3535'
+        else:state,color='待生成','#697782'
+        row['display_status']=state
+        row['thumb'].setText(label+'\n'+state)
+        row['thumb'].setForeground(QColor(color))
+        row['thumb'].setToolTip(label+' · '+row['combo'].currentText())
+        row['thumb'].setSizeHint(QSize(140,120))
+
+    def update_overview(self):
+        counts={}
+        for row in self.rows:
+            state=row.get('display_status','待生成');counts[state]=counts.get(state,0)+1
+        generated=sum(not r['after'].source.isNull() and r.get('result_status') in ('ready','needs_review') for r in self.rows)
+        summary=f'本篇生成进度\n\n已有 AI 图 {generated} / {len(self.rows)}\n\n'+'\n'.join(f'{state}：{count} 张' for state,count in counts.items())
+        for row in self.rows:
+            row['overview'].setText(summary)
+            row['next_pending'].setEnabled(any(r.get('display_status')!='已生成' for r in self.rows))
+
+    def next_pending(self):
+        index=self.card_grid.gallery.currentRow();count=len(self.rows)
+        for step in range(1,count+1):
+            candidate=(index+step)%count
+            if self.rows[candidate].get('display_status')!='已生成':
+                self.card_grid.gallery.setCurrentRow(candidate);return
+
     def set_redo(self, batch, slot, checked):
         self.redo_choices[batch,slot]=checked
+        for row in self.rows:
+            if row['slot']==slot:self.update_thumbnail(row)
+        self.update_overview()
         self.notify_flow()
 
     def adoption_plan(self):
         """Use displayed versions; redo and missing results block the entire action."""
+        batch=next((b for b in self.snapshot.get('batches',[]) if b['id']==self.batches.currentData()),None)
+        if batch and not self.batch_current(batch):
+            return [], '所选为旧任务包，仅可查看；当前图文或商品已变化，请重新准备任务包。'
         if any(r['check'].isChecked() for r in self.rows):
             return [], '请完成重做并检查结果后取消勾选，或取消“需要重做”后继续。'
         key=self.batches.currentData()
@@ -404,6 +540,27 @@ class SkillWorkspace(QWidget):
         previous.clicked.connect(lambda:show(-1));following.clicked.connect(lambda:show(1))
         show();dialog.exec()
 
+    def refresh_product_views(self):
+        host=self.ui.host;track=host.current_track()
+        host.products=host.service.list_products(track)
+        host.product_paths={p['id']:host.service.paths(p['images']) for p in host.products}
+        host.render_lists()
+        if self.detail:self.ui.reload(self.detail['draft']['id'])
+
+    def edit_references(self):
+        if not self.detail or self.ui.host.future is not None or not self.ui.flush_copy():return
+        track=self.ui.host.current_track();key=self.detail['draft']['id']
+        detail=self.service.production.detail(track,key);product=detail['product']['id']
+        dialog=ReferenceDialog(self,detail,self.service.preferences(product))
+        dialog.setWindowTitle('编辑商品参考、尺寸与要求')
+        if dialog.exec()!=QDialog.Accepted:return
+        config=dialog.value()
+        def ready(_):
+            self.refresh_product_views()
+            self.message.setText('商品资料已同步保存；旧任务包参考保持不变，准备新包时使用新资料。')
+        self.ui.host.busy(lambda:self.service.save_references(track,product,config),ready,
+            lambda e:self.message.setText('保存失败：'+str(e)),controls=self.ui.local_controls()+[self])
+
     def prepare(self, checked=False):
         if self.ui.host.future is not None or not self.ui.flush_copy():return
         records=self.ui.checked_tasks() if checked else ([self.detail['draft']] if self.detail else [])
@@ -425,6 +582,7 @@ class SkillWorkspace(QWidget):
             self.message.setText(f'已准备 {len(result[0])} 篇。'+('；'.join(result[1])))
             self.signature=None; self.snapshot=result[2];self.sync_batches();self.update_states()
             if result[0]:self.batches.setCurrentIndex(0)
+            self.refresh_product_views()
         self.ui.host.busy(work,ready,lambda e:self.message.setText(str(e)),controls=self.ui.local_controls()+[self])
 
     def copy_instruction(self, redo=False):
@@ -453,6 +611,7 @@ class SkillWorkspace(QWidget):
             batch=service.batch(key)
             return service.production.detail(batch['track_id'],batch['draft_id'])
         def ready(detail):
+            self.source=None  # Ignore a scan started before this adoption committed.
             self.snapshot=service.scan();self.signature=None
             self.ui.update_media_record(detail)
             self.message.setText('AI 成品已采用并保存。请进入“去暗水印”步骤，单独启动本地模型处理。')

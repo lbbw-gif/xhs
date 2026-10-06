@@ -13,7 +13,7 @@ if os.name == 'nt':
         Path(sys.executable).parent, Path(sys._base_executable).parent,
     ]))
 
-a = Analysis(['main.py'], pathex=[], binaries=[], datas=[('xhs_assistant/assets/pinyin', 'xhs_assistant/assets/pinyin')], hiddenimports=[],
+a = Analysis(['main.py'], pathex=[], binaries=[], datas=[], hiddenimports=[],
              hookspath=[], hooksconfig={}, runtime_hooks=[],
              excludes=['pytest', 'tkinter', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets'])
 pyz = PYZ(a.pure)

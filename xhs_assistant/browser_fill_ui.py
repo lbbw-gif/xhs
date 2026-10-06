@@ -179,9 +179,6 @@ class BrowserPanel(QWidget):
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
         account=dict(self.bound_account) if self.real_mode else dict(SIMULATED_ACCOUNT)
         adapter=WorkbenchPublisher(account) if self.real_mode else LocalPublicationAdapter(self.stop,self.local_scenario)
-        from .input_timing import load, sample
-        try:adapter.input_cpm=sample(load(library))
-        except ValueError as exc:self.status.setText(str(exc));return
         self.current_adapter=adapter;service=WorkbenchPublication(library)
         self.active_key=self.last_key=key;self.last_preview='';self.active_publishing=True
         def work():
@@ -229,9 +226,6 @@ class BrowserPanel(QWidget):
         if not p.flush_copy(): return
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
         adapter = self.adapter()
-        from .input_timing import load, sample
-        try:adapter.input_cpm=sample(load(library))
-        except ValueError as exc:self.status.setText(str(exc));return
         account = (dict(self.bound_account) if self.real_mode else
                    (dict(SIMULATED_ACCOUNT) if isinstance(adapter, LocalFillAdapter) else BrowserSettings(library.root).load()))
         service=BrowserFill(library)

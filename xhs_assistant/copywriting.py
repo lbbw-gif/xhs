@@ -10,6 +10,10 @@ LABELS = {'title': '标题', 'body': '正文', 'topics': '话题'}
 DEFAULT_PROMPT = '只修改与目标商品不同的特征，其余措辞、标点、表情和场景尽量保留。不得补造未提供的材质、尺寸、价格、功效等事实。'
 
 
+def copy_was_edited(c, key):
+    return bool(c.execute("SELECT 1 FROM copy_history WHERE draft_id=? AND (reason='手动编辑' OR reason LIKE '采用 AI 结果 %') LIMIT 1", (key,)).fetchone())
+
+
 def seed_copy(c, key):
     if c.execute('SELECT 1 FROM copy_drafts WHERE draft_id=?', (key,)).fetchone(): return
     source = rows(c, '''SELECT v.* FROM drafts d JOIN note_versions v ON v.id=d.source_version_id WHERE d.id=?''', (key,))
@@ -54,11 +58,11 @@ class Copywriting:
         return self.db.submit(read).result()
 
     @staticmethod
-    def update(c, key, row, values, reason, sources=None):
+    def update(c, key, row, values, reason, sources=None, force=False):
         if any(f not in FIELDS or not isinstance(v, str) for f, v in values.items()):
             raise ValueError('文案字段无效。')
         merged = {f: values.get(f, row[f]) for f in FIELDS}
-        if all(merged[f] == row[f] for f in FIELDS) and sources is None: return row['revision']
+        if all(merged[f] == row[f] for f in FIELDS) and sources is None and not force: return row['revision']
         revision = row['revision']+1
         c.execute('UPDATE copy_drafts SET revision=?,title=?,body=?,topics=?,sources=?,updated=? WHERE draft_id=?',
                   (revision, *(merged[f] for f in FIELDS), encode(sources) if sources is not None else row['sources'], now(), key))
@@ -69,7 +73,9 @@ class Copywriting:
         def write(c):
             row = self.require(c, track, key)
             if row['revision'] != revision: raise ValueError('草稿已变化，未覆盖。请保留编辑内容并重新核对。')
-            return self.update(c, key, row, values, '手动编辑')
+            # A user edit followed by undo still counts as reviewing the text.
+            # Keep that first edit in normal revision history, including backups.
+            return self.update(c, key, row, values, '手动编辑', force=not copy_was_edited(c, key))
         return self.db.submit(write).result()
 
     def preferences(self, track):

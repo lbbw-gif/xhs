@@ -30,6 +30,7 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         track,_,product,_=seed(w,tmp_path)
         keys=ui.service.create_plan(ui.service.preview(track,product,'spread',5,2))
         ui.reload(keys[0]);settle(w)
+        ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush()
         panel.prepare(True);assert '勾选' in panel.message.text()
         ui.check_tasks(True); confirmations=[]
         def confirm(dialog):confirmations.append(dialog.value());return QDialog.Accepted
@@ -96,6 +97,8 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
     try:
         track,_,product,_=seed(host,tmp_path)
         key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
+        from xhs_assistant.copywriting import Copywriting
+        Copywriting(host.service).save(track,key,1,{'title':'已核对标题'})
         service=SkillJobs(host.service);batch=service.prepare(track,key,{})
         value=result(service,batch);service.receive(batch['id'])
         service.adopt(batch['id'],[(a['slot_id'],1) for a in service.attempts(batch['id'])])
@@ -160,7 +163,8 @@ def test_redo_selection_and_returned_version_block_default_adoption(tmp_path):
     try:
         track,_,product,_=seed(host,tmp_path)
         keys=ui.service.create_plan(ui.service.preview(track,product,'spread',5,2))
-        ui.reload(keys[0]);settle(host);flow.switch(1)
+        ui.reload(keys[0]);settle(host)
+        ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush();flow.switch(1)
         service=SkillJobs(host.service);batch=service.prepare(track,keys[0],{})
         value=result(service,batch)
         # A partially returned package must not adopt even its available image.
@@ -180,6 +184,7 @@ def test_redo_selection_and_returned_version_block_default_adoption(tmp_path):
         panel.feedback.setText('调整比例');panel.copy_instruction(True)
         assert full_items[0]['slot_id'] in APP.clipboard().text()
         ui.reload(keys[1]);settle(host);ui.reload(keys[0]);settle(host);drain(panel)
+        flow.switch(1)
         assert panel.rows[0]['check'].isChecked()
         item=full_items[0];out=service.directory(batch)/'output'/'redo.png'
         Image.new('RGB',(50,70),'green').save(out)

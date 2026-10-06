@@ -50,7 +50,9 @@ def test_cards_default_selection_layout_zoom_and_submission(tmp_path,monkeypatch
         key=ui.service.create_plan(ui.service.preview(t,product,'boost',None,1))[0]
         d=ui.service.detail(t,key);ui.service.import_images(t,key,d['draft']['revision'],[ImageInput(p) for p in photos[:2]])
         s=SkillJobs(h.service);b=s.prepare(t,key,{});result(s,b);s.receive(b['id']);s.adopt(b['id'],[(a['slot_id'],1) for a in s.attempts(b['id'])])
-        ui.reload(key);settle(h);h.navigate('任务编排');w.resize(1920,1080);w.show();flow.switch(2)
+        ui.reload(key);settle(h)
+        ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush()
+        h.navigate('任务编排');w.resize(1920,1080);w.show();flow.switch(2)
         for _ in range(8):APP.processEvents()
         cards=flow.clean_cards
         assert len(cards.selected())==4 and cards.columns==4
