@@ -50,7 +50,6 @@ class Review:
 
     def errors(self, snapshot):
         errors = []
-        if not snapshot['product']['external_id'].strip(): errors.append('请绑定有效的商品 ID。')
         for field, label in [('title', '标题'), ('body', '正文')]:
             if not snapshot['copy'][field].strip(): errors.append('请填写'+label+'。')
         if count_title(snapshot['copy']['title']) > 20: errors.append('标题不能超过 20 字。')

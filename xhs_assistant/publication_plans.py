@@ -4,6 +4,8 @@ from uuid import uuid4
 
 from .library import encode, now, rows
 from .review import Review
+from .publication_contracts import content_snapshot
+from .publication_settings import freeze_options, load_config
 
 
 TERMINAL = ('completed', 'cancelled')
@@ -225,6 +227,9 @@ class PublicationPlans:
             for sequence in quantities:
                 self._window(c,track,sequence)
             snapshots = {key:self._snapshot(c,track,key,plan_id) for key in keys}
+            options = load_config(self.library.root)
+            for snapshot in snapshots.values():
+                snapshot['publication_options'] = freeze_options(self.library.root, snapshot, options=options)
             slots = {sequence:0 for sequence in sorted(quantities)}; items=[]
             while len(items)<min(len(keys),sum(quantities.values())):
                 for sequence in slots:
@@ -272,7 +277,7 @@ class PublicationPlans:
                 raise ValueError('该赛道已有未结束计划，请编辑原计划或先结束。')
             for item in fresh['items']:
                 self._window(c,track,item['sequence'])
-                if self._snapshot(c,track,item['draft_id'],key)!=item['snapshot']:
+                if self._snapshot(c,track,item['draft_id'],key)!=content_snapshot(item['snapshot']):
                     raise ValueError('成稿已变化，请重新预览。')
                 target=c.execute('SELECT sequence FROM publication_draft_targets WHERE draft_id=?',(item['draft_id'],)).fetchone()
                 if target and target[0]!=item['sequence']:
@@ -365,7 +370,7 @@ class PublicationPlans:
             window=c.execute('SELECT profile_id FROM publication_plan_windows WHERE plan_id=? AND sequence=?',(key,item['sequence'])).fetchone()
             if window[0] and window[0]!=account['profile_id']:
                 raise ValueError('窗口环境 ID 已变化，请先核实原目标。')
-            if self._snapshot(c,track,item['draft_id'],key)!=json.loads(item['snapshot']):raise ValueError('成稿已变化，不能执行旧计划。')
+            if self._snapshot(c,track,item['draft_id'],key)!=content_snapshot(json.loads(item['snapshot'])):raise ValueError('成稿已变化，不能执行旧计划。')
             if c.execute('SELECT 1 FROM publication_execution_owner').fetchone():raise ValueError('已有发布计划执行中。')
             c.execute('INSERT INTO publication_execution_owner VALUES (1,?)',(key,))
             c.execute("UPDATE publication_plans SET state='running',started=1,revision=revision+1,updated=? WHERE id=?",(now(),key))

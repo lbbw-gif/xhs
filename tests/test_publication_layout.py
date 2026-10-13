@@ -3,7 +3,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QPushButton
 from PySide6.QtGui import QFont, QFontDatabase
 from test_image_processing import scene
-from test_vl_publication import ready as approve
+from test_caopanshou_publication import ready as approve
 from tests.test_production_ui import APP,settle
 from xhs_assistant.app import MainWindow
 from xhs_assistant.review import Review

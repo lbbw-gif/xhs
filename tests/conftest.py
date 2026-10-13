@@ -12,15 +12,18 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def vl_offline_boundary(monkeypatch):
-    import pyperclip
+def browser_offline_boundary(monkeypatch):
     import DrissionPage
-    from xhs_assistant.vl_core import rpa_multithreading_run as lifecycle
     def denied(*args, **kwargs):
         raise AssertionError('普通测试禁止真实浏览器和系统剪贴板操作')
-    monkeypatch.setattr(DrissionPage, 'Chromium', denied)
-    monkeypatch.setattr(lifecycle, 'Chromium', denied)
-    monkeypatch.setattr(pyperclip, 'copy', denied)
+    for name in ('Chromium', 'ChromiumPage', 'WebPage'):
+        monkeypatch.setattr(DrissionPage, name, denied)
+    try:
+        import pyperclip
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(pyperclip, 'copy', denied)
 
 
 
@@ -45,6 +48,8 @@ def offline_test_boundary():
     import socket
     monkeypatch = pytest.MonkeyPatch()
     original_connect = socket.socket.connect
+    original_getaddrinfo = socket.getaddrinfo
+    from DrissionPage import WebPage as original_webpage
     def owned_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
         # Windows asyncio needs a self-pipe. Only connect the sockets made here;
         # never whitelist arbitrary localhost ports or temporarily lift the gate.
@@ -83,5 +88,6 @@ def offline_test_boundary():
             monkeypatch.setattr(cls, method, denied)
 
     from offline_browser import OfflineHarness
-    yield OfflineHarness(original_launch, original_persistent, original_cdp)
+    yield OfflineHarness(original_launch, original_persistent, original_cdp,
+                         original_connect, original_getaddrinfo, original_webpage)
     monkeypatch.undo()

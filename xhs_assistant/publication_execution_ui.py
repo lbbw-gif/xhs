@@ -35,6 +35,9 @@ class PlanExecution(QObject):
 
     def controls(self):
         p=self.page;available=bool(p.plan and p.plan['state'] in ('ready','paused') and not p.dirty and self.needed())
+        if p.plan and not p.plan['simulation']:
+            self.connect_button.setToolTip('核对本计划所选比特窗口。')
+            p.start_button.setToolTip('按当前分配逐篇填写、实际发布并保存结果。')
         valid=self.checked_context==self.context() and self.needed()<=set(self.accounts)
         self.connect_button.setEnabled(available and not self.running)
         p.start_button.setEnabled(available and valid and not self.running)
@@ -65,10 +68,10 @@ class PlanExecution(QObject):
             for seq in sequences:
                 try:
                     if simulation:
-                        from .vl_simulation import plan_account
+                        from .publication_simulation import plan_account
                         account=plan_account(seq)
                     else:
-                        from .vl_publication import bind_window
+                        from .caopanshou_publication import bind_window
                         account=bind_window(seq)
                     accounts[seq]=account;messages.append(f'{seq} 号：已核对环境 {account["profile_id"]}')
                 except Exception:messages.append(f'{seq} 号：连接失败，请检查比特窗口及绑定后重试。')
@@ -81,16 +84,17 @@ class PlanExecution(QObject):
         if self.running or not p.plan or p.dirty or self.context()!=self.checked_context or not self.needed()<=set(self.accounts):return
         if p.plan['state'] not in ('ready','paused'):return
         simulated=bool(p.plan['simulation'])
+        if not simulated and getattr(p.host.runtime,'publication_simulation',False):return
         if simulated and not getattr(p.host.runtime,'publication_simulation',False):return
         if QMessageBox.question(p,'开始发布计划',f"将按计划{'模拟' if simulated else '实际'}发布 {sum(i['state']=='queued' for i in p.items)} 篇，使用 {len(self.needed())} 个窗口。暂停或结束会等待当前篇完成。继续？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         lib=p.host.service;plan=deepcopy(p.plan);track=p.host.current_track()
         scenario=p.scenario.currentData() if simulated else None
-        from .vl_publication import VLBatch
-        batch = None if simulated else VLBatch(self.accounts,lib.root)
+        from .caopanshou_publication import CaopanshouBatch
+        batch = None if simulated else CaopanshouBatch(self.accounts,lib.root)
         def factory(attempt):
             account=attempt['snapshot']['account']
             if simulated:
-                from .vl_simulation import SimulatedPublisher
+                from .publication_simulation import SimulatedPublisher
                 return SimulatedPublisher(account,scenario)
             return batch.publisher(account)
         scheduler=PublicationScheduler(lib,track,plan['id'],self.accounts,factory,progress=self.events.put)

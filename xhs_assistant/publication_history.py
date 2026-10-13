@@ -38,7 +38,8 @@ class PublicationHistory:
                  'message':str(evidence.get('message') or evidence.get('basis') or ''),'simulation':simulated,
                  'association_complete':bool(evidence.get('note_id') and product.get('external_id'))}
             haystack=' '.join(str(v) for v in row.values()).casefold()
-            if snapshot.get('publication_mode')=='manual_no_product':
+            if (snapshot.get('publication_mode')=='manual_no_product'
+                    or snapshot.get('publication_options',{}).get('bind_product') is False):
                 row['product_id']='';row['product_name']='不挂商品';row['association_complete']=False
                 haystack=' '.join(str(v) for v in row.values()).casefold()
             if all(term in haystack for term in terms):result.append(row)

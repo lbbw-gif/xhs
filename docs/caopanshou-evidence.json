@@ -1,0 +1,371 @@
+{
+  "source_root": "C:\\Users\\X\\Documents\\deepseek-harness\\default-workspace\\rea-xhs",
+  "baseline": "e5d17fe",
+  "scope": "image publication only; existing profile; host serial schedule",
+  "records": [
+    {
+      "id": "input-title",
+      "status": "已核实",
+      "source": "decrypted/backend.xhs.publish_note_action_v2/live/backend.xhs.publish_note_action_v2.set_title__cell_wrapper___cell_set_title_.txt",
+      "sha256": "072e41edda2596241d00101c05446fbca7cdd5c704e1a9c5e62e5ae411c68a13",
+      "note": "set_title: input(title, True), offsets 360–386; only this local call has been checked, not the full handler.",
+      "blocked_by": "E01/E02/E03",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "input-body",
+      "status": "已核实",
+      "source": "decrypted/backend.xhs.publish_note_action_v2/live/backend.xhs.publish_note_action_v2.set_description.txt",
+      "sha256": "9cdb599077ece02ab94620d59a2bc3fc4b3289755033bd6f38d3864a68dfdf8c",
+      "note": "set_description: input(desc.strip(), True), offsets 66–128, then DOWN/ENTER. Exception behavior remains unresolved.",
+      "blocked_by": "E01/E02/E03",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "submit-branch",
+      "status": "已核实",
+      "source": "decrypted/backend.xhs.publish_note_v2/live/backend.xhs.publish_note_v2.publish_note__cell_publish_note_.txt",
+      "sha256": "263ce301ab2ecff44e92f20c79f7b342fcc7f230862385572d4f7a441288f6f1",
+      "note": "publish_note: debug/dev at 4298, refresh at 4460 in debug branch, normal click 4546 followed by success wait; enclosing exceptions remain unresolved.",
+      "blocked_by": "E01/E02",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "disassembler",
+      "status": "存在矛盾",
+      "source": "safe_dis.py",
+      "sha256": "a6450b9b6b0251f02f65585b4a1691e1156067abc73ac0ff026ab19d58fdde91",
+      "note": "safe_dis.instructions does not distinguish backward jumps or accumulate EXTENDED_ARG; its header excludes exception-table capture.",
+      "blocked_by": "E01",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "topics",
+      "status": "待核实",
+      "source": "decrypted/backend.xhs.publish_note_action_v2/live/backend.xhs.publish_note_action_v2.set_tags__cell_set_tags_.txt",
+      "sha256": "2fd7f69b3a1623f0bd263ce0f54b3c732eab74cd6e0d37ffaca980726b7ccbf3",
+      "note": "Need actual caller argument transformations, correct jumps and exception entries.",
+      "blocked_by": "E01/E02",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "products",
+      "status": "待核实",
+      "source": "decrypted/backend.xhs.publish_note_action_v2/live/backend.xhs.publish_note_action_v2.set_product.txt",
+      "sha256": "beedcac1122d5c23b77586bd841d1b324ad2518ae144f051706d4aa1085a9318",
+      "note": "Need helper closures, identity matching and exception propagation.",
+      "blocked_by": "E01/E02",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "window",
+      "status": "待核实",
+      "source": "decrypted/backend.xhs.bit_api/live/backend.xhs.bit_api.setup_browser.txt",
+      "sha256": "dac455553f2581fd2efa77fb16ec34e5cbfd120eab3c980c035cdad054e17170",
+      "note": "Need caller types, version-tab lifetime, minimized/reused windows and dependency implementation.",
+      "blocked_by": "E01/E03",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "capture-summary",
+      "status": "待核实",
+      "source": "capture_summary.json",
+      "sha256": "6fe7526d3614853e8f212e14efeb90a44222b2ced5076abecc90c32a0f9d484e",
+      "note": "Earlier capture summary is not proof of final coverage; list contains missing functions and must be reconciled with closure captures.",
+      "blocked_by": "E01/E02/E03",
+      "implementation": "Not implemented: webpage core remains unavailable",
+      "tests": []
+    },
+    {
+      "id": "create-profile",
+      "status": "本期不涉及",
+      "note": "Only explicitly selected existing profiles; unknown create/update fingerprint fields are not a blocker for this scope."
+    }
+  ],
+  "host_deviations": [
+    "Structured media/topic input",
+    "Durable pre-submit callback",
+    "Host-owned serial scheduling and interval",
+    "No source-media move",
+    "Product binding frozen in execution snapshot"
+  ],
+  "unresolved": [],
+  "webpage_implementation_ready": false,
+  "supplement_review": {
+    "source": "C:\\Users\\X\\Documents\\deepseek-harness\\default-workspace\\rea-xhs-e01",
+    "status": "存在矛盾",
+    "manifest_count": 290,
+    "other_files_verified": 289,
+    "manifest_self_entry_matches": false,
+    "exception_parser_correction": "Absolute start, not previous end plus start; all 30 cap05 publish_note_v2 tables match unmodified stdlib and are word aligned within code size.",
+    "remaining": [
+      "Instrumented opcodes must be recovered",
+      "Publish click exception fallback at 5202-5242",
+      "Topic Enter and product matching",
+      "Actual title implementation and bindings",
+      "Window lifecycle call graph"
+    ],
+    "report": "docs/操盘手E01复核与第二轮补证据-20261013.md",
+    "artifact": "artifacts/caopanshou-e01-independent-audit.json",
+    "tests": "tests/test_caopanshou_e01_audit.py: 3 passed",
+    "webpage_implementation_ready": false
+  },
+  "e02_review": {
+    "source": "C:\\Users\\X\\Documents\\deepseek-harness\\default-workspace\\rea-xhs-e02",
+    "status": "存在矛盾",
+    "manifest_verified": 12,
+    "cap08_objects_verified": 29,
+    "exception_boundaries_verified": 29,
+    "instrumented_objects": 0,
+    "listing_hash_mismatches": 29,
+    "report": "docs/操盘手E02复核与剩余证据请求-20261013.md",
+    "artifact": "artifacts/caopanshou-e02-independent-audit.json",
+    "local_findings": [
+      "Normal completion of set_tags body calls type(ENTER) N+1 times for N tags; caller/wrapper/keyboard event behavior not yet verified",
+      "publish_note e assigned at 4112 or 4202 from constant 78 locator",
+      "main click CALL at 4622; exception fallback CALL at 5228"
+    ],
+    "remaining": [
+      "set_title body and retrying dependency",
+      "topic caller/wrapper/action binding",
+      "product lookup closures and predicates",
+      "click dependency fault behavior",
+      "complete existing-window lifecycle"
+    ],
+    "webpage_implementation_ready": false
+  },
+  "p0_p3_review": {
+    "source": "C:\\Users\\X\\Documents\\deepseek-harness\\default-workspace\\rea-xhs-e02",
+    "note": "Same directory updated by evidence producer; supersedes previous E02 snapshot, previous audit records retained",
+    "manifest_verified": 220,
+    "src_verified": 40,
+    "p3_verified": 91,
+    "p2_manifest_issues": [
+      "missing listings/set_tags_all.listing.txt",
+      "mismatch listings/bindings_publish_note_v2.txt"
+    ],
+    "publish_note_objects": 29,
+    "listing_matches": 29,
+    "exception_boundaries_valid": 29,
+    "title_body_sha256": "6a46f66db8838318d48d5d93ebdb61018f6e9f3509ecc2725cdd31fa45e803e1",
+    "title_body_status": "已核实原始字节、异常边界及input调用；整链未验收",
+    "remaining_hard_blockers": [
+      "getWebpageById clean body and page.tab origin",
+      "existing-window selection callers and RECT scale initialization",
+      "reachable connection/tab cleanup dependency chain"
+    ],
+    "report": "docs/操盘手P0-P3复核与窗口补证据-20261013.md",
+    "webpage_implementation_ready": false
+  },
+  "e03_review": {
+    "source": "C:\\Users\\X\\Documents\\deepseek-harness\\default-workspace\\rea-xhs-e03",
+    "manifest_verified": 79,
+    "src_verified": 39,
+    "connection_body_sha256": "8bdb02a40185d0529dd06a2e36bcb4e5260c7a60e33c8e8086b3990ce4d1eb02",
+    "rect_body_sha256": "6423cb1c6eeaff2e4a592960680afc1e6788d5f0cd4ab982035d6fab514cdf4c",
+    "corrected_locally": "RECT 432/482 subtract; 496 true divide; producer report addition rejected",
+    "implemented": [
+      "screen_geometry pure formulas",
+      "connection_attempt inner body with injected dependencies only"
+    ],
+    "host_adaptations": [
+      "reject absent environment before dependency calls",
+      "redact response and message in errors",
+      "propagate BaseException process-control exceptions"
+    ],
+    "verification": "27 offline tests passed",
+    "remaining": [
+      "window-list original caller not captured",
+      "outer retry and lifecycle integration not implemented",
+      "full publishing actions not implemented"
+    ],
+    "report": "docs/操盘手E03复核与连接计算实施-20261013.md",
+    "webpage_implementation_ready": false
+  },
+  "historical_records_note": "records and earlier reviews retain their original audit dates; lifecycle_integration is the latest implementation status.",
+  "lifecycle_integration": {
+    "date": "2026-10-13",
+    "report": "docs/操盘手窗口与图文离线接线-20261013.md",
+    "implemented": [
+      "connection local retry",
+      "selected-window lifecycle with injected transport and geometry",
+      "image upload",
+      "title/body/topics",
+      "product search/selection/specification/save",
+      "one-submit pipeline",
+      "authoritative success preservation",
+      "explicit offline host adapter"
+    ],
+    "evidence": [
+      "E02 cap08 P0/raw catalogues and matching listings",
+      "E02 P1 p1_set_title.json and p1_retrying.json",
+      "E02 P2 product bodies and closures",
+      "E03 W1 getWebpageById and page.tab origin",
+      "E03 W2 RECT raw instructions"
+    ],
+    "validation": {
+      "full_offline_passed": 441,
+      "full_seconds": 157.0,
+      "final_targeted_passed": 67,
+      "boundary_modules": 75,
+      "retired_files": 27,
+      "real_browser": false
+    },
+    "tests": [
+      "tests/test_caopanshou_pipeline.py",
+      "tests/test_caopanshou_connection_geometry.py",
+      "tests/test_caopanshou_publication.py",
+      "tests/test_caopanshou_boundary.py"
+    ],
+    "remaining_implementation": [
+      "User selects window and confirmed draft for a reviewable real fill-only proposal",
+      "Explicitly authorized real platform fill acceptance",
+      "Separately authorized real publish acceptance"
+    ],
+    "host_adaptations": [
+      "revalidate frozen sequence/profile each article",
+      "never close selected primary version tab",
+      "durable intent between move and click",
+      "no fallback publish click",
+      "post-success helper exception retains success and pauses",
+      "stop boundaries outside upload retry handler",
+      "structured image paths and topics",
+      "no task interval inside core"
+    ],
+    "script_evidence_missing": [],
+    "production_ready": false,
+    "simulated": true
+  },
+  "e04_review": {
+    "manifests": {
+      "MANIFEST.sha256": 31,
+      "MANIFEST-_src.sha256": 24
+    },
+    "constants": [
+      {
+        "name": "backend.xhs.publish_note_action_v2.set_upload_page_style",
+        "index": 4,
+        "sha256": "d054d7c9d9458c9cfc7254ce151c38da2d507b3fd17cb2bad50b9b6d63bd354f",
+        "chars": 481,
+        "bytes": 481
+      },
+      {
+        "name": "backend.xhs.publish_note_action_v2.set_modal_style",
+        "index": 4,
+        "sha256": "01a14b2e7c32862a5042f9e48008f496b67fcb551fbb9c9812d62be06fa505a9",
+        "chars": 859,
+        "bytes": 885
+      },
+      {
+        "name": "backend.xhs.manual_actions.ManualActions.show_cursor",
+        "index": 9,
+        "sha256": "9a0e89c5553e7b2f767f09514354745e5733dda33234e6c188a3f795174b2d93",
+        "chars": 644,
+        "bytes": 710
+      }
+    ],
+    "real_browser": false,
+    "e02_prefix_matches": 3,
+    "targeted_tests_passed": 58,
+    "source": "C:\\Users\\X\\Documents\\deepseek-harness\\default-workspace\\rea-xhs-e04",
+    "report": "docs/操盘手E04脚本接入-20261013.md",
+    "status": "三段脚本原文已核实并接入；真实页面效果未验证",
+    "production_ready": false
+  },
+  "runtime_integration": {
+    "report": "docs/操盘手底层动作与离线候选-20261013.md",
+    "implemented": [
+      "ManualActions reachable image workflow methods",
+      "Bit existing-profile list/open/pids",
+      "explicit dependency assembly",
+      "gated production assembly",
+      "failure screenshots preserving result"
+    ],
+    "dependency_versions": {
+      "DrissionPage": "4.1.0.17",
+      "numpy": "2.2.4"
+    },
+    "dependency_method_equivalence": 9,
+    "evidence": [
+      "E02 P0 manual_actions catalogue",
+      "E02 P3 A6 MRO/signatures",
+      "E03 W2 checkBrowserAlive catalogue",
+      "original merged DrissionPage/_units/actions.pyc",
+      "original numpy-2.2.4.dist-info/METADATA"
+    ],
+    "full_offline_passed": 461,
+    "targeted_passed": 73,
+    "local_dom_passed": 2,
+    "package_modules_each": 81,
+    "two_edition_startup": true,
+    "real_environment_connected": false,
+    "production_ready": false,
+    "remaining": [
+      "User selects window and confirmed draft for a reviewable real fill-only proposal",
+      "Explicitly authorized real platform fill acceptance",
+      "Separately authorized real publish acceptance"
+    ]
+  },
+  "complete_offline_acceptance": {
+    "report": "docs/操盘手接线完成与完整离线验收-20261013.md",
+    "implemented": [
+      "single/plan shared factory",
+      "lazy desktop layout",
+      "existing window binding",
+      "scoped fill-only entry",
+      "existing-instance-only options",
+      "actual DrissionPage full synthetic DOM flow",
+      "database-to-browser serial plan acceptance"
+    ],
+    "full_passed": 480,
+    "full_seconds": 405.0,
+    "final_changed_code_targeted_passed": 23,
+    "real_bit_connected": false,
+    "platform_acceptance": false,
+    "offline_implementation_ready": true,
+    "remaining": [
+      "User selects window and confirmed draft for a reviewable real fill-only proposal",
+      "Explicitly authorized real platform fill acceptance",
+      "Separately authorized real publish acceptance"
+    ],
+    "package_modules_each": 83,
+    "candidate_suffix": "20261013-04",
+    "two_edition_startup": true,
+    "architecture_modules": 84,
+    "gate": "No scope from settings/history; ordinary real entry blocked; explicit fill-only in-memory scope validates selected window and frozen snapshot"
+  },
+  "release_0_9_1": {
+    "branch": "codex/caopanshou-publish",
+    "user_decision": "用户认可三个窗口无商品填写及目视原版对比，要求打包日常应用；真实发布、商品和计划由用户自行验收。",
+    "entry_enabled": true,
+    "startup_auto_connect": false,
+    "real_publication_verified": false,
+    "real_product_verified": false,
+    "real_multi_note_plan_verified": false,
+    "real_fill_user_accepted_sequences": [
+      1,
+      2,
+      3
+    ],
+    "source_modules_per_package": 83,
+    "zip_files_per_package": 273,
+    "isolated_startup_editions": [
+      "standard",
+      "manual-notes"
+    ],
+    "validation_record": "docs/操盘手正式版0.9.1交付-20261013.md",
+    "offline_tests": {
+      "full_run_passed": 485,
+      "obsolete_gate_assertions_updated": 2,
+      "final_targeted_passed": 27,
+      "application_changed_after_full_run": false
+    }
+  }
+}

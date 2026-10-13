@@ -1,11 +1,12 @@
-"""VL host service: immutable snapshots, durable submit intent and local results."""
+"""Local publication service: immutable snapshots, durable submit intent and local results."""
 import json
 from copy import deepcopy
 from dataclasses import dataclass
 from .publication_state import PublicationState, FillError
 from .library import encode, now, rows
 from .operation_log import safe_text
-from .vl_publication import CORE_VERSION, CoreResult, task_fields
+from .publication_contracts import CORE_VERSION, CoreResult, content_snapshot
+from .caopanshou_publication import task_fields
 
 
 @dataclass(frozen=True)
@@ -76,7 +77,7 @@ class Publication(PublicationState):
                 self.files(snapshot)
                 def intent(c):
                     c.execute('BEGIN IMMEDIATE')
-                    if self._current(c,snapshot['track_id'],key) != {k:v for k,v in snapshot.items() if k!='account'}:
+                    if self._current(c,snapshot['track_id'],key) != content_snapshot(snapshot):
                         raise FillError('成稿已变化，未提交。')
                     c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
                         (identity,key,'uncertain',encode(dict(phase='submit_intent',core_version=CORE_VERSION,
@@ -105,7 +106,7 @@ class Publication(PublicationState):
         result.post_warning |= state['post_warning']
         success = result.raw.get('status') == 'success'
         error_type = result.raw.get('error_type','unknown')
-        scope = 'window' if error_type in ('window_error','login_required') else 'system' if error_type=='unknown' else 'item'
+        scope = 'window' if error_type in ('window_error','login_required') else 'system' if error_type in ('unknown','evidence_missing') else 'item'
         if result.success_page:
             final = 'succeeded'
             if not success or result.post_warning:scope = 'system'
@@ -126,6 +127,7 @@ class Publication(PublicationState):
                    'failed':'发布未完成，任务保留。','filled':'仅填写验证完成，未发布。'}[final]
         if final=='succeeded' and scope=='system':message += ' 发布后操作异常，计划暂停，请检查。'
         if result.raw.get('error'):message += ' ' + safe_text(str(result.raw['error']))
+        evidence['publication_options'] = deepcopy(snapshot.get('publication_options', {}))
         evidence['message'] = message
         def finish(c):
             c.execute('BEGIN IMMEDIATE')

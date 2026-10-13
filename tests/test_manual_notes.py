@@ -11,8 +11,8 @@ from xhs_assistant.skill_jobs import SkillJobs
 from xhs_assistant.review import Review
 from xhs_assistant.publication import Publication
 from xhs_assistant.publication_plan import PublicationPlan
-from xhs_assistant.vl_publication import task_fields,FillError
-from xhs_assistant.vl_simulation import SimulatedPublisher,SIMULATED_ACCOUNT
+from xhs_assistant.caopanshou_publication import task_fields,FillError
+from xhs_assistant.publication_simulation import SimulatedPublisher,SIMULATED_ACCOUNT
 from xhs_assistant.image_processing import ImageProcessing,default_settings
 from test_skill_jobs import result
 from test_image_processing import success_runner
@@ -51,7 +51,7 @@ def test_reference_generation_clean_approve_publish_without_product(manual):
     service=Publication(lib);attempt=service.prepare(t,d,SIMULATED_ACCOUNT)
     class Adapter(SimulatedPublisher):
         def execute(self,fields,*a,**kw):
-            assert fields['商品']=='' and fields['标题']=='手动标题'
+            assert fields.product_id is None and fields.title=='手动标题'
             return super().execute(fields,*a,**kw)
     service.run(attempt,Adapter(),Event())
     assert lib.query('SELECT state FROM publication_records')[0]['state']=='succeeded'
@@ -63,7 +63,7 @@ def test_mode_cannot_leak_to_regular_publishing(manual,monkeypatch):
     lib,t,d,*_=manual
     snapshot=Review(lib).preview(t,d)['snapshot'];snapshot['account']=SIMULATED_ACCOUNT
     paths=Publication(lib).files(snapshot)
-    assert task_fields(snapshot,paths)['商品']==''
+    assert task_fields(snapshot,paths).product_id is None
     monkeypatch.setattr(manual_notes,'ENABLED',False)
     with pytest.raises(FillError,match='手动笔记版'):task_fields(snapshot,paths)
     with pytest.raises(ValueError,match='手动笔记版'):Runtime(lib.root)
@@ -80,14 +80,6 @@ def test_manual_cannot_open_regular_database(tmp_path,monkeypatch):
 def test_manual_reference_requires_instructions(manual):
     lib,t,d,*_=manual
     with pytest.raises(ValueError,match='要求'):SkillJobs(lib).prepare(t,d,{'instructions':''})
-
-
-def test_vl_empty_product_performs_no_product_operation():
-    from xhs_assistant.vl_core.rpa_platform_xhs import XhsRpa
-    core=object.__new__(XhsRpa);core.product_id_text=''
-    def forbidden():raise AssertionError('无商品发布不得打开挂商品流程')
-    core.handle_product_spec_selection=forbidden
-    core._handle_product()
 
 
 def test_manual_reference_preferences_do_not_invalidate_other_notes(manual):

@@ -579,6 +579,9 @@ class PublicationPlansWidget(QWidget):
             for col,value in enumerate(values):
                 cell=QTableWidgetItem(value); cell.setToolTip(value); self.detail_table.setItem(row,col,cell)
             self.detail_table.item(row,0).setText(snapshot['copy']['title']+'\n'+(product.get('name') or product['external_id']))
+            bind = snapshot.get('publication_options', {}).get('bind_product')
+            bind_label = '绑定商品' if bind is True else '不绑定商品' if bind is False else '旧计划：需重新预览商品绑定选项'
+            self.detail_table.item(row,0).setText(self.detail_table.item(row,0).text() + '\n' + bind_label)
             if snapshot.get('images'):
                 root=Path(self.host.service.root).resolve();cover=(root/snapshot['images'][0]['path']).resolve()
                 if cover.is_relative_to(root):self.detail_table.item(row,0).setIcon(QIcon(str(cover)))
@@ -690,7 +693,7 @@ class PublicationPlansWidget(QWidget):
         item=deepcopy(self.selected_item())
         if not item or item['state']!='queued':return
         from threading import Event
-        from .vl_simulation import SimulatedPublisher, plan_account
+        from .publication_simulation import SimulatedPublisher, plan_account
         from .workbench_publication import WorkbenchPublication
         service=PublicationPlans(self.host.service); publisher=WorkbenchPublication(self.host.service)
         plan=deepcopy(self.plan); track=self.host.current_track(); stop=Event()

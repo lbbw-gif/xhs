@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel,
     QPushButton)
 
 from .publication_state import FillError
-from .development_safety import BLOCKED_REASON
+from .caopanshou_core import STATUS_TEXT
 
 
 class BrowserPanel(QWidget):
@@ -31,7 +31,7 @@ class BrowserPanel(QWidget):
         self.cancel = QPushButton('停止后续操作'); self.cancel.setEnabled(False)
         self.cancel.clicked.connect(self.request_stop); row.addWidget(self.cancel)
         self.history_button = QPushButton('查看日志'); self.history_button.clicked.connect(self.history); row.addWidget(self.history_button)
-        self.status = QLabel(BLOCKED_REASON); self.status.setWordWrap(True)
+        self.status = QLabel(STATUS_TEXT); self.status.setWordWrap(True)
         self.start.setToolTip('发布当前一篇：填写、核对、点击发布并记录结果。')
         self.start.setEnabled(False)
         self.status.setText('请先选择任务，并到窗口连接页连接赛道绑定窗口。')
@@ -137,24 +137,22 @@ class BrowserPanel(QWidget):
         if getattr(self.production.host.runtime,'publication_simulation',False):
             self.status.setText('隔离计划验收入口禁用真实窗口连接。'); return
         if self.running: return
-        from .vl_publication import bind_window
         self.sync_binding()
-        host=self.production.host
-        sequence=host.browser_choice.currentData()
+        sequence=self.production.host.browser_choice.currentData()
         if sequence is None:
-            self.status.setText('请先在管理赛道绑定窗口，再选择本次窗口。');return
-        context=(self.binding_context,self.binding_epoch)
-        self.local_scenario = None
-        self.bound_account = None
+            self.status.setText('请先选择赛道绑定的窗口。');return
+        epoch=self.binding_epoch;context=self.binding_context
+        self.bound_account=None
+        def work():
+            from .caopanshou_publication import bind_window
+            return bind_window(sequence)
         def finish(account):
             self.sync_binding()
-            if context != (self.binding_context,self.binding_epoch) or sequence != host.browser_choice.currentData():
-                self.status.setText('赛道或窗口已变化，请重新连接。');return
-            if self.stop.is_set():
-                self.status.setText('已停止窗口连接，本次未绑定。');return
-            self.bound_account = account
-            self.status.setText(f'已连接 {sequence} 号窗口')
-        self.launch(lambda:bind_window(sequence), finish)
+            if self.stop.is_set() or epoch!=self.binding_epoch or context!=self.binding_context:
+                self.status.setText('窗口选择已变化或连接已取消，请重新连接。');return
+            self.bound_account=account
+            self.status.setText(f'{sequence} 号窗口已核对，可以仅填写或发布。')
+        self.launch(work,finish)
 
     def notify_workspace(self):
         host = self.production.host
@@ -165,8 +163,8 @@ class BrowserPanel(QWidget):
     def publish(self, checked=False, *, fill_only=False):
         if self.running:return
         from .workbench_publication import WorkbenchPublication
-        from .vl_publication import VLPublisher
-        from .vl_simulation import SimulatedPublisher,SIMULATED_ACCOUNT
+        from .caopanshou_publication import CaopanshouPublisher
+        from .publication_simulation import SimulatedPublisher,SIMULATED_ACCOUNT
         self.sync_binding();p=self.production
         if self.real_mode and not self.bound_account:
             self.status.setText('请先到窗口连接页连接赛道所选窗口。');return
@@ -177,7 +175,7 @@ class BrowserPanel(QWidget):
         if not p.flush_copy():return
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
         account=dict(self.bound_account) if self.real_mode else dict(SIMULATED_ACCOUNT)
-        adapter=VLPublisher(account,library.root) if self.real_mode else SimulatedPublisher(account,self.local_scenario)
+        adapter=CaopanshouPublisher(account,library.root) if self.real_mode else SimulatedPublisher(account,self.local_scenario)
         self.current_adapter=adapter;service=WorkbenchPublication(library)
         self.active_key=self.last_key=key;self.last_preview='';self.active_publishing=True
         def work():

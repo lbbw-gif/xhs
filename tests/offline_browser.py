@@ -37,10 +37,53 @@ class OfflineClipboard:
 
 class OfflineHarness:
     """Keep the ordinary gate closed; own every profile and endpoint we attach."""
-    def __init__(self, launch, persistent, cdp):
+    def __init__(self, launch, persistent, cdp, connect=None, resolve=None, webpage=None):
         self._launch = launch
         self._persistent = persistent
         self._cdp = cdp
+        self._socket_connect, self._resolve, self._webpage = connect, resolve, webpage
+
+    @contextmanager
+    def owned_drission(self, directory):
+        """Attach only to the newly created profile's live DevTools endpoint.
+
+        Network gate remains closed for every other address, including Bit API.
+        This test helper accepts no endpoint, profile path, account or credentials.
+        """
+        import pytest
+        from xhs_assistant.caopanshou_core.existing_instance import existing_options
+        with self.owned_cdp(directory) as owned:
+            endpoint = urlsplit(owned.endpoint)
+            address = ('127.0.0.1', endpoint.port)
+            prior_connect, prior_resolve = socket.socket.connect, socket.getaddrinfo
+            active = [True]
+            def resolve(host, port, *args, **kw):
+                if active[0] and host == address[0] and str(port) == str(address[1]):
+                    return self._resolve(host, port, *args, **kw)
+                return prior_resolve(host, port, *args, **kw)
+            def connect(sock, target):
+                if active[0] and target == address:
+                    return self._socket_connect(sock, target)
+                return prior_connect(sock, target)
+            def connect_ex(sock, target):
+                try:
+                    connect(sock, target)
+                    return 0
+                except OSError as exc:
+                    return exc.errno
+            page = None
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(socket, 'getaddrinfo', resolve)
+                patch.setattr(socket.socket, 'connect', connect)
+                patch.setattr(socket.socket, 'connect_ex', connect_ex)
+                try:
+                    opts = existing_options().set_address(f'{address[0]}:{address[1]}')
+                    page = self._webpage(chromium_options=opts)
+                    yield page
+                finally:
+                    if page is not None:
+                        page.disconnect()
+                    active[0] = False
 
     def __call__(self, *args, **kwargs):
         return self._launch(*args, **kwargs)
@@ -57,7 +100,7 @@ class OfflineHarness:
             owner = self._persistent(pw.chromium, str(profile), executable_path=str(executable),
                 headless=True, offline=True, service_workers='block', accept_downloads=False,
                 proxy={'server': f'http://127.0.0.1:{proxy_guard.getsockname()[1]}'},
-                args=offline_args() + ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1'])
+                args=offline_args() + ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--force-device-scale-factor=1'])
             active = [True]
             try:
                 isolate_context(owner)

@@ -10,7 +10,7 @@ from tests.test_operation_log_ui import settle_log
 from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
 from xhs_assistant.navigation_ui import GROUPS
-from xhs_assistant import vl_publication
+from xhs_assistant import caopanshou_publication
 
 
 def test_navigation_retains_instances_and_group_selection(tmp_path):
@@ -74,7 +74,7 @@ def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypat
     try:
         settle(h)
         load=Mock(side_effect=AssertionError('must not read real config'))
-        monkeypatch.setattr(vl_publication,'bind_window',load)
+        monkeypatch.setattr(caopanshou_publication,'bind_window',load)
         panel=h.production.browser
         panel.settings()
         assert '绑定浏览器窗口' in panel.status.text()
@@ -83,7 +83,7 @@ def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypat
         assert not panel.running
         panel.fill()
         assert not panel.running and not panel.start.isEnabled()
-        assert '连接赛道所选窗口' in panel.status.text();load.assert_not_called()
+        assert '请先到窗口连接页连接赛道所选窗口' in panel.status.text();load.assert_not_called()
         h.navigate('填写记录');settle_log(h.operation_log)
         assert h.operation_log.source.currentText()=='全部操作'
         h.navigate('操作日志');settle_log(h.operation_log)

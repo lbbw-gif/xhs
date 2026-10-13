@@ -6,9 +6,9 @@ from threading import Event
 import pytest
 
 from test_image_processing import scene
-from test_vl_publication import ready as prepare_scene
+from test_caopanshou_publication import ready as prepare_scene
 from xhs_assistant.publication import Publication
-from xhs_assistant.vl_simulation import SIMULATED_ACCOUNT
+from xhs_assistant.publication_simulation import SIMULATED_ACCOUNT
 
 def ready(scene):
     prepare_scene(scene)

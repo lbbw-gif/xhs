@@ -4,6 +4,8 @@ from pathlib import Path
 from uuid import uuid4
 from .library import encode, now
 from .review import Review
+from .publication_contracts import content_snapshot
+from .publication_settings import freeze_options, validate_options
 
 
 class FillError(ValueError):
@@ -52,7 +54,7 @@ class PublicationState:
 
     def _prepare(self, c, track, key, account, *, plan_item_id=None):
         from .publication_plans import assert_execution_allowed
-        from .vl_publication import validate_account, task_fields
+        from .caopanshou_publication import validate_account, task_fields
         validate_account(account)
         bound = c.execute('SELECT 1 FROM track_browser_bindings WHERE track_id=? AND sequence=?', (track,account['sequence'])).fetchone()
         if not account.get('simulation') and not bound:
@@ -62,6 +64,14 @@ class PublicationState:
             raise FillError('已有一篇正在执行，请等待结束。')
         snapshot = self._current(c, track, key)
         snapshot['account'] = dict(account)
+        if plan_item_id is None:
+            snapshot['publication_options'] = freeze_options(self.library.root, snapshot)
+        else:
+            planned = c.execute('SELECT snapshot FROM publication_plan_items WHERE id=?', (plan_item_id,)).fetchone()
+            options = json.loads(planned[0]).get('publication_options') if planned else None
+            if options is None:
+                raise FillError('旧计划未冻结绑定商品选项，请重新预览保存计划。')
+            snapshot['publication_options'] = validate_options(options)
         task_fields(snapshot, self.files(snapshot))
         identity = uuid4().hex
         c.execute('INSERT INTO browser_fill_attempts VALUES (?,?,?,?,?,?,?,?,?)',
@@ -71,8 +81,7 @@ class PublicationState:
     def unchanged(self, snapshot):
         def check(c):
             try:
-                return self._current(c, snapshot['track_id'], snapshot['draft_id']) == {
-                    k:v for k,v in snapshot.items() if k != 'account'}
+                return self._current(c, snapshot['track_id'], snapshot['draft_id']) == content_snapshot(snapshot)
             except ValueError:
                 return False
         return self.db.submit(check).result()

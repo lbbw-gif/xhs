@@ -7,14 +7,23 @@ from threading import Event
 from .library import now, rows
 from .publication_plans import PublicationPlans, _settle
 from .workbench_publication import WorkbenchPublication
+from .publication_contracts import content_snapshot
 
 
 class PublicationScheduler:
-    def __init__(self, library, track, plan_id, accounts, adapter_factory, *, clock=None, draw=None, progress=None):
+    def __init__(self, library, track, plan_id, accounts, adapter_factory=None, *, clock=None, draw=None, progress=None,
+                 offline_core_factory=None):
         self.library=library;self.db=library.db;self.plans=PublicationPlans(library)
         self.track=track;self.plan_id=plan_id
         self.accounts={seq:dict(account) for seq,account in accounts.items()}
-        self.adapter_factory=adapter_factory
+        self.batch=None
+        if adapter_factory is None:
+            from .caopanshou_publication import CaopanshouBatch
+            self.batch=CaopanshouBatch(self.accounts,library.root,offline_core_factory=offline_core_factory)
+            self.adapter_factory=lambda attempt:self.batch.publisher(attempt['snapshot']['account'])
+        else:
+            if offline_core_factory is not None:raise ValueError('不可同时指定两种执行工厂')
+            self.adapter_factory=adapter_factory
         self.clock=clock or (lambda:datetime.now(timezone.utc));self.draw=draw or random.randint
         self.progress=progress or (lambda message:None)
         self.wake=Event();self.end_requested=False;self.adapters={};self.system_pause=False
@@ -28,6 +37,9 @@ class PublicationScheduler:
             c.execute('BEGIN IMMEDIATE')
             p=self.plans._plan(c,self.track,self.plan_id,revision)
             if p['state'] not in ('ready','paused'):raise ValueError('计划不是待开始或暂停状态。')
+            for (raw,) in c.execute("SELECT snapshot FROM publication_plan_items WHERE plan_id=? AND state='queued'", (self.plan_id,)):
+                if 'publication_options' not in json.loads(raw):
+                    raise ValueError('旧计划未冻结绑定商品选项，请重新预览保存；已开始的旧计划请结束后重新安排剩余项。')
             if c.execute("SELECT 1 FROM publication_plan_items i JOIN publication_records r ON r.id=i.attempt_id WHERE i.plan_id=? AND r.state='uncertain'",(self.plan_id,)).fetchone():
                 raise ValueError('计划中有待人工核实的发布结果，请先登记核实结论。')
             if c.execute('SELECT 1 FROM publication_execution_owner').fetchone() or c.execute("SELECT 1 FROM browser_fill_attempts WHERE state='running'").fetchone():
@@ -78,7 +90,7 @@ class PublicationScheduler:
                 item=items[0]
                 c.execute('SAVEPOINT prepare_item')
                 try:
-                    if self.plans._snapshot(c,self.track,item['draft_id'],self.plan_id)!=json.loads(item['snapshot']):raise ValueError('计划保存后成稿已变化。')
+                    if self.plans._snapshot(c,self.track,item['draft_id'],self.plan_id)!=content_snapshot(json.loads(item['snapshot'])):raise ValueError('计划保存后成稿已变化。')
                     attempt=WorkbenchPublication(self.library)._prepare(c,self.track,item['draft_id'],self.accounts[w['sequence']],plan_item_id=item['id'])
                 except ValueError as exc:
                     c.execute('ROLLBACK TO prepare_item');c.execute('RELEASE prepare_item')
@@ -156,6 +168,7 @@ class PublicationScheduler:
             for adapter in self.adapters.values():
                 adapter.close()
             self.adapters.clear()
+            if self.batch:self.batch.close()
             self.pause()
             if self.end_requested:
                 p=self.plans.get(self.track,self.plan_id)

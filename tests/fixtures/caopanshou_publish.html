@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8">
+<style>
+body{font:14px sans-serif;margin:15px 15px 15px 110px}button,input{margin:4px;padding:5px}
+.menu-container{position:fixed;left:0;top:0;width:80px;height:400px}
+.editor-content{border:1px solid gray;min-height:65px;width:450px}
+.goods-selector-modal-red{position:fixed;top:40px;left:120px;background:white;border:1px solid;width:450px;padding:12px}
+.d-tabs-headers-linear-top>button{width:85px;height:40px}
+</style>
+<div class="menu-container collapsed">菜单</div>
+<div><span>上传图文</span></div>
+<button onclick="document.querySelector('#files').click()"><span>上传图片</span></button>
+<input id="files" type="file" multiple hidden onchange="document.querySelector('#upload-state').textContent='图片编辑';window.uploaded=[...this.files].map(f=>f.name)">
+<span id="upload-state"></span><br>
+<input placeholder="填写标题会有更多赞哦" style="width:430px"><span class="suffix">0/20</span>
+<div class="editor-content" contenteditable="true"></div>
+<div class="length-normal"><span class="max-length">0/1000</span></div>
+<div id="tributeContainer"><li>合成话题候选</li></div>
+<div class="publish-page-content-business"><div class="active">店内商品</div></div>
+<button onclick="addProduct()">+ 添加商品</button><span id="attached"></span><br>
+<button>保存</button><button id="publish" onclick="submitNote()">发布</button>
+<button class="i-icon-inspiration-b">灵感</button>
+<div class="d-tabs-headers-linear-top"><button>A</button><button>B</button><button>C</button></div>
+<script>
+window.topicEnters=0;
+document.querySelector('.editor-content').addEventListener('keydown',e=>{
+  if(e.key==='Enter')window.topicEnters++;
+});
+function addProduct(){
+ const panel=document.createElement('div');panel.className='goods-selector-modal-red d-modal';
+ panel.innerHTML=`<input placeholder="搜索商品ID 或 商品名称">
+ <div class="goods-list-container"><div class="goods-list-normal"><span class="unchecked">
+ <input type="checkbox" onchange="this.parentNode.className=this.checked?'checked':'unchecked'"></span></div>
+ <div class="goods-list-search-empty" style="display:none">空</div></div><button class="edit-icon" onclick="editSpecs()">规格</button>
+ <button onclick="saveProduct(this)">保存</button>`;
+ document.body.appendChild(panel);
+}
+function editSpecs(){
+ const box=document.createElement('div');box.id='specs';
+ box.innerHTML=[1,2].map(()=>'<div class="d-radio-group">'+[1,2].map(n=>
+ `<button class="d-radio" onclick="this.querySelector('span').className='d-radio-simulator checked'"><span class="d-radio-simulator unchecked">${n}</span></button>`).join('')+'</div>').join('')+
+ `<div class="variant-footer"><button onclick="window.lastSpecs=[...document.querySelectorAll('#specs .checked')].map(e=>e.textContent);document.querySelector('#specs').remove()"> 确定 </button></div>`;
+ document.querySelector('.goods-selector-modal-red').appendChild(box);
+}
+function saveProduct(button){
+ const panel=button.parentNode;
+ if(!panel.querySelector('input[type=checkbox]').checked)return;
+ document.querySelector('#attached').textContent=panel.querySelector('input[placeholder]').value;
+ panel.remove();
+}
+function submitNote(){
+ window.name=String(Number(window.name||0)+1);
+ if(window.syntheticTimeout)return;
+ const success=document.createElement('div');success.textContent='发布成功';document.body.appendChild(success);
+}
+</script>

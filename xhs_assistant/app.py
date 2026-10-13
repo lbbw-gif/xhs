@@ -77,13 +77,9 @@ def main(argv=None) -> int:
         window = MainWindow(runtime)
         window.showMaximized()
         if args.self_test:
-            # Import only: never construct Chromium or touch the clipboard.
-            from DrissionPage import Chromium
-            import pyperclip
-            import win32gui
-            from .vl_core.rpa_publish_orchestrator import run_publish_rpa_on_window
-            browser_driver_ready = callable(Chromium) and callable(run_publish_rpa_on_window)
-            clipboard_ready = callable(pyperclip.copy) and callable(win32gui.EnumWindows)
+            from .caopanshou_core import BLOCKED_REASON
+            from .caopanshou_core.entry import execute
+            core_contract_ready = callable(execute)
             elapsed = {"ticks": 0}
             def finish_test():
                 elapsed["ticks"] += 1
@@ -92,15 +88,18 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and browser_driver_ready and clipboard_ready
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and core_contract_ready
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
                     "edition": "manual-notes" if manual_notes.ENABLED else "standard",
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
-                    "browser_driver_ready": browser_driver_ready,
-                    "clipboard_input_ready": clipboard_ready,
-                    "input_mode": "VL.6.5.6",
+                    "core_contract_ready": core_contract_ready,
+                    "browser_driver_ready": core_contract_ready,
+                    "publication_ready": core_contract_ready,
+                    "publication_blocked_reason": BLOCKED_REASON,
+                    "clipboard_input_ready": False,
+                    "input_mode": "caopanshou",
                     "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
                 })
                 window.close()

@@ -202,7 +202,7 @@ def test_developer_initializer_refuses_existing_or_outside_paths(tmp_path):
 def test_formal_single_note_service_with_offline_adapter(scene,scenario,expected):
     from contextlib import contextmanager
     from threading import Event
-    from xhs_assistant.vl_simulation import SimulatedPublisher
+    from xhs_assistant.publication_simulation import SimulatedPublisher
     from xhs_assistant.workbench_publication import WorkbenchPublication
     service,plan,keys=save(scene);lib=scene[1];track=scene[4]
     item=service.get(track,plan)['items'][0]
