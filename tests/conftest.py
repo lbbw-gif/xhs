@@ -12,12 +12,17 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def isolated_text_clipboard(monkeypatch):
-    # All DOM input tests use a clipboard owned by their ephemeral headless
-    # browser. No test copies text into the desktop user's Windows clipboard.
-    from xhs_assistant import text_input
-    from offline_browser import OfflineClipboard
-    monkeypatch.setattr(text_input, 'clipboard_for', OfflineClipboard)
+def vl_offline_boundary(monkeypatch):
+    import pyperclip
+    import DrissionPage
+    from xhs_assistant.vl_core import rpa_multithreading_run as lifecycle
+    def denied(*args, **kwargs):
+        raise AssertionError('普通测试禁止真实浏览器和系统剪贴板操作')
+    monkeypatch.setattr(DrissionPage, 'Chromium', denied)
+    monkeypatch.setattr(lifecycle, 'Chromium', denied)
+    monkeypatch.setattr(pyperclip, 'copy', denied)
+
+
 
 
 @pytest.fixture(autouse=True)

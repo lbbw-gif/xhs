@@ -17,7 +17,7 @@ class PublicationScheduler:
         self.adapter_factory=adapter_factory
         self.clock=clock or (lambda:datetime.now(timezone.utc));self.draw=draw or random.randint
         self.progress=progress or (lambda message:None)
-        self.wake=Event();self.end_requested=False
+        self.wake=Event();self.end_requested=False;self.adapters={};self.system_pause=False
 
     def request_pause(self):self.wake.set()
 
@@ -28,6 +28,8 @@ class PublicationScheduler:
             c.execute('BEGIN IMMEDIATE')
             p=self.plans._plan(c,self.track,self.plan_id,revision)
             if p['state'] not in ('ready','paused'):raise ValueError('计划不是待开始或暂停状态。')
+            if c.execute("SELECT 1 FROM publication_plan_items i JOIN publication_records r ON r.id=i.attempt_id WHERE i.plan_id=? AND r.state='uncertain'",(self.plan_id,)).fetchone():
+                raise ValueError('计划中有待人工核实的发布结果，请先登记核实结论。')
             if c.execute('SELECT 1 FROM publication_execution_owner').fetchone() or c.execute("SELECT 1 FROM browser_fill_attempts WHERE state='running'").fetchone():
                 raise ValueError('已有发布操作执行中，请等待结束。')
             windows=rows(c,"SELECT w.* FROM publication_plan_windows w WHERE plan_id=? AND EXISTS (SELECT 1 FROM publication_plan_items i WHERE i.plan_id=w.plan_id AND i.sequence=w.sequence AND i.state='queued')",(self.plan_id,))
@@ -106,6 +108,7 @@ class PublicationScheduler:
                 # Receipt persistence failure leaves submit intent, and pauses the plan.
                 receipt=json.loads(record[1])
                 scope=receipt.get('failure_scope','item') if receipt.get('phase') in ('receipt','manual_resolution') else 'system'
+                if state=='uncertain':scope='system'
             else:state='stale' if attempt['state']=='stale' else 'failed'
             gap=self.draw(p['gap_min'],p['gap_max']);due=(self.clock()+timedelta(minutes=gap)).isoformat()
             c.execute('UPDATE publication_plan_items SET state=?,message=? WHERE id=?',(state,attempt['message'],item['id']))
@@ -116,7 +119,11 @@ class PublicationScheduler:
         return self.db.submit(write).result()
 
     def pause(self):
-        self.db.submit(lambda c:_settle(c,self.plan_id)).result()
+        def write(c):
+            _settle(c,self.plan_id)
+            if self.system_pause:
+                c.execute("UPDATE publication_plans SET state='paused' WHERE id=? AND state!='cancelled'",(self.plan_id,))
+        self.db.submit(write).result()
 
     def run(self):
         """Only called after explicit start; pause/end never interrupts a submit."""
@@ -131,17 +138,24 @@ class PublicationScheduler:
                 if kind=='skip':self.progress('跳过失效成稿：'+result['message']);continue
                 item=result['item'];attempt=result['attempt']
                 self.progress(f"{item['sequence']} 号窗口 · 第 {item['position']+1} 篇")
-                adapter=self.adapter_factory(attempt)
+                seq=item['sequence']
+                if seq not in self.adapters:self.adapters[seq]=self.adapter_factory(attempt)
+                adapter=self.adapters[seq]
                 WorkbenchPublication(self.library).run(attempt,adapter,Event(),self.progress)
                 if self.finish_attempt(item)=='system':
+                    self.system_pause=True
                     self.progress('未分类故障或结果保存异常，计划暂停，请查看执行记录。');break
         except Exception:
+            self.system_pause=True
             # Never leave a runnable attempt which could be retried after an exception.
             def interrupted(c):
                 c.execute("UPDATE browser_fill_attempts SET state='interrupted',message='计划异常停止，请查看执行记录。',updated=? WHERE state='running' AND id IN (SELECT attempt_id FROM publication_plan_items WHERE plan_id=?)",(now(),self.plan_id))
             self.db.submit(interrupted).result()
             raise
         finally:
+            for adapter in self.adapters.values():
+                adapter.close()
+            self.adapters.clear()
             self.pause()
             if self.end_requested:
                 p=self.plans.get(self.track,self.plan_id)

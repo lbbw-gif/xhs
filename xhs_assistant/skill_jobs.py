@@ -86,7 +86,8 @@ class SkillJobs:
         for role in ('product','wearing'):
             if role+'_assets' in value:value[role+'_paths']=list(map(str,self.library.paths(value.pop(role+'_assets'))))
         record=self.library.query('SELECT images,specs FROM products WHERE id=?',(product,))
-        if record:
+        from . import manual_notes
+        if record and not manual_notes.ENABLED:
             value['product_paths']=list(map(str,self.library.paths(json.loads(record[0]['images']))))
             value['product_size']=record[0]['specs']
         return value
@@ -98,12 +99,15 @@ class SkillJobs:
             product=product[0]
             assets={role:[self.library.stage_asset(ImageInput(str(p))) for p in config.get(role+'_paths',[])] for role in ('product','wearing')}
             prefs={'wearing_assets':[a['id'] for a in assets['wearing']], 'instructions':config.get('instructions','')}
+            from . import manual_notes
+            if manual_notes.ENABLED:
+                prefs.update(product_assets=[a['id'] for a in assets['product']],product_size=config.get('product_size',''))
             def save(c):
                 current=rows(c,'SELECT * FROM products WHERE id=? AND track_id=?',(product_id,track))
                 if not current or current[0]!=product: raise ValueError('商品已变化，请重新打开后保存。')
                 self.library.register(c,assets['product']+assets['wearing'])
                 images=encode([a['id'] for a in assets['product']]);specs=config.get('product_size',product['specs'])
-                if images!=product['images'] or specs!=product['specs']:
+                if not manual_notes.ENABLED and (images!=product['images'] or specs!=product['specs']):
                     c.execute('UPDATE products SET images=?,specs=?,updated=? WHERE id=?',
                         (images,specs,now(),product_id))
                 c.execute('INSERT OR REPLACE INTO skill_preferences VALUES (?,?)',(product_id,encode(prefs)))
@@ -116,7 +120,10 @@ class SkillJobs:
             config={**self.preferences(product['id']),**config}
             if not slots: raise ValueError('当前笔记没有图片')
             references = config.get('product_paths', detail['product_paths'])
-            if not references: raise ValueError('请补充商品参考图')
+            from . import manual_notes
+            if manual_notes.ENABLED:
+                if not config.get('instructions','').strip():raise ValueError('请填写本次参考图修改或生成要求。')
+            elif not references: raise ValueError('请补充商品参考图')
             if 'product_paths' in config:
                 self.save_references(track,product['id'],config)
                 detail=self.production.detail(track,draft);product=detail['product']
@@ -136,9 +143,14 @@ class SkillJobs:
                 'references':refs, 'targets':[{'slot_id':s['id'], 'position':i+1,
                     'source_version':s['adopted_version_id'], **copy(s['path'], s['id'])} for i,s in enumerate(slots)],
                 'product_snapshot':product}
+            if manual_notes.ENABLED:
+                request['workflow']='reference_image_edit'
+                request['publication_mode']='manual_no_product'
             write_json(directory/'request.json', request)
             reference_assets=[(ref['role'],self.library.stage_asset(ImageInput(str(directory/ref['path'])))) for ref in refs]
             preferences={'instructions':config.get('instructions',''), 'wearing_assets':[asset['id'] for r,asset in reference_assets if r=='wearing']}
+            if manual_notes.ENABLED:
+                preferences.update(product_assets=[asset['id'] for r,asset in reference_assets if r=='product'],product_size=config.get('product_size',''))
             copy_revision = self.library.query('SELECT revision FROM copy_drafts WHERE draft_id=?',(draft,))[0]['revision']
             def save(c):
                 self.library.register(c,[asset for _,asset in reference_assets])
@@ -237,6 +249,11 @@ class SkillJobs:
                 or [s['id'] for s in detail['slots'] if s['active']] != [t['slot_id'] for t in request['targets']]):
             raise ValueError('当前图文或商品已变化，旧任务包不能继续复制执行指令；请重新准备任务包。')
         text = '$xhs-app-image-assistant\n请处理单篇任务包：'+str(self.directory(batch)/'request.json')
+        if request.get('workflow')=='reference_image_edit':
+            text += ('\n本批是通用参考图修改/生成任务，不是默认耳饰替换。请以 request.json 的 instructions 为本次用户要求，'
+                     '逐张读取 targets 原图；references 仅为可选补充参考，可为空。不要因没有商品图要求补商品，'
+                     '不要默认添加/替换耳饰或改变主体。沿用该 Skill 的执行锁、身份核验及 result.json 回传协议；'
+                     '每个 slot 对应一张成品，原图保持不变，候选交回应用由用户采用。')
         if slots:
             valid = {t['slot_id'] for t in json.loads(batch['request'])['targets']}
             if not set(slots).issubset(valid) or not feedback.strip(): raise ValueError('请选择问题图并填写重做反馈')

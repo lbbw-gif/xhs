@@ -1,20 +1,20 @@
-"""Single-pass filling and publication with a durable, no-retry submit boundary."""
+"""VL host service: immutable snapshots, durable submit intent and local results."""
 import json
+from copy import deepcopy
 from dataclasses import dataclass
-from .browser_fill import BrowserFill, FillError
+from .publication_state import PublicationState, FillError
 from .library import encode, now, rows
 from .operation_log import safe_text
+from .vl_publication import CORE_VERSION, CoreResult, task_fields
 
 
 @dataclass(frozen=True)
 class PublicationResult:
     state: str
-    note_id: str = ''
-    url: str = ''
     message: str = ''
 
 
-class Publication(BrowserFill):
+class Publication(PublicationState):
     def pending(self, track):
         return self.library.query("""SELECT r.*, cd.title, p.name AS product_name, a.snapshot AS attempt_snapshot
             FROM publication_records r JOIN drafts d ON d.id=r.draft_id
@@ -22,11 +22,10 @@ class Publication(BrowserFill):
             LEFT JOIN browser_fill_attempts a ON a.id=r.id
             WHERE d.track_id=? AND r.state='uncertain' ORDER BY r.created,r.id""", (track,))
 
-    def resolve(self, track, record_id, expected_evidence, decision, basis, note_id=''):
+    def resolve(self, track, record_id, expected_evidence, decision, basis):
         if decision not in ('succeeded','failed'):raise ValueError('请选择已发布或确认未发布。')
-        basis=basis.strip();note_id=note_id.strip()
+        basis=basis.strip()
         if not basis:raise ValueError('请填写人工核实依据。')
-        if decision=='succeeded' and not note_id:raise ValueError('确认已发布时必须填写笔记 ID。')
         def write(c):
             c.execute('BEGIN IMMEDIATE')
             found=rows(c,"""SELECT r.* FROM publication_records r JOIN drafts d ON d.id=r.draft_id
@@ -39,7 +38,7 @@ class Publication(BrowserFill):
                 raise ValueError('此任务仍在运行，请结束后再核实。')
             previous=json.loads(record['evidence'])
             evidence={'phase':'manual_resolution','previous':previous,
-                'simulation':bool(previous.get('simulation')), 'state':decision, 'note_id':note_id,
+                'simulation':bool(previous.get('simulation')), 'state':decision,
                 'basis':safe_text(basis),'resolved_at':now()}
             c.execute('UPDATE publication_records SET state=?,evidence=? WHERE id=?',(decision,encode(evidence),record_id))
             if decision=='succeeded':c.execute('DELETE FROM publication_queue WHERE draft_id=?',(key,))
@@ -49,81 +48,102 @@ class Publication(BrowserFill):
                 _settle(c,plan_id,keep_running=True)
         self.db.submit(write).result()
 
-    def prepare(self, track, key, account):
-        if self.library.query("SELECT 1 FROM publication_records WHERE draft_id=? AND state='succeeded'", (key,)):
-            raise FillError('此任务已经发布，不重复提交。')
-        return super().prepare(track, key, account)
-
-    def run(self, attempt, adapter, stop, progress=lambda message: None):
-        # Window4Adapter deliberately has no capability until real receipt UI is validated.
-        if getattr(adapter, 'publication_enabled', False) is not True:
-            self.update(attempt['id'], 'failed', '发布门禁', '适配器尚未接入发布回执，未连接。')
-            raise FillError('此适配器尚未接入发布与回执验证，未连接浏览器。')
-        return super().run(attempt, adapter, stop, progress)
-
-    def complete(self, page, attempt, checkpoint, update, stop):
-        identity = attempt['id']; snapshot = attempt['snapshot']; key = snapshot['draft_id']
-        checkpoint('提交前核对')
-        self.files(snapshot)
-        page.prepare_submit()
-        checkpoint('记录提交意图')
-
-        def intent(c):
-            c.execute('BEGIN IMMEDIATE')
-            if not self.unchanged_in_transaction(c, snapshot):
-                raise FillError('任务内容已变化，未提交。')
-            if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state IN ('succeeded','uncertain')", (key,)).fetchone():
-                raise FillError('任务已发布或待核实，未重复提交。')
-            c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
-                      (identity, key, 'uncertain', encode({'phase': 'submit_intent', 'simulation': bool(snapshot['account'].get('simulation'))}), now()))
-            self.log(c, key, '待核实', '已记录提交意图；尚未取得发布结果。')
-        self.db.submit(intent).result()
-        # Once a click is attempted, a transport exception cannot prove no submission.
-        # Do not run fill checkpoints: the durable uncertain record intentionally blocks new fills.
-        failure_scope='item'
-        try:
-            if stop.is_set():
-                result = PublicationResult('failed', message='提交前已停止，未点击发布。')
-            else:
-                page.submit()
-                result = page.wait_result()
-        except Exception as exc:
-            failure_scope=getattr(exc,'failure_scope','system')
-            result = PublicationResult('uncertain', message='提交后未取得明确结果，请核实；未自动重试。')
-        if not isinstance(result, PublicationResult) or result.state not in ('succeeded', 'failed', 'uncertain'):
-            result = PublicationResult('uncertain', message='发布回执无法识别，请核实；未自动重试。')
-        if result.state == 'succeeded' and not result.note_id.strip():
-            result = PublicationResult('uncertain', message='缺少可核对的笔记标识，请核实。')
-        evidence = dict(phase='receipt', state=result.state, note_id=result.note_id, url=result.url,failure_scope=failure_scope,
-                        message=safe_text(result.message), simulation=bool(snapshot['account'].get('simulation')))
-        def finish(c):
-            c.execute('BEGIN IMMEDIATE')
-            changed = c.execute("UPDATE publication_records SET state=?,evidence=? WHERE id=? AND state='uncertain'",
-                                (result.state, encode(evidence), identity)).rowcount
-            if changed != 1:
-                raise FillError('发布记录状态已变化，请核实。')
-            if result.state == 'succeeded':
-                c.execute('DELETE FROM publication_queue WHERE draft_id=?', (key,))
-            self.log(c, key, result.state, result.message)
-        try:
-            self.db.submit(finish).result()
-        except Exception:
-            # Intent survives even if success receipt persistence fails; never click again.
-            update('filled', '发布结果待核实', '发布结果保存未完成，请核实；未自动重试。')
-            return '发布结果保存未完成，请核实；未自动重试。'
-        prefix = '【本地模拟】' if snapshot['account'].get('simulation') else ''
-        message = {'succeeded': '发布成功，已更新任务状态。', 'failed': '发布未完成，任务保留。',
-                   'uncertain': '发布结果待核实，禁止自动重发。'}[result.state]
-        if result.message:
-            message += ' ' + safe_text(result.message)
-        update('filled', '发布结果：' + result.state, message)
-        return prefix + message
-
-    def unchanged_in_transaction(self, c, snapshot):
-        return self._current(c, snapshot['track_id'], snapshot['draft_id']) == {
-            k: v for k, v in snapshot.items() if k != 'account'}
-
     @staticmethod
     def log(c, key, stage, message):
         c.execute('INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)',
                   (now(), '发布', key, '提醒' if stage in ('uncertain','待核实') else '信息', stage, safe_text(message)))
+
+    def run(self, attempt, adapter, stop, progress=lambda message:None, *, fill_only=False):
+        snapshot = deepcopy(attempt['snapshot'])
+        identity = attempt['id']
+        key = snapshot['draft_id']
+        state = dict(intent=False, attempted=False, success_page=False, post_warning=False, stage='准备检查')
+        def claim(c):
+            row = c.execute('SELECT snapshot FROM browser_fill_attempts WHERE id=?', (identity,)).fetchone()
+            if not row or json.loads(row[0]) != snapshot:
+                raise FillError('本地任务快照不一致，未执行。')
+            return c.execute("UPDATE browser_fill_attempts SET stage='连接窗口' WHERE id=? AND state='running' AND stage='准备检查'", (identity,)).rowcount == 1
+        if not self.db.submit(claim).result():
+            return '本次执行已启动或结束，未重复执行。'
+        def event(stage):
+            state['stage'] = stage
+            if stage == 'success_page':state['success_page'] = True
+            if stage == 'post_publish_warning':state['post_warning'] = True
+            if stage == 'submit_intent':
+                if fill_only:raise FillError('仅填写验证模式禁止提交。')
+                if state['intent']:raise FillError('本篇已尝试提交，禁止再次提交。')
+                if stop.is_set():raise FillError('提交前已停止。')
+                self.files(snapshot)
+                def intent(c):
+                    c.execute('BEGIN IMMEDIATE')
+                    if self._current(c,snapshot['track_id'],key) != {k:v for k,v in snapshot.items() if k!='account'}:
+                        raise FillError('成稿已变化，未提交。')
+                    c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
+                        (identity,key,'uncertain',encode(dict(phase='submit_intent',core_version=CORE_VERSION,
+                        simulation=bool(snapshot['account'].get('simulation')))),now()))
+                    self.log(c,key,'待核实','已持久化提交意图，尚未取得成功结果。')
+                self.db.submit(intent).result()
+                state['intent'] = True
+                state['attempted'] = True
+            elif not state['intent']:
+                if stop.is_set():raise FillError('已停止当前操作。')
+                if not self.unchanged(snapshot):raise FillError('任务内容已变化，已停止。')
+            self.update(identity,'running',stage,evidence=state)
+            progress(stage)
+        try:
+            if adapter.expected_account != snapshot['account']:
+                raise FillError('执行器与所选窗口不一致，未连接。')
+            event('准备窗口')
+            fields = task_fields(snapshot,self.files(snapshot))
+            result = adapter.execute(fields,stop,event,identity,fill_only=fill_only)
+            if not isinstance(result,CoreResult):raise RuntimeError('核心结果无法识别')
+        except Exception as exc:
+            result = CoreResult({'status':'failed','error_type':'cancelled' if stop.is_set() else 'unknown',
+                                 'error':safe_text(str(exc))})
+        result.attempted |= state['attempted']
+        result.success_page |= state['success_page']
+        result.post_warning |= state['post_warning']
+        success = result.raw.get('status') == 'success'
+        error_type = result.raw.get('error_type','unknown')
+        scope = 'window' if error_type in ('window_error','login_required') else 'system' if error_type=='unknown' else 'item'
+        if result.success_page:
+            final = 'succeeded'
+            if not success or result.post_warning:scope = 'system'
+            else:scope = 'item'
+        elif result.attempted or state['intent']:
+            final = 'uncertain'
+            scope = 'system'
+        elif fill_only and success:
+            final = 'filled'
+            scope = 'item'
+        else:
+            final = 'failed'
+            # A bare success without success-page evidence is an invalid core result.
+            if success:scope = 'system'
+        evidence = {**result.evidence(), 'phase':'receipt', 'state':final,'failure_scope':scope,
+                    'simulation':bool(snapshot['account'].get('simulation'))}
+        message = {'succeeded':'发布成功，已保存本地记录。','uncertain':'发布结果待人工确认，禁止自动重发。',
+                   'failed':'发布未完成，任务保留。','filled':'仅填写验证完成，未发布。'}[final]
+        if final=='succeeded' and scope=='system':message += ' 发布后操作异常，计划暂停，请检查。'
+        if result.raw.get('error'):message += ' ' + safe_text(str(result.raw['error']))
+        evidence['message'] = message
+        def finish(c):
+            c.execute('BEGIN IMMEDIATE')
+            if final != 'filled':
+                if state['intent']:
+                    changed = c.execute("UPDATE publication_records SET state=?,evidence=? WHERE id=? AND state='uncertain'", (final,encode(evidence),identity)).rowcount
+                    if changed != 1:raise FillError('发布记录已变化，请核实。')
+                else:
+                    c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)', (identity,key,final,encode(evidence),now()))
+                if final=='succeeded':c.execute('DELETE FROM publication_queue WHERE draft_id=?',(key,))
+            c.execute("UPDATE browser_fill_attempts SET state=?,stage=?,message=?,evidence=?,updated=? WHERE id=? AND state='running'",
+                ('filled' if final in ('succeeded','uncertain','filled') else 'failed','发布结果：'+final,message,encode(evidence),now(),identity))
+            self.log(c,key,final,message)
+        try:
+            self.db.submit(finish).result()
+        except Exception:
+            # Commit failure never becomes retryable success/failure. Intent remains.
+            self.update(identity,'interrupted','结果保存异常','结果保存失败，请人工核实；未自动重试。',
+                        {**evidence,'failure_scope':'system'})
+            raise
+        return ('【本地模拟】' if snapshot['account'].get('simulation') else '') + message

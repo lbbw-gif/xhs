@@ -126,6 +126,8 @@ class Runtime:
         from PySide6.QtCore import QLockFile
         self.settings_path = settings_path
         self.root = data_root(root)
+        from . import manual_notes
+        manual_notes.guard_directory(self.root)
         if (self.root / "RESTORE_FAILED.txt").exists():
             raise ValueError("此目录有失败的恢复记录，请重新恢复到新目录。")
         self.root.mkdir(parents=True, exist_ok=True)
@@ -148,6 +150,8 @@ class Runtime:
         self.logger = logging.getLogger("xhs." + str(self.root))
         self.handler = None
         try:
+            if manual_notes.ENABLED:
+                write_json(self.root / manual_notes.MARKER, {'edition':'manual-notes','version':1})
             for name in ("assets", "results", "jobs", "cache", "logs", "backups"):
                 (self.root / name).mkdir(exist_ok=True)
             self.handler = RotatingFileHandler(self.root / "logs" / "app.log", maxBytes=2_000_000,

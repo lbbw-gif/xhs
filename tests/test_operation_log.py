@@ -5,7 +5,15 @@ from threading import Event
 
 import pytest
 
-from test_browser_fill import scene, ready, FakePage
+from test_image_processing import scene
+from test_vl_publication import ready as prepare_scene
+from xhs_assistant.publication import Publication
+from xhs_assistant.vl_simulation import SIMULATED_ACCOUNT
+
+def ready(scene):
+    prepare_scene(scene)
+    service=Publication(scene[1])
+    return service,service.prepare(scene[4],scene[5],SIMULATED_ACCOUNT)
 from xhs_assistant.operation_log import OperationLog, safe_text, format_rows
 from xhs_assistant.storage import Runtime
 
@@ -61,15 +69,6 @@ def test_v8_migration_and_interrupted_job_are_traceable(scene):
     finally:r.close()
 
 
-def test_browser_service_logs_original_task_and_error_reason(scene):
-    service,attempt=ready(scene);page=FakePage()
-    def fail(product):
-        from xhs_assistant.browser_fill import FillError
-        raise FillError('结果不唯一，请检查商品')
-    page.attach_product=fail
-    service.run(attempt,page,Event())
-    rows=OperationLog(scene[0].db).read(attempt['snapshot']['draft_id'],'错误','浏览器填写').result()
-    assert len(rows)==1 and '结果不唯一' in rows[0]['message']
 
 
 def test_backup_and_restore_preserve_logs(scene,tmp_path):

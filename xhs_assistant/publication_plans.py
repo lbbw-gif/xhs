@@ -57,7 +57,7 @@ def assert_unreserved(c, key):
 
 def assert_execution_allowed(c, key, account, item_id=None):
     """Called inside the original prepare transaction, including legacy entry points."""
-    from .browser_fill import FillError
+    from .publication_state import FillError
     reserved = c.execute('SELECT item_id FROM publication_reservations WHERE draft_id=?', (key,)).fetchone()
     owner = c.execute('SELECT plan_id FROM publication_execution_owner').fetchone()
     if item_id is None:
@@ -109,7 +109,7 @@ def _settle(c, plan_id, *, keep_running=False):
     if keep_running and plan[0]=='running':
         if changed:c.execute('UPDATE publication_plans SET revision=revision+1,updated=? WHERE id=?',(now(),plan_id))
         return
-    pending = c.execute("SELECT 1 FROM publication_plan_items WHERE plan_id=? AND state IN ('queued','running')", (plan_id,)).fetchone()
+    pending = c.execute("SELECT 1 FROM publication_plan_items WHERE plan_id=? AND state IN ('queued','running','uncertain')", (plan_id,)).fetchone()
     running = c.execute("SELECT 1 FROM publication_plan_items WHERE plan_id=? AND state='running'", (plan_id,)).fetchone()
     if running:
         return

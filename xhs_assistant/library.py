@@ -366,6 +366,8 @@ class Library:
                     with closing(sqlite3.connect(database)) as target: c.backup(target)
                 self.db.submit(snapshot).result()
                 files.insert(0,('xhs.sqlite3',database))
+                from .manual_notes import MARKER
+                if (self.root/MARKER).is_file():files.append((MARKER,self.root/MARKER))
                 manifest={'format':1,'schema':SCHEMA_VERSION,'created':now(),'files':{name:sha(p) for name,p in files}}
                 with ZipFile(temporary,'x',ZIP_DEFLATED) as z:
                     z.writestr('manifest.json',encode(manifest))
@@ -401,7 +403,8 @@ class Library:
             actual={i.filename for i in infos if not i.is_dir()}
             if actual!=set(files)|{'manifest.json'} or 'xhs.sqlite3' not in files: raise ValueError('备份文件清单不一致。')
             for name in files:
-                if name!='xhs.sqlite3' and not name.startswith(('assets/','skill-jobs/')): raise ValueError('备份含非素材文件。')
+                from .manual_notes import MARKER
+                if name not in ('xhs.sqlite3',MARKER) and not name.startswith(('assets/','skill-jobs/')): raise ValueError('备份含非素材文件。')
                 if hashlib.sha256(z.read(name)).hexdigest()!=files[name]: raise ValueError('备份文件校验失败：'+name)
             target.mkdir(parents=True,exist_ok=False)
             try:

@@ -56,9 +56,11 @@ class PublishWorkspace(QWidget):
             copy=p.copy.editors['title'].toPlainText()
             product=p.detail.get('product',{})
             self.task.setText(f'当前笔记：{copy}\n商品：{product.get("name", "")} · 商品 ID：{product.get("external_id", "")}\n任务：{key}\n开始前检查成稿确认、本次清单、图片和所选窗口。')
+            from . import manual_notes
+            if manual_notes.ENABLED:self.task.setText(f'当前笔记：{copy}\n发布方式：普通图文，不挂商品\n开始前检查成稿确认、本次清单、图片和所选窗口。')
         else:self.task.setText('尚未选择任务，请先返回任务编排。')
         panel.start.setEnabled(not panel.running and bool(p.detail) and p.host.future is None and (not real or bool(panel.bound_account)))
-        panel.resume.setEnabled(panel.start.isEnabled())
+        panel.fill_test.setEnabled(panel.start.isEnabled())
         self.result_title.setText(('发布结果' if real else '模拟结果') + (f' · 任务 {panel.last_key}' if panel.last_key else ''))
         if self.preview.toPlainText() != panel.last_preview:self.preview.setPlainText(panel.last_preview)
         if hasattr(p.host,'publication_history'):p.host.publication_history.ensure_context()

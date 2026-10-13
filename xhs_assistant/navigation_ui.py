@@ -22,7 +22,8 @@ class WorkspaceNavigation(QWidget):
         outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0); outer.setSpacing(0)
         self.header = QFrame(); self.header.setObjectName('appHeader')
         top = QHBoxLayout(self.header); top.setContentsMargins(24, 16, 24, 16); top.setSpacing(12)
-        brand = QLabel('小红书助手'); brand.setObjectName('brand'); top.addWidget(brand)
+        from . import manual_notes
+        brand = QLabel('手动笔记版' if manual_notes.ENABLED else '小红书助手'); brand.setObjectName('brand'); top.addWidget(brand)
         self.top_controls = QWidget(); nav = QHBoxLayout(self.top_controls); nav.setContentsMargins(24, 0, 0, 0)
         self.buttons = {}
         for group in GROUPS:
@@ -52,7 +53,7 @@ class WorkspaceNavigation(QWidget):
         host.tabs.tabBar().hide(); host.tabs.setObjectName('businessPages'); cv.addWidget(host.tabs, 1)
         body.addWidget(content, 1)
         host.tabs.currentChanged.connect(self.sync_legacy_selection)
-        self.navigate('对标笔记')
+        self.navigate('任务编排' if manual_notes.ENABLED else '对标笔记')
 
     @property
     def controls(self):

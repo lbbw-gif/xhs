@@ -101,6 +101,6 @@ powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 
 自检和样本验收输出目录必须不存在。测试不调用 AI 或发布笔记。样本、运行数据、日志、构建目录与个人设置不进入 Git。
 
-保留 M0 外部连接探针：`scripts/probe_bitbrowser.py` 和 `scripts/probe_cleaner.py`，它们不是当前资料库界面的操作入口。比特探针仅在用户指定序号时打开窗口做只读验证。
+保留 M0 图片处理连接探针 `scripts/probe_cleaner.py`，它不是当前资料库界面的操作入口。旧比特发布探针、旧限定发布脚本、指针验证和拼音探测脚本已退役删除；发布接入统一使用 VL 核心，真实环境测试须按项目规范单独授权。
 
 项目不创建 AGENTS.md。业务与技术依据为根目录三份设计文档，当前实施记录见 [开发进度](开发进度.md)。

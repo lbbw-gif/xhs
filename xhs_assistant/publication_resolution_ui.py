@@ -24,7 +24,6 @@ class ResolutionDialog(QDialog):
         self.decision=QComboBox();self.decision.addItem('请选择核实结果',None)
         self.decision.addItem('确认已发布','succeeded');self.decision.addItem('确认未发布','failed')
         form.addRow('核实结果',self.decision)
-        self.note=QLineEdit();self.note.setPlaceholderText('确认已发布时必填');form.addRow('平台笔记 ID',self.note)
         self.basis=QPlainTextEdit();self.basis.setMaximumHeight(90);form.addRow('核实依据（必填）',self.basis)
         self.message=QLabel();self.message.setWordWrap(True);layout.addWidget(self.message)
         self.save=QPushButton('保存人工核实结果');self.save.clicked.connect(self.submit);layout.addWidget(self.save)
@@ -42,7 +41,7 @@ class ResolutionDialog(QDialog):
 
     def select(self):
         row=self.table.currentRow();self.save.setEnabled(0<=row<len(self.records))
-        self.decision.setCurrentIndex(0);self.note.clear();self.basis.clear()
+        self.decision.setCurrentIndex(0);self.basis.clear()
         if not 0<=row<len(self.records):return
         r=self.records[row];evidence=json.loads(r['evidence'])
         snapshot=json.loads(r['attempt_snapshot']) if r['attempt_snapshot'] else {}
@@ -54,9 +53,9 @@ class ResolutionDialog(QDialog):
     def submit(self):
         row=self.table.currentRow()
         if not 0<=row<len(self.records):return
-        decision=self.decision.currentData();basis=self.basis.toPlainText().strip();note=self.note.text().strip()
-        if not decision or not basis or (decision=='succeeded' and not note):
-            self.message.setText('请选择结果、填写核实依据；确认已发布还需填写笔记 ID。');return
+        decision=self.decision.currentData();basis=self.basis.toPlainText().strip()
+        if not decision or not basis:
+            self.message.setText('请选择结果并填写核实依据。');return
         prompt=QMessageBox(self);prompt.setWindowTitle('保存核实结论');prompt.setTextFormat(Qt.PlainText)
         prompt.setText('将此记录标记为'+('已发布，并从本次清单移除。' if decision=='succeeded' else '确认未发布，解除此记录的待核实限制；不会自动重发。')+'\n\n核实依据：'+basis)
         yes=prompt.addButton('保存结论',QMessageBox.AcceptRole);cancel=prompt.addButton('取消',QMessageBox.RejectRole)
@@ -64,6 +63,6 @@ class ResolutionDialog(QDialog):
         if prompt.clickedButton()!=yes:return
         record=self.records[row]
         try:
-            self.service.resolve(self.track,record['id'],record['evidence'],decision,basis,note);self.refresh()
+            self.service.resolve(self.track,record['id'],record['evidence'],decision,basis);self.refresh()
             self.message.setText('核实结论已保存，原始记录已保留。')
         except Exception as exc:self.message.setText(str(exc))

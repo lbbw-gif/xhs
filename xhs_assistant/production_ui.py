@@ -501,7 +501,10 @@ class ProductionWidget(QWidget):
         if not track: return
         service = self.service
         def load():
+            from . import manual_notes
+            if manual_notes.ENABLED: manual_notes.ensure_collection(self.host.service,track)
             products = self.host.service.list_products(track)
+            if manual_notes.ENABLED: products=[p for p in products if p['id']=='manual-notes:'+track]
             return products, service.list_drafts(track), {p['id']: service.statistics(track, p['id']) for p in products}, {
                 p['id']: self.host.service.paths(p['images']) for p in products}, self.host.service.db.get('last_content_product:'+track)
         def finish(value):
@@ -592,6 +595,18 @@ class ProductionWidget(QWidget):
 
     def new_plan(self):
         if self.host.future is not None or not self.flush_copy():return
+        from . import manual_notes
+        if manual_notes.ENABLED:
+            from .manual_notes_ui import NewNoteDialog
+            track=self.host.current_track()
+            if not track:
+                self.host.status.setText('请先新建或选择赛道。');return
+            dialog=NewNoteDialog(self)
+            if dialog.exec()!=QDialog.Accepted:return
+            title,body,topics,paths=dialog.values()
+            self.host.busy(lambda:manual_notes.create_note(self.host.service,track,title,body,topics,paths),
+                           lambda key:self.creation_finished([key]))
+            return
         if not self.products.currentData():
             self.host.status.setText('请先在任务编排中选择商品，再新建笔记。');return
         self.host.plan_form.sync()
@@ -655,6 +670,9 @@ class ProductionWidget(QWidget):
         self.skill_workspace.activate(detail)
         self.info.setToolTip(p['name']+' · 商品 ID：'+p['external_id']+'\n特征：'+(p['features'] or '未填写')+'\n规格：'+(p['specs'] or '未填写')+'\n图片参考：'+(source['title'] if source else '未知'))
         self.info.setText(p['name']+' · 商品 ID：'+p['external_id'])
+        from . import manual_notes
+        if manual_notes.ENABLED:
+            self.info.setText('手动笔记 · 不挂商品');self.info.setToolTip('当前笔记的参考图及图片版本')
         active = self.active_slots()
         self.gallery.setUpdatesEnabled(False)
         try:

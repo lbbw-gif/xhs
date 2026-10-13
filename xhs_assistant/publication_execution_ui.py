@@ -55,6 +55,8 @@ class PlanExecution(QObject):
         p=self.page
         if self.running or not p.plan or p.dirty or p.plan['state'] not in ('ready','paused'):return
         context=self.context();sequences=sorted(self.needed());simulation=bool(p.plan['simulation'])
+        if getattr(p.host.runtime,'publication_simulation',False) and not simulation:
+            p.status.setText('隔离验收入口禁止连接真实计划窗口。');return
         if simulation and not getattr(p.host.runtime,'publication_simulation',False):
             p.status.setText('模拟计划只允许在隔离验收入口执行。');return
         self.reset()
@@ -63,11 +65,11 @@ class PlanExecution(QObject):
             for seq in sequences:
                 try:
                     if simulation:
-                        from .local_fill import LocalPlanAdapter
-                        account=LocalPlanAdapter(Event(),seq).expected_account
+                        from .vl_simulation import plan_account
+                        account=plan_account(seq)
                     else:
-                        from .integrations.track_browser import TrackBrowserAdapter
-                        account=TrackBrowserAdapter(seq).bind()
+                        from .vl_publication import bind_window
+                        account=bind_window(seq)
                     accounts[seq]=account;messages.append(f'{seq} 号：已核对环境 {account["profile_id"]}')
                 except Exception:messages.append(f'{seq} 号：连接失败，请检查比特窗口及绑定后重试。')
                 self.events.put('\n'.join(messages))
@@ -83,21 +85,21 @@ class PlanExecution(QObject):
         if QMessageBox.question(p,'开始发布计划',f"将按计划{'模拟' if simulated else '实际'}发布 {sum(i['state']=='queued' for i in p.items)} 篇，使用 {len(self.needed())} 个窗口。暂停或结束会等待当前篇完成。继续？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         lib=p.host.service;plan=deepcopy(p.plan);track=p.host.current_track()
         scenario=p.scenario.currentData() if simulated else None
+        from .vl_publication import VLBatch
+        batch = None if simulated else VLBatch(self.accounts,lib.root)
         def factory(attempt):
+            account=attempt['snapshot']['account']
             if simulated:
-                from .local_fill import LocalPlanAdapter
-                return LocalPlanAdapter(Event(),attempt['snapshot']['account']['sequence'],scenario)
-            from .integrations.plan_publisher import PlanPublisher
-            def persisted():
-                records=lib.query('SELECT state FROM publication_records WHERE id=?',(attempt['id'],))
-                return bool(records and records[0]['state']=='succeeded')
-            def log(message):
-                from .operation_log import OperationLog
-                OperationLog(lib.db).record('发布计划','页面清理',message,attempt['snapshot']['draft_id'])
-            return PlanPublisher(attempt['snapshot']['account'],persisted,log)
+                from .vl_simulation import SimulatedPublisher
+                return SimulatedPublisher(account,scenario)
+            return batch.publisher(account)
         scheduler=PublicationScheduler(lib,track,plan['id'],self.accounts,factory,progress=self.events.put)
         self.scheduler=scheduler
-        def work():scheduler.start(plan['revision']);scheduler.run()
+        def work():
+            try:
+                scheduler.start(plan['revision']);scheduler.run()
+            finally:
+                if batch:batch.close()
         if not self.launch('execute',work):self.scheduler=None
 
     def pause(self):

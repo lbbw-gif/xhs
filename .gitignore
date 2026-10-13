@@ -20,3 +20,6 @@ __pycache__/
 /prototypes/preview-layout-demo/index.html
 
 /prototypes/preview-layout-demo/*-preview.png
+
+/feishu-plugin/node_modules/
+/feishu-plugin/dist/

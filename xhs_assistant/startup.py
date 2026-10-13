@@ -6,6 +6,9 @@ from .storage import data_root
 
 def select_data_directory(base, *, frozen=False, explicit=None, self_test=None):
     base = Path(base)
+    from . import manual_notes
+    if manual_notes.ENABLED and self_test is None and explicit is None:
+        base = base / '手动笔记工作区'
     if self_test is not None:
         return data_root(Path(self_test) / 'data'), None
     if explicit is not None:

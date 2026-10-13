@@ -3,7 +3,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QPushButton
 from PySide6.QtGui import QFont, QFontDatabase
 from test_image_processing import scene
-from test_workbench_publication import approve
+from test_vl_publication import ready as approve
 from tests.test_production_ui import APP,settle
 from xhs_assistant.app import MainWindow
 from xhs_assistant.review import Review
@@ -40,7 +40,7 @@ def test_publication_layout_and_directory_change_clear_history(scene,tmp_path):
             w.resize(width,900);APP.processEvents()
             assert w.grab().save(str(tmp_path/f'records-{width}.png'))
         other=lib.save_track('另一个赛道');h.refresh_all(other);settle(h);h.publication_history.refresh()
-        assert not h.publication_history.records and not h.publication_history.copy_note.isEnabled()
+        assert not h.publication_history.records and not h.publication_history.copy_product.isEnabled()
         (tmp_path/'new-data').mkdir();h.use_directory(str(tmp_path/'new-data'));settle(h)
         h.navigate('发布记录');assert not h.publication_history.records and not h.publication_history.export_button.isEnabled()
         assert p.browser.bound_account is None

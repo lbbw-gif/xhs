@@ -10,7 +10,7 @@ from tests.test_operation_log_ui import settle_log
 from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
 from xhs_assistant.navigation_ui import GROUPS
-from xhs_assistant.browser_fill import BrowserSettings
+from xhs_assistant import vl_publication
 
 
 def test_navigation_retains_instances_and_group_selection(tmp_path):
@@ -74,7 +74,7 @@ def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypat
     try:
         settle(h)
         load=Mock(side_effect=AssertionError('must not read real config'))
-        monkeypatch.setattr(BrowserSettings,'load',load)
+        monkeypatch.setattr(vl_publication,'bind_window',load)
         panel=h.production.browser
         panel.settings()
         assert '绑定浏览器窗口' in panel.status.text()

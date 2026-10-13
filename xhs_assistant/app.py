@@ -17,7 +17,8 @@ class MainWindow(QMainWindow):
     def __init__(self, runtime):
         super().__init__()
         from .library_ui import LibraryWidget
-        self.setWindowTitle(f"小红书助手 {__version__}")
+        from . import manual_notes
+        self.setWindowTitle(f"小红书助手{' · 手动笔记版（不挂商品）' if manual_notes.ENABLED else ''} {__version__}")
         self.resize(1440, 900)
         self.setMinimumSize(1180, 800)
         self.library = LibraryWidget(runtime)
@@ -67,16 +68,22 @@ def main(argv=None) -> int:
             program_dir(), frozen=getattr(sys, 'frozen', False),
             explicit=args.data_dir, self_test=args.self_test)
         runtime = Runtime(root, settings_path=settings_path)
+        from . import manual_notes
+        if manual_notes.ENABLED:
+            from .library import Library
+            service=Library(runtime)
+            if not service.query('SELECT id FROM tracks'):
+                service.save_track('手动笔记')
         window = MainWindow(runtime)
         window.showMaximized()
         if args.self_test:
-            # Exercise the bundled Playwright driver without opening a browser or
-            # accessing any account, so a missing Node/driver cannot ship unnoticed.
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as driver:
-                browser_driver_ready = driver.chromium.name == 'chromium'
-            from .text_input import dependency_ready
-            clipboard_ready = dependency_ready()
+            # Import only: never construct Chromium or touch the clipboard.
+            from DrissionPage import Chromium
+            import pyperclip
+            import win32gui
+            from .vl_core.rpa_publish_orchestrator import run_publish_rpa_on_window
+            browser_driver_ready = callable(Chromium) and callable(run_publish_rpa_on_window)
+            clipboard_ready = callable(pyperclip.copy) and callable(win32gui.EnumWindows)
             elapsed = {"ticks": 0}
             def finish_test():
                 elapsed["ticks"] += 1
@@ -88,11 +95,12 @@ def main(argv=None) -> int:
                 passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and browser_driver_ready and clipboard_ready
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
+                    "edition": "manual-notes" if manual_notes.ENABLED else "standard",
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
                     "browser_driver_ready": browser_driver_ready,
                     "clipboard_input_ready": clipboard_ready,
-                    "input_mode": "clipboard_and_keys",
+                    "input_mode": "VL.6.5.6",
                     "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
                 })
                 window.close()

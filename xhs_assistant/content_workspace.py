@@ -250,6 +250,8 @@ class ContentWorkspace:
             if self.index == 0 and not (state.get('copy_edited') or ui.copy.dirty):
                 messages[0] = '请先手动编辑文案，或采用 AI 改写结果，再继续。'
             self.message.setText(messages[self.index] if detail else '选择商品并新建笔记，或选择左侧已有笔记。')
+            from . import manual_notes
+            if not detail and manual_notes.ENABLED:self.message.setText('点击“新建笔记”，填写文案并上传参考图；无需商品。')
             if detail:
                 values = ui.copy.values()
                 from .topics import parse_topics

@@ -1,7 +1,5 @@
 import pytest
 from xhs_assistant.title_policy import count_title
-from xhs_assistant.integrations.xhs_page import validate_content, topic_names
-from xhs_assistant.browser_fill import FillError
 
 
 @pytest.mark.parametrize('title,expected', [('中'*20,20),('a'*40,20),('a'*41,20.5),
@@ -11,13 +9,6 @@ def test_matches_existing_bianpaitai_rules(title,expected):
     assert count_title(title)==expected
 
 
-def test_boundary_no_truncation_and_topics():
-    snapshot={'copy':{'title':'x'*40,'body':'正文','topics':'#耳夹[话题]#, 耳饰，耳夹'},'images':[]}
-    validate_content(snapshot)
-    assert topic_names(snapshot['copy']['topics'])==['耳夹','耳饰']
-    snapshot['copy']['title']+='x'
-    with pytest.raises(FillError,match='20'):validate_content(snapshot)
-    assert snapshot['copy']['title']=='x'*41
 
 
 def test_plan_warning_and_editor_count_before_publishing(tmp_path):

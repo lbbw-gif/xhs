@@ -26,7 +26,7 @@ def save_simulation(ui,gap=0):
 
 def test_explicit_connect_start_complete_without_real_browser(ui,monkeypatch):
     page=save_simulation(ui)
-    monkeypatch.setattr('xhs_assistant.integrations.track_browser.TrackBrowserAdapter.bind',lambda *a:pytest.fail('real connection'))
+    monkeypatch.setattr('xhs_assistant.vl_publication.bind_window',lambda *a:pytest.fail('real connection'))
     assert not page.start_button.isEnabled() and not page.runner.accounts
     page.runner.connect_button.click();poll(page)
     assert page.start_button.isEnabled() and len(page.runner.accounts)==2

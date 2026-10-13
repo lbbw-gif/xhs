@@ -1,0 +1,91 @@
+{
+  "source": "C:\\Users\\X\\Documents\\Codex\\2026-10-12\\bitbrowser-core-recovery\\outputs\\bitbrowser-core-recovery",
+  "original_exe_sha256": "274e6b19bd1b6d014d72b7cfd552e88457e021c73736776ecbd7de1e0a51f215",
+  "files": [
+    {
+      "module": "rpa_bitbrowser_api",
+      "source_sha256": "3d2328b25beba1ba01fae7b14a38c376127414e24280549753faceb17bf242b1",
+      "import_sha256": "cc204e424326d3985c230c208a495103138875630aba333d707ab2f5869fe03c"
+    },
+    {
+      "module": "rpa_multithreading_run",
+      "source_sha256": "1813d2c606b0c181f84875372dc46474c9f293c2987acc72feb311a3f4e9a277",
+      "import_sha256": "518f4b2cf6047fbfa0086ea139f92b83b41f646d8050ba244a63c561f96d54dc"
+    },
+    {
+      "module": "rpa_primary_screen_info",
+      "source_sha256": "11f994f636444766867130676f47b06e476f6dd90dd9cd9b91a1ff2332a3d190",
+      "import_sha256": "f128278f787ca8cc96b064cbe85d5e0eab9dc18e0e999d66060195a543751a94"
+    },
+    {
+      "module": "rpa_platform_xhs",
+      "source_sha256": "dfa965a3604594bb18e441fea6592abc9387ff70641e24a408131bcc11568b16",
+      "import_sha256": "dae1ecd88ba7372c890f156513683df9579d980d5e20d99c8024a5ccb419f7f8"
+    },
+    {
+      "module": "rpa_platform_xhs_literals",
+      "source_sha256": "ca38173121b8791423f620573ddbb7518f0c1034f061615c2828b3f12f3e5c41",
+      "import_sha256": "ca38173121b8791423f620573ddbb7518f0c1034f061615c2828b3f12f3e5c41"
+    },
+    {
+      "module": "rpa_interaction",
+      "source_sha256": "3fc84f63d7ad72bf681c861ef1163d4dad3dd3204e00ae5fa6a345b62d447c43",
+      "import_sha256": "bca5bc495491bbd071ece1a983f32c083d0171f84b7d5661e8841159ea4b28e7"
+    },
+    {
+      "module": "rpa_interaction_literals",
+      "source_sha256": "db969927a538fcbc9114b186ef14703b583a6adbe814f8fc14d34fc5e61530c0",
+      "import_sha256": "db969927a538fcbc9114b186ef14703b583a6adbe814f8fc14d34fc5e61530c0"
+    },
+    {
+      "module": "rpa_mouse_scroll",
+      "source_sha256": "cb65d239bbaf99148f9a9bd186776bb2cd0f88141f365c9a494fb7e1d0750bf8",
+      "import_sha256": "57650f6426c2f2689f74afa77ff9e2124f249b6545c71caf4771c2c4b3c44492"
+    },
+    {
+      "module": "rpa_mouse_scroll_literals",
+      "source_sha256": "76f49c24e214905d1c2897d261a02eddd9cd6c5c96628d9dd14a0b4c8a7e6203",
+      "import_sha256": "76f49c24e214905d1c2897d261a02eddd9cd6c5c96628d9dd14a0b4c8a7e6203"
+    },
+    {
+      "module": "tools",
+      "source_sha256": "6400a8f7bc3e7e3f139c12986f0bf574b50b54ed7bf717781962cadd2c35d6b2",
+      "import_sha256": "5b81e404b7d42a76c6b6a854d8fdfddd12bad83fad10d6262434fcfed879e9fc"
+    },
+    {
+      "module": "rpa_error_types",
+      "source_sha256": "8338d8011dd4303820d9ae64c5f6d68f5a708dbeafb12e3519ee671958408b70",
+      "import_sha256": "e2af341a08b16e61836b5a0f9acc9543a7485ac2c4930926a8ec3853dedd0fd3"
+    },
+    {
+      "module": "rpa_error_utils",
+      "source_sha256": "18072d52a31fe685df819db3fd5c19482f97ac9f304bdbc361c0a19868b1a1f6",
+      "import_sha256": "b1176cb24283d25f48dfd85f7a233a0fc317ee8545b5f556b3886aca80590667"
+    },
+    {
+      "module": "rpa_manager_screenshot",
+      "source_sha256": "80071429dbbdcbfc7ea264dd3351e1c1c9a0863b2b8eb4455783d5a79606ba6b",
+      "import_sha256": "03068af39d0c7fed14f876c8e18b2ca3080116aabf604b7c2129c463200bf4f3"
+    },
+    {
+      "module": "rpa_multi_platform_runner",
+      "source_sha256": "ba11a7d505958764382d1687dbc1659784e0d1c9d2b9a96d2f3029fab87d9d18",
+      "import_sha256": "29f8bf14b618d12fb3d822c765ec4c3ed12c4d7901ccea70c48a241a1ea5ac8d"
+    },
+    {
+      "module": "rpa_platform_registry",
+      "source_sha256": "b30d9296e04cd0810e5c652d57e26388e90dbbac5ad89dbac6c9823662442100",
+      "import_sha256": "ad877c6fb172d2efa08281a7b23eb225bb4c2ae3b79a02ba32fa0e954569c653"
+    },
+    {
+      "module": "rpa_status_types",
+      "source_sha256": "48ba1f1ed6b0711ae5aa84b8bd231ba4d93fdf3b72ee25c7071457c903c1f971",
+      "import_sha256": "581161dc034c5bf38b89db6233e21ec1bd57f2782b9a04b628e82fc464c2ae0a"
+    },
+    {
+      "module": "rpa_publish_orchestrator",
+      "source_sha256": "f8f53f7377a6e5276affa10a8badf8520754e592a41ac6cac6a2dc79969895ae",
+      "adaptation": "Extract only run_publish_rpa_on_window; no original scheduler imports."
+    }
+  ]
+}

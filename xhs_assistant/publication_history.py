@@ -38,10 +38,13 @@ class PublicationHistory:
                  'message':str(evidence.get('message') or evidence.get('basis') or ''),'simulation':simulated,
                  'association_complete':bool(evidence.get('note_id') and product.get('external_id'))}
             haystack=' '.join(str(v) for v in row.values()).casefold()
+            if snapshot.get('publication_mode')=='manual_no_product':
+                row['product_id']='';row['product_name']='不挂商品';row['association_complete']=False
+                haystack=' '.join(str(v) for v in row.values()).casefold()
             if all(term in haystack for term in terms):result.append(row)
         return result
 
     @staticmethod
     def export(path,records):
-        write_json(path,{'format':'xhs-note-product-associations','version':1,'exported_at':now(),
-                         'count':len(records),'records':records})
+        write_json(path,{'format':'xhs-publication-records','version':1,'exported_at':now(),
+                         'count':len(records),'records':[{k:v for k,v in row.items() if k not in ('note_id','url','association_complete')} for row in records]})

@@ -690,11 +690,11 @@ class PublicationPlansWidget(QWidget):
         item=deepcopy(self.selected_item())
         if not item or item['state']!='queued':return
         from threading import Event
-        from .local_fill import LocalPlanAdapter
+        from .vl_simulation import SimulatedPublisher, plan_account
         from .workbench_publication import WorkbenchPublication
         service=PublicationPlans(self.host.service); publisher=WorkbenchPublication(self.host.service)
         plan=deepcopy(self.plan); track=self.host.current_track(); stop=Event()
-        adapter=LocalPlanAdapter(stop,item['sequence'],self.scenario.currentData())
+        adapter=SimulatedPublisher(plan_account(item['sequence']),self.scenario.currentData())
         def work():
             attempt=service.prepare_simulated_item(track,plan['id'],plan['revision'],item['id'],adapter.expected_account)
             try:publisher.run(attempt,adapter,stop)

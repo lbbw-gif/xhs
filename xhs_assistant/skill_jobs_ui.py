@@ -149,6 +149,15 @@ class ReferenceDialog(QDialog):
         hint = QLabel('商品图和尺寸与商品库共用，保存后同步；佩戴参考与修图要求按商品记忆。旧任务包保留原快照，新包使用新资料。移除不删除原始文件。'); hint.setWordWrap(True); layout.addWidget(hint)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel); layout.addWidget(buttons)
         buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject); self.refresh()
+        from . import manual_notes
+        if manual_notes.ENABLED:
+            self.setWindowTitle('参考图修改 / 生成要求')
+            name.setText('当前笔记的图片是主要参考；下方可选补充参考。无需商品 ID。')
+            hint.setText('填写希望 Codex 如何修改或生成图片。每张原图对应一张结果，原图保留；补充参考可以留空。')
+            if not config.get('instructions'):self.instructions.setPlainText('')
+            self.instructions.setPlaceholderText('例如：保留主体和构图，将背景改为浅色室内场景。')
+            for button in self.findChildren(QPushButton):
+                button.setText(button.text().replace('商品参考图','补充参考图').replace('佩戴参考','场景参考'))
 
     def choose(self, role):
         paths,_ = QFileDialog.getOpenFileNames(self,'选择参考图','','图片 (*.png *.jpg *.jpeg *.webp)')
@@ -175,6 +184,8 @@ class ReferenceDialog(QDialog):
                 item=QListWidgetItem(QIcon(QPixmap(path)),role); item.setToolTip(path)
                 item.setData(Qt.UserRole,path);item.setData(Qt.UserRole+1,(role,index));self.gallery.addItem(item)
         self.count.setText(f'商品参考 {len(self.product_paths)} 张 · 佩戴参考 {len(self.wearing_paths)} 张')
+        from . import manual_notes
+        if manual_notes.ENABLED:self.count.setText(f'补充参考 {len(self.product_paths)} 张 · 场景参考 {len(self.wearing_paths)} 张（均可留空）')
 
     def value(self):
         return {'product_paths':self.product_paths,'wearing_paths':self.wearing_paths,
@@ -190,7 +201,8 @@ class SkillWorkspace(QWidget):
         self.summary=QLabel('选择一篇笔记，准备独立修图任务包。'); self.summary.setWordWrap(True); self.summary.hide()
         top=QHBoxLayout(); layout.addLayout(top)
         self.prepare_button=QPushButton('准备任务包'); top.addWidget(self.prepare_button); self.prepare_button.clicked.connect(lambda:self.prepare(False))
-        self.copy_button=QPushButton('复制 Skill 指令'); top.addWidget(self.copy_button); self.copy_button.clicked.connect(self.copy_instruction)
+        from . import manual_notes
+        self.copy_button=QPushButton('复制 Codex 制图指令' if manual_notes.ENABLED else '复制 Skill 指令'); top.addWidget(self.copy_button); self.copy_button.clicked.connect(self.copy_instruction)
         open_button=QPushButton('打开任务目录'); top.addWidget(open_button); open_button.clicked.connect(self.open_directory)
         self.batches=QComboBox(); self.batches.setMinimumContentsLength(12)
         self.batches.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -202,6 +214,7 @@ class SkillWorkspace(QWidget):
         self.status=QLabel(); self.status.setWordWrap(True); self.status.setTextFormat(Qt.PlainText); status_row.addWidget(self.status,1)
         self.reference_toggle=QPushButton('本任务包参考（快照）');self.reference_toggle.setCheckable(True);status_row.addWidget(self.reference_toggle)
         self.edit_references_button=QPushButton('编辑商品参考、尺寸与要求');status_row.addWidget(self.edit_references_button)
+        if manual_notes.ENABLED:self.edit_references_button.setText('编辑补充参考与要求')
         self.edit_references_button.clicked.connect(self.edit_references)
         self.reference_panel=None
         self.reference_toggle.toggled.connect(lambda shown:self.reference_panel.setVisible(shown) if self.reference_panel else None)
@@ -335,6 +348,8 @@ class SkillWorkspace(QWidget):
             self.reference_panel=reference_panel
             box.addWidget(reference_panel);reference_panel.setVisible(reference_open)
             info=QLabel('本任务包创建时的参考快照。修改或移除请点“编辑商品参考、尺寸与要求”，之后准备新包。\n尺寸：'+(request.get('product_size') or '按参考核对')+'\n要求：'+request['instructions']); info.setWordWrap(True); info.setTextFormat(Qt.PlainText); reference_box.addWidget(info)
+            from . import manual_notes
+            if manual_notes.ENABLED:info.setText('本任务包参考快照；修改要求后请准备新包。\n要求：'+request['instructions'])
             from .library_ui import Gallery
             from PySide6.QtWidgets import QListWidgetItem
             from PySide6.QtGui import QIcon
@@ -553,6 +568,8 @@ class SkillWorkspace(QWidget):
         detail=self.service.production.detail(track,key);product=detail['product']['id']
         dialog=ReferenceDialog(self,detail,self.service.preferences(product))
         dialog.setWindowTitle('编辑商品参考、尺寸与要求')
+        from . import manual_notes
+        if manual_notes.ENABLED:dialog.setWindowTitle('编辑补充参考与要求')
         if dialog.exec()!=QDialog.Accepted:return
         config=dialog.value()
         def ready(_):

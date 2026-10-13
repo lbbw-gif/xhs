@@ -15,10 +15,12 @@ def build_workspace(ui):
 
     layout = QVBoxLayout(ui); layout.setContentsMargins(12,12,12,12); layout.setSpacing(12)
     top = QHBoxLayout(); layout.addLayout(top)
-    top.addWidget(QLabel('商品'))
+    from . import manual_notes
+    top.addWidget(QLabel('手动笔记 · 发布不挂商品' if manual_notes.ENABLED else '商品'))
     from .product_widgets import ProductComboBox
     ui.products = ProductComboBox(); ui.products.setMinimumWidth(260); ui.products.setMaximumWidth(520)
     ui.products.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed); top.addWidget(ui.products,1)
+    if manual_notes.ENABLED: ui.products.hide()
     button('历史发布数',ui.baseline,top); ui.new_note_button=button('新建笔记',ui.new_plan,top); top.addStretch()
     ui.review_button = QPushButton(ui); ui.review_button.hide()
     ui.summary = QLabel(); ui.summary.setWordWrap(True); layout.addWidget(ui.summary)

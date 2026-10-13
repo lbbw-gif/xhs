@@ -38,9 +38,15 @@ class Review:
                 AND j.output_version=v.id AND j.state='succeeded') AS processed
             FROM image_slots s LEFT JOIN image_versions v ON v.id=s.adopted_version_id AND v.slot_id=s.id
             LEFT JOIN assets a ON a.id=coalesce(v.asset_id,s.source_asset_id) WHERE s.draft_id=? AND s.active=1 ORDER BY s.position,s.id''', (key,))
-        return {'draft_id': key, 'track_id': track, 'image_revision': draft['revision'],
+        result = {'draft_id': key, 'track_id': track, 'image_revision': draft['revision'],
                 'copy_revision': copy['revision'], 'product': product,
                 'copy': {f: copy[f] for f in ('title', 'body', 'topics')}, 'images': images}
+        from . import manual_notes
+        if manual_notes.ENABLED:
+            if product['id'] != 'manual-notes:' + track:
+                raise ValueError('手动笔记版只处理本版新建的无商品笔记。')
+            result['publication_mode'] = 'manual_no_product'
+        return result
 
     def errors(self, snapshot):
         errors = []

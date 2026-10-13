@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import pytest
 from test_image_processing import scene, submit, success_runner
-from xhs_assistant.browser_fill import BrowserFill
+from xhs_assistant.publication_state import PublicationState as BrowserFill
 from xhs_assistant.library import Library, encode, now
 from xhs_assistant.publication import Publication
 from xhs_assistant.publication_plan import PublicationPlan
@@ -202,26 +202,20 @@ def test_developer_initializer_refuses_existing_or_outside_paths(tmp_path):
 def test_formal_single_note_service_with_offline_adapter(scene,scenario,expected):
     from contextlib import contextmanager
     from threading import Event
-    from xhs_assistant.local_fill import LocalPublicationAdapter
+    from xhs_assistant.vl_simulation import SimulatedPublisher
     from xhs_assistant.workbench_publication import WorkbenchPublication
     service,plan,keys=save(scene);lib=scene[1];track=scene[4]
     item=service.get(track,plan)['items'][0]
     attempt=service.prepare_simulated_item(track,plan,1,item['id'],ACCOUNT)
-    class Adapter(LocalPublicationAdapter):
-        expected_account=ACCOUNT
-        @contextmanager
-        def connect(self,account):
-            assert account==ACCOUNT
-            yield self
-    adapter=Adapter(Event(),scenario,0)
+    adapter=SimulatedPublisher(ACCOUNT,scenario)
     publisher=WorkbenchPublication(lib)
     publisher.run(attempt,adapter,Event())
     publisher.run(attempt,adapter,Event())
-    assert adapter.clicks==1
+    assert adapter.calls==1
     service.reconcile(track,plan)
-    assert service.get(track,plan)['state']=='completed'
+    assert service.get(track,plan)['state']==('paused' if expected=='uncertain' else 'completed')
     assert service.get(track,plan)['items'][0]['state']==expected
-    assert not lib.query('SELECT * FROM publication_reservations')
+    assert bool(lib.query('SELECT * FROM publication_reservations'))==(expected=='uncertain')
     lib.db.submit(validate_integrity).result()
     if expected in ('succeeded','uncertain'):
         with pytest.raises(ValueError):service.preview(track,keys,{1:1},0,0)

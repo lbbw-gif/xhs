@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 from xhs_assistant.storage import Database, Runtime, write_json
-from xhs_assistant.integrations.bitbrowser import BitBrowser
 
 
 def test_persistence_and_pragmas(tmp_path):
@@ -96,15 +95,8 @@ def test_atomic_json_and_existing_selftest_rejection(tmp_path):
     assert not (tmp_path / 'data').exists()
 
 
-@pytest.mark.parametrize('url',['https://example.com','http://127.0.0.1@evil.example','http://127.0.0.1:54345/?token=x'])
-def test_probe_rejects_remote_or_credential_urls(url):
-    with pytest.raises(ValueError): BitBrowser(url)
 
 
-def test_bit_profile_filter_does_not_expose_secrets():
-    client = BitBrowser()
-    client._post = lambda endpoint,payload: {'list':[{'id':'local-id','seq':1,'password':'do-not-save','cookie':'private'}]}
-    assert client.profiles() == [{'id':'local-id','seq':1}]
 
 
 def test_process_lock_and_abnormal_exit_recovery(tmp_path):
