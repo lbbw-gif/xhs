@@ -28,8 +28,8 @@ document.querySelector('.editor-content').addEventListener('keydown',e=>{
 function addProduct(){
  const panel=document.createElement('div');panel.className='goods-selector-modal-red d-modal';
  panel.innerHTML=`<input placeholder="搜索商品ID 或 商品名称">
- <div class="goods-list-container"><div class="goods-list-normal"><span class="unchecked">
- <input type="checkbox" onchange="this.parentNode.className=this.checked?'checked':'unchecked'"></span></div>
+ <div class="goods-list-container"><div class="goods-list-normal"><label>
+ <input type="checkbox" onchange="this.parentNode.querySelector('span').className=this.checked?'checked':'unchecked'"><span class="unchecked"></span></label></div>
  <div class="goods-list-search-empty" style="display:none">空</div></div><button class="edit-icon" onclick="editSpecs()">规格</button>
  <button onclick="saveProduct(this)">保存</button>`;
  document.body.appendChild(panel);

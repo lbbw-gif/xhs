@@ -90,10 +90,11 @@ class ProductActions:
             e = goods('css:input')
             t.mactions.manual_move_to(e).click(e)
             a.sleep(.5)
-            if 'unchecked' in e.parent('tag:span').attr('class'):
+            # Source checks the span inside the direct parent, not an ancestor.
+            if 'unchecked' in e.parent()('tag:span').attr('class'):
                 e.click()
                 a.sleep(.5)
-            if 'unchecked' in e.parent('tag:span').attr('class'):
+            if 'unchecked' in e.parent()('tag:span').attr('class'):
                 e.run_js('this.click()')
                 a.sleep(.5)
             if specs:

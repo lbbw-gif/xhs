@@ -15,16 +15,30 @@ def validate_options(options):
 def load_config(root):
     path = Path(root) / SETTINGS_FILE
     if not path.exists():
-        return {'bind_product': True}
-    return validate_options(json.loads(path.read_text(encoding='utf-8')))
+        return {'bind_product': True, 'after_publish_window': 'keep'}
+    return validate_config(json.loads(path.read_text(encoding='utf-8')))
+
+
+def validate_config(config):
+    if not isinstance(config, dict) or set(config) - {'bind_product', 'after_publish_window'}:
+        raise ValueError('发布设置无效，请重新保存。')
+    options = validate_options({'bind_product': config.get('bind_product')})
+    action = config.get('after_publish_window', 'keep')
+    if action not in ('keep', 'minimize'):
+        raise ValueError('请选择最小化窗口或保持窗口原样。')
+    return {**options, 'after_publish_window': action}
 
 
 def save_config(root, options):
-    write_json(Path(root) / SETTINGS_FILE, validate_options(options))
+    config = validate_config(options)
+    if 'after_publish_window' not in options:
+        config['after_publish_window'] = load_config(root)['after_publish_window']
+    write_json(Path(root) / SETTINGS_FILE, config)
 
 
 def freeze_options(root, snapshot, *, options=None):
-    options = load_config(root) if options is None else validate_options(options)
+    config = load_config(root) if options is None else validate_config(options)
+    options = {'bind_product': config['bind_product']}
     # Read compatibility only: keep existing manual-entry data isolated. No new edition.
     if snapshot.get('publication_mode') == 'manual_no_product':
         options['bind_product'] = False

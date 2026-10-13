@@ -175,7 +175,10 @@ class BrowserPanel(QWidget):
         if not p.flush_copy():return
         key=p.detail['draft']['id'];track=p.detail['draft']['track_id'];library=self.library
         account=dict(self.bound_account) if self.real_mode else dict(SIMULATED_ACCOUNT)
-        adapter=CaopanshouPublisher(account,library.root) if self.real_mode else SimulatedPublisher(account,self.local_scenario)
+        try:
+            adapter=CaopanshouPublisher(account,library.root) if self.real_mode else SimulatedPublisher(account,self.local_scenario)
+        except (ValueError, OSError):
+            self.status.setText('发布设置无法读取，请到通用设置重新保存后再开始。');return
         self.current_adapter=adapter;service=WorkbenchPublication(library)
         self.active_key=self.last_key=key;self.last_preview='';self.active_publishing=True
         def work():

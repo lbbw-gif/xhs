@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field, asdict
 from copy import deepcopy
 
-CORE_VERSION = 'caopanshou-0.5.0-reconstruction.1'
+CORE_VERSION = 'caopanshou-0.5.0-reconstruction.2'
 
 
 @dataclass(frozen=True)

@@ -48,7 +48,8 @@ def bind_window(sequence):
 
 
 class CaopanshouPublisher:
-    def __init__(self, account, root, *, offline_core=None, offline_core_factory=None, fill_test_scope=None):
+    def __init__(self, account, root, *, offline_core=None, offline_core_factory=None, fill_test_scope=None,
+                 window_action=None):
         validate_account(account)
         if account.get('simulation') and offline_core is None and offline_core_factory is None:
             raise FillError('模拟账号不能交给真实操盘手执行器。')
@@ -59,6 +60,13 @@ class CaopanshouPublisher:
         self.offline_core = offline_core
         self.offline_core_factory = offline_core_factory
         self.fill_test_scope = fill_test_scope
+        self.window_action = load_config(root)['after_publish_window'] if window_action is None else window_action
+        if self.window_action not in ('keep', 'minimize'):
+            raise FillError('发布完成后窗口设置无效。')
+        self.window_completion = True
+
+    def set_window_completion(self, enabled):
+        self.window_completion = bool(enabled)
 
     def execute(self, fields, stop, notify, identity, *, fill_only=False):
         from .caopanshou_core import entry, EvidenceMissing
@@ -77,7 +85,8 @@ class CaopanshouPublisher:
         handler = logging.FileHandler(folder / 'execution.log', encoding='utf-8')
         logger.addHandler(handler)
         result = CoreResult({}, logs=str(folder / 'execution.log'),
-                            config={'bind_product': fields.bind_product})
+                            config={'bind_product': fields.bind_product,
+                                    'after_publish_window': self.window_action})
         if self.offline_core is not None or self.offline_core_factory is not None:
             result.config['simulation'] = True
         def event(stage):
@@ -98,7 +107,8 @@ class CaopanshouPublisher:
                 offline_core = self.offline_core_factory(fields,folder) if self.offline_core_factory is not None else self.offline_core
                 if offline_core is None:
                     result.raw = entry.execute(fields, stop, event, identity, fill_only=fill_only, logger=logger,
-                                              folder=folder,fill_test_scope=self.fill_test_scope)
+                                              folder=folder,fill_test_scope=self.fill_test_scope,
+                                              window_action=self.window_action if self.window_completion and not fill_only else 'keep')
                 else:
                     result.raw = entry.execute_offline(offline_core, fields, stop, event,
                                                        identity, fill_only=fill_only)
@@ -107,6 +117,7 @@ class CaopanshouPublisher:
                 result.attempted |= bool(result.raw.get('attempted'))
                 result.success_page |= bool(result.raw.get('success_page'))
                 result.post_warning |= result.raw.get('error_type') == 'post_publish'
+                result.post_warning |= bool(result.raw.get('cleanup_warnings'))
                 result.screenshots = next(iter(result.raw.get('screenshots', [])), '')
         except EvidenceMissing as exc:
             result.raw = {'status': 'failed', 'error_type': 'evidence_missing', 'error': str(exc)}
@@ -129,6 +140,7 @@ class CaopanshouBatch:
         self.root = Path(root)
         self.publishers = {}
         self.offline_core_factory = offline_core_factory
+        self.window_action = load_config(root)['after_publish_window']
         profiles = set()
         for seq, account in self.accounts.items():
             validate_account(account)
@@ -141,7 +153,8 @@ class CaopanshouBatch:
         if self.accounts.get(seq) != account:
             raise FillError('窗口不属于当前执行批次。')
         if seq not in self.publishers:
-            self.publishers[seq] = CaopanshouPublisher(account, self.root,offline_core_factory=self.offline_core_factory)
+            self.publishers[seq] = CaopanshouPublisher(account, self.root,offline_core_factory=self.offline_core_factory,
+                                                     window_action=self.window_action)
         return self.publishers[seq]
 
     def close(self):

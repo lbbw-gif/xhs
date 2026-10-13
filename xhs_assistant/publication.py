@@ -60,11 +60,23 @@ class Publication(PublicationState):
         key = snapshot['draft_id']
         state = dict(intent=False, attempted=False, success_page=False, post_warning=False, stage='准备检查')
         def claim(c):
+            from .publication_cooldown import require_available
             row = c.execute('SELECT snapshot FROM browser_fill_attempts WHERE id=?', (identity,)).fetchone()
             if not row or json.loads(row[0]) != snapshot:
                 raise FillError('本地任务快照不一致，未执行。')
+            if not c.execute("SELECT 1 FROM browser_fill_attempts WHERE id=? AND state='running' AND stage='准备检查'", (identity,)).fetchone():
+                return False
+            require_available(c, snapshot['account'], self.clock())
             return c.execute("UPDATE browser_fill_attempts SET stage='连接窗口' WHERE id=? AND state='running' AND stage='准备检查'", (identity,)).rowcount == 1
-        if not self.db.submit(claim).result():
+        try:
+            claimed = self.db.submit(claim).result()
+        except FillError:
+            self.db.submit(lambda c: c.execute("""UPDATE browser_fill_attempts
+                SET state='failed',stage='本地检查未通过',message=?,updated=?
+                WHERE id=? AND state='running' AND stage='准备检查'""",
+                ('同窗间隔或任务快照已变化，未连接浏览器。',now(),identity))).result()
+            raise
+        if not claimed:
             return '本次执行已启动或结束，未重复执行。'
         def event(stage):
             state['stage'] = stage
@@ -83,6 +95,8 @@ class Publication(PublicationState):
                         (identity,key,'uncertain',encode(dict(phase='submit_intent',core_version=CORE_VERSION,
                         simulation=bool(snapshot['account'].get('simulation')))),now()))
                     self.log(c,key,'待核实','已持久化提交意图，尚未取得成功结果。')
+                    from .publication_cooldown import persist
+                    persist(c, identity, snapshot['account'], self.clock())
                 self.db.submit(intent).result()
                 state['intent'] = True
                 state['attempted'] = True
@@ -126,11 +140,16 @@ class Publication(PublicationState):
         message = {'succeeded':'发布成功，已保存本地记录。','uncertain':'发布结果待人工确认，禁止自动重发。',
                    'failed':'发布未完成，任务保留。','filled':'仅填写验证完成，未发布。'}[final]
         if final=='succeeded' and scope=='system':message += ' 发布后操作异常，计划暂停，请检查。'
+        if result.raw.get('cleanup_warnings'):
+            message += ' 浏览器连接或窗口收尾未完整完成，请查看日志。'
         if result.raw.get('error'):message += ' ' + safe_text(str(result.raw['error']))
         evidence['publication_options'] = deepcopy(snapshot.get('publication_options', {}))
         evidence['message'] = message
         def finish(c):
             c.execute('BEGIN IMMEDIATE')
+            if not fill_only:
+                from .publication_cooldown import persist
+                persist(c, identity, snapshot['account'], self.clock())
             if final != 'filled':
                 if state['intent']:
                     changed = c.execute("UPDATE publication_records SET state=?,evidence=? WHERE id=? AND state='uncertain'", (final,encode(evidence),identity)).rowcount

@@ -1,7 +1,9 @@
-"""Production dependency assembly behind the disabled entry gate.
+"""Production dependencies for explicitly selected publication tasks.
 
 No code here is called by startup. Layout is explicit host input, not inferred
 from an account or copied from the original concurrent task scheduler.
+Each runtime owns its CDP connections and releases them without closing user
+tabs or windows; incomplete release retains an address lease to prevent reuse.
 """
 from .readiness import require_ready
 
@@ -92,20 +94,25 @@ def create_runtime(*, geometry=None, size=None, location=None, folder, warning,
     from .manual_actions import ManualActions
     from .assembly import assemble
     from .diagnostics import FailureDiagnostics
+    from .resources import RuntimeResources
     if geometry is None:
         from .desktop_layout import measure_layout
         layout=measure_layout()
         geometry,size,location=layout.geometry,layout.size,layout.location
 
     post,close=_local_transport(fill_test_scope)
+    resources=RuntimeResources(WebPage, close)
     try:
         core = assemble(post=post, options_factory=existing_options,
-            page_factory=WebPage, actions_factory=ManualActions, keys=Keys,
+            page_factory=resources.construct_page, actions_factory=ManualActions, keys=Keys,
             geometry=geometry, size=size, location=location,
             sleep=time.sleep, randint=random.randint, uniform=np.random.uniform,
             choice=np.random.choice, warning=warning, simulated=False,
             diagnostics=FailureDiagnostics(folder) if capture_failures else None)
-        return core,close
+        def cleanup():
+            return resources.close()
+        cleanup.finish_window = resources.finish_window
+        return core,cleanup
     except BaseException:
-        close()
+        resources.close()
         raise

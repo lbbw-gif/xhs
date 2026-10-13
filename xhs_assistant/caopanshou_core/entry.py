@@ -8,7 +8,9 @@ def bind_window(sequence, *, fill_test_scope=None):
 
 
 def execute(job, stop, notify, identity, *, fill_only=False, logger=None,
-            folder=None, fill_test_scope=None, capture_failures=True):
+            folder=None, fill_test_scope=None, capture_failures=True, window_action='keep'):
+    if window_action not in ('keep', 'minimize'):
+        raise ValueError('无效发布后窗口操作')
     if fill_test_scope is None:
         require_ready()
     else:
@@ -21,10 +23,30 @@ def execute(job, stop, notify, identity, *, fill_only=False, logger=None,
     core,close=create_runtime(folder=folder,warning=lambda message: logger.warning(message) if logger else None,
         fill_test_scope=fill_test_scope,job=job,fill_only=fill_only,
         capture_failures=capture_failures)
+    result = None
     try:
-        return core.run(job,stop,notify,identity,fill_only=fill_only)
+        result = core.run(job,stop,notify,identity,fill_only=fill_only)
+        return result
     finally:
-        close()
+        warnings = []
+        if (not fill_only and isinstance(result, dict) and result.get('status') == 'success'
+                and result.get('success_page') and window_action == 'minimize'):
+            try:
+                close.finish_window(window_action)
+            except Exception:
+                warnings.append('window_finish_failed')
+        try:
+            warnings.extend(close() or [])
+        except Exception:
+            warnings.append('runtime_cleanup_failed')
+        if warnings:
+            if isinstance(result, dict):
+                result['cleanup_warnings'] = warnings
+            if logger:
+                try:
+                    logger.warning('浏览器连接释放未完整完成：%s', ', '.join(warnings))
+                except Exception:
+                    pass
 
 
 def execute_offline(core, job, stop, notify, identity, *, fill_only=False):

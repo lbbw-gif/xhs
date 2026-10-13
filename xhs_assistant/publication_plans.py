@@ -99,14 +99,11 @@ def _settle(c, plan_id, *, keep_running=False):
         if state != item['state']:
             c.execute('UPDATE publication_plan_items SET state=? WHERE id=?', (state,item['id']))
             if item['state'] in ('queued','running'):
-                # Recovery after a durable receipt but before scheduler settlement.
-                # Draw once in this transaction; restart must not bypass the interval.
-                import random
-                from datetime import datetime, timezone, timedelta
-                bounds=c.execute('SELECT gap_min,gap_max FROM publication_plans WHERE id=?',(plan_id,)).fetchone()
-                gap=random.randint(*bounds)
-                due=(datetime.now(timezone.utc)+timedelta(minutes=gap)).isoformat()
-                c.execute('UPDATE publication_plan_windows SET drawn_gap=?,next_due=? WHERE plan_id=? AND sequence=?',(gap,due,plan_id,item['sequence']))
+                from .publication_cooldown import sync_plan, persist, utcnow
+                if not sync_plan(c, item['attempt_id']):
+                    raw=c.execute('SELECT snapshot FROM browser_fill_attempts WHERE id=?',(item['attempt_id'],)).fetchone()
+                    if raw:
+                        persist(c,item['attempt_id'],json.loads(raw[0])['account'],utcnow())
             changed = True
     if keep_running and plan[0]=='running':
         if changed:c.execute('UPDATE publication_plans SET revision=revision+1,updated=? WHERE id=?',(now(),plan_id))
@@ -227,7 +224,7 @@ class PublicationPlans:
             for sequence in quantities:
                 self._window(c,track,sequence)
             snapshots = {key:self._snapshot(c,track,key,plan_id) for key in keys}
-            options = load_config(self.library.root)
+            options = {'bind_product': load_config(self.library.root)['bind_product']}
             for snapshot in snapshots.values():
                 snapshot['publication_options'] = freeze_options(self.library.root, snapshot, options=options)
             slots = {sequence:0 for sequence in sorted(quantities)}; items=[]

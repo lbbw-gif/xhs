@@ -34,7 +34,10 @@ class Node:
         return 'collapsed active checked'
 
     def parent(self, *args):
-        return self
+        self.page.calls.append(('parent', self.name, args))
+        # Distinct nodes prevent ancestor lookup and parent-child lookup from
+        # collapsing to the same fake object (especially product checkboxes).
+        return Node(self.page, f'{self.name}:parent{args}')
 
     def children(self, **kw):
         return [Node(self.page, 'one'), Node(self.page, 'two'), Node(self.page, 'three')]
@@ -370,3 +373,68 @@ def test_product_outside_viewport_requires_evidence_not_guessed_css():
     from xhs_assistant.caopanshou_core.readiness import EvidenceMissing
     with pytest.raises(EvidenceMissing, match='set_modal_style'):
         ProductActions(actions, modal_script=None).add('123')
+
+
+@pytest.mark.parametrize('works_on,ancestor', [
+    ('manual', 'unchecked'),  # A misleading ancestor must not cause extra clicks.
+    ('element', 'checked'),  # A misleading ancestor must not suppress recovery.
+    ('js', 'checked'),       # Both state checks must use the inner span.
+    ('manual', None),        # No span ancestor is needed by the original selector.
+])
+def test_product_checkbox_state_uses_span_inside_direct_parent(works_on, ancestor):
+    from DrissionPage._elements.session_element import make_session_ele
+
+    class Checkbox(Node):
+        checked = False
+
+        def parent(self, *args):
+            state = 'checked' if self.checked else 'unchecked'
+            html = f'<label><input id="box"><span class="{state}"></span></label>'
+            if ancestor:
+                html = f'<span class="{ancestor}">{html}</span>'
+            # Parse a string only: no browser or HTTP session. Real selector
+            # semantics distinguish ancestor spans from a sibling status span.
+            return make_session_ele(html).ele('#box').parent(*args)
+
+        def attempt(self, kind):
+            self.page.checkbox_attempts.append(kind)
+            if kind == works_on:
+                self.checked = not self.checked
+
+        def click(self):
+            self.attempt('element')
+
+        def run_js(self, script):
+            assert script == 'this.click()'
+            self.attempt('js')
+
+    class Goods(Node):
+        def __call__(self, locator, **kw):
+            if locator == 'css:input':
+                return self.page.checkbox
+            return super().__call__(locator, **kw)
+
+    class ProductMotion(Motion):
+        def click(self, target):
+            if target is self.page.checkbox:
+                target.attempt('manual')
+            return super().click(target)
+
+    class ProductPage(FakePage):
+        def __init__(self):
+            super().__init__()
+            self.checkbox_attempts = []
+            self.checkbox = Checkbox(self, 'checkbox')
+            self.mactions = ProductMotion(self)
+
+        def __call__(self, name, **kw):
+            if name == 'css:.goods-list-container .goods-list-normal':
+                return Goods(self, name)
+            return super().__call__(name, **kw)
+
+    page = ProductPage()
+    core, _, _ = setup_core(page)
+    ProductActions(core.actions_factory(page, lambda: None)).add('123')
+    assert page.checkbox.checked
+    expected = ['manual', 'element', 'js']
+    assert page.checkbox_attempts == expected[:expected.index(works_on) + 1]

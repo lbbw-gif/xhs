@@ -40,6 +40,11 @@ def test_release_requires_explicit_connection_then_dispatches_real_adapter(scene
         host.browser_choice.setCurrentIndex(host.browser_choice.findData(2))
         assert p.browser.bound_account is None and not p.browser.start.isEnabled()
         p.browser.connect_selected();wait()
+        config_path = lib.root / 'caopanshou-publish-settings.json'
+        config_path.write_text('{', encoding='utf-8')
+        p.browser.start.click()
+        assert not dispatched and '发布设置无法读取' in p.browser.status.text()
+        config_path.write_text('{"bind_product": true}', encoding='utf-8')
         p.browser.start.click();wait()
         assert len(dispatched)==1 and dispatched[0][0].sequence==2
         assert dispatched[0][1]['fill_only'] is False
@@ -86,10 +91,14 @@ def test_binding_settings_reload_and_save_error(scene,tmp_path,monkeypatch):
         settle(host);window.show();window.resize(1440,900);host.navigate('通用设置');APP.processEvents()
         widget=host.input_timing
         assert not hasattr(widget,'speed') and not hasattr(widget,'after')
+        assert [widget.window_action.itemData(i) for i in range(widget.window_action.count())] == ['minimize', 'keep']
+        widget.window_action.setCurrentIndex(widget.window_action.findData('minimize'))
         widget.bind_product.setChecked(False);widget.save.click()
         assert '已保存' in widget.status.text()
         host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
         assert not widget.bind_product.isChecked()
+        assert widget.window_action.currentData() == 'minimize'
+        assert load_config(host.service.root)['after_publish_window'] == 'minimize'
         def denied(*a,**kw):raise OSError('read-only fixture')
         monkeypatch.setattr(publication_settings,'write_json',denied)
         widget.bind_product.setChecked(True);widget.save.click()

@@ -1,13 +1,14 @@
 """Serial, durable plan execution; browser work is injected and never implicit."""
 import json
 import random
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from threading import Event
 
 from .library import now, rows
 from .publication_plans import PublicationPlans, _settle
 from .workbench_publication import WorkbenchPublication
 from .publication_contracts import content_snapshot
+from .publication_cooldown import remaining, sync_plan
 
 
 class PublicationScheduler:
@@ -82,7 +83,8 @@ class PublicationScheduler:
                 pending=True
                 if w['held_reason']:continue
                 due=datetime.fromisoformat(w['next_due']) if w['next_due'] else self.clock()
-                delay=(due-self.clock()).total_seconds()
+                delay=max((due-self.clock()).total_seconds(),
+                          remaining(c,self.accounts[w['sequence']],self.clock()))
                 if delay>0:delays.append(delay);continue
                 try:self.plans._window(c,self.track,w['sequence'])
                 except ValueError as exc:
@@ -91,7 +93,7 @@ class PublicationScheduler:
                 c.execute('SAVEPOINT prepare_item')
                 try:
                     if self.plans._snapshot(c,self.track,item['draft_id'],self.plan_id)!=content_snapshot(json.loads(item['snapshot'])):raise ValueError('计划保存后成稿已变化。')
-                    attempt=WorkbenchPublication(self.library)._prepare(c,self.track,item['draft_id'],self.accounts[w['sequence']],plan_item_id=item['id'])
+                    attempt=WorkbenchPublication(self.library,clock=self.clock,draw=self.draw)._prepare(c,self.track,item['draft_id'],self.accounts[w['sequence']],plan_item_id=item['id'])
                 except ValueError as exc:
                     c.execute('ROLLBACK TO prepare_item');c.execute('RELEASE prepare_item')
                     c.execute("UPDATE publication_plan_items SET state='stale',message=? WHERE id=?",(str(exc),item['id']))
@@ -122,9 +124,8 @@ class PublicationScheduler:
                 scope=receipt.get('failure_scope','item') if receipt.get('phase') in ('receipt','manual_resolution') else 'system'
                 if state=='uncertain':scope='system'
             else:state='stale' if attempt['state']=='stale' else 'failed'
-            gap=self.draw(p['gap_min'],p['gap_max']);due=(self.clock()+timedelta(minutes=gap)).isoformat()
             c.execute('UPDATE publication_plan_items SET state=?,message=? WHERE id=?',(state,attempt['message'],item['id']))
-            c.execute('UPDATE publication_plan_windows SET next_due=?,drawn_gap=? WHERE plan_id=? AND sequence=?',(due,gap,self.plan_id,item['sequence']))
+            sync_plan(c, attempt['id'])
             if scope=='window':c.execute('UPDATE publication_plan_windows SET held_reason=? WHERE plan_id=? AND sequence=?',(attempt['message'] or '窗口检查失败，请重新核对。',self.plan_id,item['sequence']))
             c.execute('UPDATE publication_plans SET revision=revision+1,updated=? WHERE id=?',(now(),self.plan_id))
             return scope
@@ -153,7 +154,10 @@ class PublicationScheduler:
                 seq=item['sequence']
                 if seq not in self.adapters:self.adapters[seq]=self.adapter_factory(attempt)
                 adapter=self.adapters[seq]
-                WorkbenchPublication(self.library).run(attempt,adapter,Event(),self.progress)
+                if hasattr(adapter,'set_window_completion'):
+                    others=self.library.query("SELECT state FROM publication_plan_items WHERE plan_id=? AND sequence=? AND id!=?",(self.plan_id,seq,item['id']))
+                    adapter.set_window_completion(all(row['state']=='succeeded' for row in others))
+                WorkbenchPublication(self.library,clock=self.clock,draw=self.draw).run(attempt,adapter,Event(),self.progress)
                 if self.finish_attempt(item)=='system':
                     self.system_pause=True
                     self.progress('未分类故障或结果保存异常，计划暂停，请查看执行记录。');break

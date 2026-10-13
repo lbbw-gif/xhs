@@ -13,9 +13,13 @@ class FillError(ValueError):
 
 
 class PublicationState:
-    def __init__(self, library):
+    def __init__(self, library, *, clock=None, draw=None):
+        import random
+        from .publication_cooldown import utcnow
         self.library = library
         self.db = library.db
+        self.clock = clock or utcnow
+        self.draw = draw or random.randint
 
     def _current(self, c, track, key):
         if not c.execute('SELECT 1 FROM publication_queue WHERE draft_id=?', (key,)).fetchone():
@@ -56,6 +60,8 @@ class PublicationState:
         from .publication_plans import assert_execution_allowed
         from .caopanshou_publication import validate_account, task_fields
         validate_account(account)
+        from .publication_cooldown import require_available
+        require_available(c, account, self.clock())
         bound = c.execute('SELECT 1 FROM track_browser_bindings WHERE track_id=? AND sequence=?', (track,account['sequence'])).fetchone()
         if not account.get('simulation') and not bound:
             raise FillError('发布窗口不属于当前赛道，请重新连接。')
@@ -74,6 +80,8 @@ class PublicationState:
             snapshot['publication_options'] = validate_options(options)
         task_fields(snapshot, self.files(snapshot))
         identity = uuid4().hex
+        from .publication_cooldown import freeze
+        freeze(c, identity, track, self.draw, plan_item_id)
         c.execute('INSERT INTO browser_fill_attempts VALUES (?,?,?,?,?,?,?,?,?)',
                   (identity, key, encode(snapshot), 'running', '准备检查', '', '{}', now(), now()))
         return {'id': identity, 'snapshot': snapshot}
