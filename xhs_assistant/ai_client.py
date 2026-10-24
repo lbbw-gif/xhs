@@ -59,7 +59,9 @@ class ChatClient:
             hints = {401: '请核对密钥', 403: '请核对模型权限', 429: '余额或请求限额不足，请检查服务商',
                      400: '服务商拒绝了请求，请在接口配置中核对完整模型名称，或重新导入可用配置'}
             raise ValueError(f'API 返回 HTTP {exc.code}：'+hints.get(exc.code, '请核对服务商地址与状态')+'。未自动重试。') from None
-        except (URLError, TimeoutError, OSError):
+        except TimeoutError:
+            raise ValueError(f'网络请求超时（{self.config["timeout"]} 秒）；服务商是否已受理无法确定；未自动重试。') from None
+        except (URLError, OSError):
             raise ValueError('网络请求未完成，服务商是否已受理无法确定；未自动重试。') from None
         if len(raw) > 4_000_000: raise ValueError('返回内容过大，未采用。')
         try:

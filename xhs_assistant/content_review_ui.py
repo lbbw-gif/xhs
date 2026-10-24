@@ -43,23 +43,22 @@ class ReviewPreview(QWidget):
         self.image.setStyleSheet('background:#f4f6f4; border-radius:8px;')
         left.addWidget(self.image, 1)
         self.hint = QLabel(); self.hint.setWordWrap(True); left.addWidget(self.hint)
+        self.provenance = QLabel(); self.provenance.setWordWrap(True)
+        self.provenance.setTextFormat(Qt.PlainText);left.addWidget(self.provenance)
         self.gallery = Gallery(); self.gallery.setIconSize(QSize(60, 68))
         self.gallery.setSpacing(4); self.gallery.setGridSize(QSize(86, 94))
         self.gallery.setMinimumHeight(116); self.gallery.setMaximumHeight(116)
         self.gallery.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.gallery.setWrapping(False); self.gallery.setAccessibleName('成稿图片顺序，第一张为封面')
+        self.gallery.setToolTip('点击切换图片；右键可前移、后移、设为首图或删除图片。')
         self.gallery.currentRowChanged.connect(self.select_image)
         self.gallery.itemDoubleClicked.disconnect()
         self.gallery.itemDoubleClicked.connect(lambda _: self.enlarge())
         left.addWidget(self.gallery)
-        actions = QHBoxLayout(); left.insertLayout(1, actions)
-        self.image_actions = []
-        for text, action in [('图片往前移一张', 'previous'), ('图片往后移一张', 'next'),
-                             ('设为首图', 'cover'), ('删除图片', 'delete')]:
-            control = QPushButton(text); actions.addWidget(control)
-            control.clicked.connect(lambda checked=False, a=action: self.change_image(a))
-            self.image_actions.append(control)
-        self.image_actions[-1].setToolTip('从本篇移除，保留原文件和版本；可在图片管理的版本恢复中恢复。')
+        from .image_context_menu import ImageContextMenu,production_context,editable
+        self.image_menu=ImageContextMenu(self.gallery,
+            lambda:production_context(flow.ui,self.gallery,self.slots),lambda:editable(flow.ui),
+            self.change_image,lambda text:flow.message.setText(text))
         self.split.addWidget(pictures)
         words = QFrame(); words.setObjectName('flowCard'); right = QVBoxLayout(words)
         right.setContentsMargins(24, 18, 24, 18); right.setSpacing(14)
@@ -132,13 +131,15 @@ class ReviewPreview(QWidget):
         ui = self.flow.ui
         enabled = bool(ui.detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked
         valid = 0 <= index < len(self.slots)
-        for button, allowed in zip(self.image_actions, (index > 0, index < len(self.slots)-1, index > 0, True)):
-            button.setEnabled(enabled and valid and allowed)
         self.edit_copy.setEnabled(enabled and ui.copy.future is None)
         self.zoom.setEnabled(0 <= index < len(self.slots))
         if not 0 <= index < len(self.slots):
+            self.provenance.clear()
             self.image.display(); self.counter.setText('暂无图片'); self.hint.setText('请先完成图片制作。'); return
         slot = self.slots[index]
+        ui.processing.media.refresh_records()
+        self.provenance.setText(ui.processing.media.text_for(slot))
+        self.provenance.setToolTip(ui.processing.media.details_for(slot))
         self.counter.setText(f"{'封面' if index == 0 else '图片'}  ·  {index+1} / {len(self.slots)}")
         lib = self.flow.ui.host.service
         jobs = lib.query("SELECT input_asset FROM image_jobs WHERE slot_id=? AND output_version=? AND state='succeeded' ORDER BY rowid DESC LIMIT 1", (slot['id'], slot['adopted_version_id']))
@@ -166,12 +167,11 @@ class ReviewPreview(QWidget):
             ids.insert(target, ids.pop(index)); method, args = 'reorder', (ids,)
         def done():
             self.flow.refresh()
-            self.flow.message.setText('图片已保存，请重新确认成稿。删除的图片可在图片管理中恢复。')
+            self.flow.message.setText('图片已保存，请重新确认成稿。删除的图片可在“图片制作 → 图片管理 → 恢复移除图片”恢复。')
         def failed(exc):
             self.select_image(self.gallery.currentRow())
             self.flow.message.setText('图片保存失败：'+str(exc))
         if ui.save_media(dict(ui.detail['draft']), method, args, done, failed):
-            for button in self.image_actions: button.setEnabled(False)
             self.edit_copy.setEnabled(False)
 
     def edit_words(self):

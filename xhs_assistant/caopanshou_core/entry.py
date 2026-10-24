@@ -8,7 +8,7 @@ def bind_window(sequence, *, fill_test_scope=None):
 
 
 def execute(job, stop, notify, identity, *, fill_only=False, logger=None,
-            folder=None, fill_test_scope=None, capture_failures=True, window_action='keep'):
+            folder=None, fill_test_scope=None, capture_failures=True, window_action='keep', window_layouts=None):
     if window_action not in ('keep', 'minimize'):
         raise ValueError('无效发布后窗口操作')
     if fill_test_scope is None:
@@ -22,7 +22,7 @@ def execute(job, stop, notify, identity, *, fill_only=False, logger=None,
     from .runtime import create_runtime
     core,close=create_runtime(folder=folder,warning=lambda message: logger.warning(message) if logger else None,
         fill_test_scope=fill_test_scope,job=job,fill_only=fill_only,
-        capture_failures=capture_failures)
+        capture_failures=capture_failures, window_layouts=window_layouts)
     result = None
     try:
         result = core.run(job,stop,notify,identity,fill_only=fill_only)

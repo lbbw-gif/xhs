@@ -15,24 +15,30 @@ def validate_options(options):
 def load_config(root):
     path = Path(root) / SETTINGS_FILE
     if not path.exists():
-        return {'bind_product': True, 'after_publish_window': 'keep'}
+        return {'bind_product': True, 'after_publish_window': 'keep', 'browser_layout': 'tile'}
     return validate_config(json.loads(path.read_text(encoding='utf-8')))
 
 
 def validate_config(config):
-    if not isinstance(config, dict) or set(config) - {'bind_product', 'after_publish_window'}:
+    if not isinstance(config, dict) or set(config) - {'bind_product', 'after_publish_window', 'browser_layout'}:
         raise ValueError('发布设置无效，请重新保存。')
     options = validate_options({'bind_product': config.get('bind_product')})
     action = config.get('after_publish_window', 'keep')
     if action not in ('keep', 'minimize'):
         raise ValueError('请选择最小化窗口或保持窗口原样。')
-    return {**options, 'after_publish_window': action}
+    layout = config.get('browser_layout', 'tile')
+    if layout not in ('tile', 'keep'):
+        raise ValueError('请选择自动平铺或保持当前位置。')
+    return {**options, 'after_publish_window': action, 'browser_layout': layout}
 
 
 def save_config(root, options):
     config = validate_config(options)
-    if 'after_publish_window' not in options:
-        config['after_publish_window'] = load_config(root)['after_publish_window']
+    missing = {'after_publish_window', 'browser_layout'} - set(options)
+    if missing:
+        previous = load_config(root)
+        for key in missing:
+            config[key] = previous[key]
     write_json(Path(root) / SETTINGS_FILE, config)
 
 

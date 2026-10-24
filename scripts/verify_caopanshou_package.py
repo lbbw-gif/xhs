@@ -36,7 +36,7 @@ def verify(exe, root):
             problems.append('missing core: '+name)
     for path in exe.parent.rglob('*'):
         if path.is_file() and (path.suffix.lower() in ('.db','.sqlite','.log') or
-                              path.name in ('settings.json','browser-settings.json','caopanshou-publish-settings.json')):
+                              path.name in ('settings.json','ai-settings.json','provenance-settings.json','github-settings.json','browser-settings.json','caopanshou-publish-settings.json')):
             problems.append('private/runtime file: '+str(path.relative_to(exe.parent)))
     return {'passed':not problems,'exe':str(exe.resolve()),
             'sha256':hashlib.sha256(exe.read_bytes()).hexdigest(),

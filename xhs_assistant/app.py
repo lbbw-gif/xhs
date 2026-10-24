@@ -53,6 +53,9 @@ def main(argv=None) -> int:
     parser.add_argument("--data-dir", type=Path, help="指定独立数据目录（本次不读取或修改目录记忆）；默认使用上次选择")
     parser.add_argument("--self-test", type=Path, help="仅在全新目录内执行隔离启动检查")
     args = parser.parse_args(argv)
+    if args.self_test:
+        import os
+        os.environ['XHS_OFFLINE_SERVICES'] = '1'
     if args.self_test and args.data_dir:
         parser.error("--self-test 不可与 --data-dir 同时使用")
     if args.self_test and args.self_test.exists():
@@ -77,6 +80,21 @@ def main(argv=None) -> int:
         window = MainWindow(runtime)
         window.showMaximized()
         if args.self_test:
+            from .ai_client import DEFAULT_CONFIG
+            from .ai_worker import ProcessChatClient
+            ai_worker_error = ''
+            try:
+                ai_worker_ready = ProcessChatClient({**DEFAULT_CONFIG, 'api_key': 'synthetic-self-test', 'timeout': 10}).probe() == 'ready'
+            except Exception as exc:
+                ai_worker_ready = False
+                ai_worker_error = str(exc)
+            from .media_network import run_network
+            media_worker_error = ''
+            try:
+                media_worker_ready = run_network('probe',{},10) == 'ready'
+            except Exception as exc:
+                media_worker_ready = False
+                media_worker_error = str(exc)
             from .caopanshou_core import BLOCKED_REASON
             from .caopanshou_core.entry import execute
             core_contract_ready = callable(execute)
@@ -88,13 +106,17 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and core_contract_ready
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and core_contract_ready and ai_worker_ready and media_worker_ready
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
                     "edition": "manual-notes" if manual_notes.ENABLED else "standard",
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
                     "core_contract_ready": core_contract_ready,
+                    "ai_worker_ready": ai_worker_ready,
+                    "ai_worker_error": ai_worker_error,
+                    "media_worker_ready": media_worker_ready,
+                    "media_worker_error": media_worker_error,
                     "browser_driver_ready": core_contract_ready,
                     "publication_ready": core_contract_ready,
                     "publication_blocked_reason": BLOCKED_REASON,

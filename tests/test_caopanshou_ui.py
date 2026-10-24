@@ -108,3 +108,83 @@ def test_binding_settings_reload_and_save_error(scene,tmp_path,monkeypatch):
         assert window.grab().save(str(tmp_path/'binding-settings.png'))
     finally:
         settle(host);window.close();host.close_service()
+
+
+def test_binding_toggle_autosaves_before_navigation_and_reloads_after_restart(scene):
+    from xhs_assistant.input_timing_ui import InputTimingWidget
+    from xhs_assistant.caopanshou_publication import task_fields
+    from xhs_assistant.publication import Publication
+    from xhs_assistant.publication_simulation import SIMULATED_ACCOUNT
+    ready(scene)
+    window=MainWindow(scene[0]);host=window.library
+    try:
+        settle(host);window.show();host.navigate('通用设置');APP.processEvents()
+        widget=host.input_timing
+        widget.bind_product.click()  # No separate save click.
+        host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
+        assert not widget.bind_product.isChecked()
+        assert load_config(host.service.root)['bind_product'] is False
+        reloaded=InputTimingWidget(host)
+        reloaded.show();APP.processEvents()
+        assert not reloaded.bind_product.isChecked()
+        service=Publication(scene[1])
+        attempt=service.prepare(scene[4],scene[5],SIMULATED_ACCOUNT)
+        job=task_fields(attempt['snapshot'],service.files(attempt['snapshot']))
+        assert job.bind_product is False and job.product_id is None
+        widget.bind_product.click()
+        assert load_config(host.service.root)['bind_product'] is True
+        widget.window_action.setCurrentIndex(widget.window_action.findData('minimize'))
+        assert load_config(host.service.root)['after_publish_window']=='minimize'
+        reloaded.close()
+    finally:
+        settle(host);window.close();host.close_service()
+
+
+def test_autosave_failure_keeps_selection_on_navigation_until_retry(scene,monkeypatch):
+    from xhs_assistant import publication_settings
+    window=MainWindow(scene[0]);host=window.library
+    try:
+        settle(host);window.show();host.navigate('通用设置');APP.processEvents()
+        widget=host.input_timing
+        def denied(*a,**kw):raise OSError('read-only fixture')
+        with monkeypatch.context() as patch:
+            patch.setattr(publication_settings,'write_json',denied)
+            widget.bind_product.click()
+            assert '保存失败' in widget.status.text()
+            assert load_config(host.service.root)['bind_product'] is True
+            host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
+            assert not widget.bind_product.isChecked()
+            assert '保存失败' in widget.status.text()
+        widget.save.click()
+        assert load_config(host.service.root)['bind_product'] is False
+        host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
+        assert not widget.bind_product.isChecked()
+    finally:
+        settle(host);window.close();host.close_service()
+
+
+def test_settings_loading_never_autosaves_defaults_or_another_directory(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from xhs_assistant import publication_settings
+    from xhs_assistant.input_timing_ui import InputTimingWidget
+    first=tmp_path/'first';second=tmp_path/'second'
+    first.mkdir();second.mkdir()
+    publication_settings.save_config(first,{'bind_product':False,'after_publish_window':'minimize'})
+    publication_settings.save_config(second,{'bind_product':True,'after_publish_window':'keep'})
+    writes=[]
+    monkeypatch.setattr(publication_settings,'write_json',lambda *a: writes.append(a))
+    host=SimpleNamespace(service=SimpleNamespace(root=first))
+    widget=InputTimingWidget(host)
+    try:
+        widget.show();APP.processEvents()
+        assert not widget.bind_product.isChecked() and widget.window_action.currentData()=='minimize'
+        widget.hide();host.service.root=second
+        widget.bind_product.setChecked(True)  # A stale UI event must not save into the new root.
+        assert not writes and '资料目录已变化' in widget.status.text()
+        widget.show();APP.processEvents()
+        assert widget.bind_product.isChecked() and widget.window_action.currentData()=='keep'
+        assert not writes
+        assert publication_settings.load_config(first)=={'bind_product':False,'after_publish_window':'minimize','browser_layout':'tile'}
+        assert publication_settings.load_config(second)=={'bind_product':True,'after_publish_window':'keep','browser_layout':'tile'}
+    finally:
+        widget.close()

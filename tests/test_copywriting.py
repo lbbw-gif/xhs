@@ -179,7 +179,7 @@ def test_upgrade_schema3_preserves_images_and_seeds_text(setup, tmp_path):
     for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall(): c.execute('DROP TRIGGER '+name)
     c.execute('DROP TABLE operation_events')
     for table in ('track_browser_bindings', 'browser_fill_attempts', 'publication_queue', 'publication_records', 'reviews', 'image_jobs', 'copy_jobs', 'copy_history', 'copy_drafts', 'copy_preferences'): c.execute('DROP TABLE '+table)
-    for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
+    for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources','note_field_sampling'): c.execute('DROP TABLE '+table)
     c.execute('PRAGMA user_version=3'); c.commit(); c.close()
     r = Runtime(target)
     try:

@@ -31,8 +31,13 @@ def browser_offline_boundary(monkeypatch):
 @pytest.fixture(autouse=True)
 def dispose_qt_test_windows_on_gui_thread():
     """Closed test windows must not survive to a later worker's cyclic GC."""
-    yield
     import gc
+    # Automatic collection can otherwise run in a SQLite/IO worker while a
+    # later test constructs widgets. Collect these test-owned Qt cycles only
+    # on pytest's GUI thread, after the test's runtimes have been closed.
+    was_enabled=gc.isenabled()
+    gc.disable()
+    yield
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QApplication
     app = QApplication.instance()
@@ -41,12 +46,15 @@ def dispose_qt_test_windows_on_gui_thread():
             widget.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         gc.collect()
+    if was_enabled:gc.enable()
 
 @pytest.fixture(autouse=True, scope="session")
 def offline_test_boundary():
     """Ordinary tests cannot connect; only the fixed offline harness may launch."""
     import socket
     monkeypatch = pytest.MonkeyPatch()
+    # Spawned external-service workers must inherit the same no-network boundary.
+    monkeypatch.setenv('XHS_OFFLINE_SERVICES','1')
     original_connect = socket.socket.connect
     original_getaddrinfo = socket.getaddrinfo
     from DrissionPage import WebPage as original_webpage

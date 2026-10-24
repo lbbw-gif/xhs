@@ -2,7 +2,7 @@
 
 MISSING_EVIDENCE = ()  # E04 supplied all three previously truncated scripts.
 BLOCKED_REASON = ''
-STATUS_TEXT = '操盘手发布核心 · 请先连接所选窗口，再选择仅填写或发布。'
+STATUS_TEXT = '操盘手发布核心 · 单篇先连接所选窗口，再选择仅填写或发布；发布计划在开始时自动核对窗口。'
 
 
 class EvidenceMissing(ValueError):

@@ -49,7 +49,7 @@ def bind_window(sequence):
 
 class CaopanshouPublisher:
     def __init__(self, account, root, *, offline_core=None, offline_core_factory=None, fill_test_scope=None,
-                 window_action=None):
+                 window_action=None, window_layouts=None):
         validate_account(account)
         if account.get('simulation') and offline_core is None and offline_core_factory is None:
             raise FillError('模拟账号不能交给真实操盘手执行器。')
@@ -60,9 +60,15 @@ class CaopanshouPublisher:
         self.offline_core = offline_core
         self.offline_core_factory = offline_core_factory
         self.fill_test_scope = fill_test_scope
-        self.window_action = load_config(root)['after_publish_window'] if window_action is None else window_action
+        config = load_config(root) if window_action is None or window_layouts is None else None
+        self.window_action = config['after_publish_window'] if window_action is None else window_action
         if self.window_action not in ('keep', 'minimize'):
             raise FillError('发布完成后窗口设置无效。')
+        from .caopanshou_core.desktop_layout import WindowLayoutPlan
+        self.window_layouts = window_layouts if window_layouts is not None else WindowLayoutPlan(
+            [account['sequence']], config['browser_layout'])
+        if not isinstance(self.window_layouts, WindowLayoutPlan) or account['sequence'] not in self.window_layouts.sequences:
+            raise FillError('窗口不属于本批排列范围。')
         self.window_completion = True
 
     def set_window_completion(self, enabled):
@@ -86,7 +92,8 @@ class CaopanshouPublisher:
         logger.addHandler(handler)
         result = CoreResult({}, logs=str(folder / 'execution.log'),
                             config={'bind_product': fields.bind_product,
-                                    'after_publish_window': self.window_action})
+                                    'after_publish_window': self.window_action,
+                                    'browser_layout': self.window_layouts.mode})
         if self.offline_core is not None or self.offline_core_factory is not None:
             result.config['simulation'] = True
         def event(stage):
@@ -108,6 +115,7 @@ class CaopanshouPublisher:
                 if offline_core is None:
                     result.raw = entry.execute(fields, stop, event, identity, fill_only=fill_only, logger=logger,
                                               folder=folder,fill_test_scope=self.fill_test_scope,
+                                              window_layouts=self.window_layouts,
                                               window_action=self.window_action if self.window_completion and not fill_only else 'keep')
                 else:
                     result.raw = entry.execute_offline(offline_core, fields, stop, event,
@@ -135,12 +143,18 @@ class CaopanshouPublisher:
 
 
 class CaopanshouBatch:
-    def __init__(self, accounts, root, *, offline_core_factory=None):
+    def __init__(self, accounts, root, *, offline_core_factory=None, layout_sequences=None):
         self.accounts = deepcopy(accounts)
         self.root = Path(root)
         self.publishers = {}
         self.offline_core_factory = offline_core_factory
-        self.window_action = load_config(root)['after_publish_window']
+        config = load_config(root)
+        self.window_action = config['after_publish_window']
+        from .caopanshou_core.desktop_layout import WindowLayoutPlan
+        self.window_layouts = WindowLayoutPlan(self.accounts if layout_sequences is None else layout_sequences,
+                                               config['browser_layout'])
+        if not set(self.accounts) <= set(self.window_layouts.sequences):
+            raise FillError('执行窗口不在本批排列范围内。')
         profiles = set()
         for seq, account in self.accounts.items():
             validate_account(account)
@@ -154,7 +168,7 @@ class CaopanshouBatch:
             raise FillError('窗口不属于当前执行批次。')
         if seq not in self.publishers:
             self.publishers[seq] = CaopanshouPublisher(account, self.root,offline_core_factory=self.offline_core_factory,
-                                                     window_action=self.window_action)
+                                                     window_action=self.window_action,window_layouts=self.window_layouts)
         return self.publishers[seq]
 
     def close(self):

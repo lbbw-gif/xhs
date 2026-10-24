@@ -39,8 +39,8 @@ def test_comparison_gallery_topics_and_preserved_actions(tmp_path, monkeypatch):
         for _ in range(6): APP.processEvents()
         w.grab().save(str(tmp_path/'copy.png'))
         flow.switch(1);APP.processEvents();assert not ui.image_scroll.isVisible()
-        flow.image_manager.click();APP.processEvents();assert ui.image_scroll.isVisible()
-        flow.image_manager.click();APP.processEvents()
+        assert ui.image_file_tools.isVisible() and ui.image_order_tools.isVisible()
+        assert not hasattr(flow,'image_manager')
         flow.switch(2);APP.processEvents()
         ui.gallery.setCurrentRow(0);APP.processEvents()
         assert flow.clean_all.isVisible() and flow.clean_all.text().startswith('处理选中图片')
@@ -71,10 +71,10 @@ def test_comparison_gallery_topics_and_preserved_actions(tmp_path, monkeypatch):
         panel.rows[1]['check'].setChecked(False)
         assert not panel.rows[0]['after'].source.isNull()
         panel.rows[0]['check'].setChecked(False)
-        panel.reference_toggle.setChecked(True);panel.signature=(panel.signature[0],'changed','changed');panel.render()
+        panel.signature=(panel.signature[0],'changed','changed');panel.render()
         APP.processEvents();assert not panel.rows[0]['check'].isChecked()
         assert panel.card_grid.gallery.currentRow()==3
-        assert panel.reference_toggle.isChecked();panel.reference_toggle.setChecked(False);APP.processEvents()
+        assert not hasattr(panel,'reference_toggle') and not hasattr(panel,'reference_panel')
         w.grab().save(str(tmp_path/'images.png'))
         # Size changes must reflow existing controls, retaining user selection.
         for width in (1920,1180):

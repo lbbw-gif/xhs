@@ -97,12 +97,25 @@ class PlanPreview(SavingDialog):
 
     def seed_entry(self, entry):
         from .topics import clean_body,parse_topics
+        from .field_sampling import allowed
         ref=self.refs.get(entry['source_version_id'])
         entry['values']={f:ref[f] if ref else '' for f in ('title','body','topics')}
         if ref:
             entry['values']['body']=clean_body(ref['body'])
             entry['values']['topics']=', '.join(parse_topics(ref['topics']))
         entry['sources']={f:ref['id'] if ref else None for f in ('title','body','topics')}
+        for field in ('title','body'):
+            if ref and not allowed(ref,field):
+                entry['values'][field]='';entry['sources'][field]=None
+        self.sampling_tokens(entry)
+
+    def sampling_tokens(self,entry):
+        from .field_sampling import tokens
+        chosen={}
+        for field in ('title','body'):
+            source=entry['sources'].get(field) or entry['source_version_id']
+            if source in self.refs:chosen[field]=self.refs[source]
+        entry['sampling_tokens']=tokens(chosen)
 
     def random_fields(self, fields):
         from .sampling import choose_sources
@@ -136,6 +149,7 @@ class PlanPreview(SavingDialog):
                 self.preview['topic_quantity']=self.topic_quantity.value()
                 message+=f' 话题池 {len(pool)} 个，本次 {len(items)} 个。'
                 if {t['name'] for t in items}==old and len(items)==len(pool):message+=' 已包含全部可用话题，无法再换新组合。'
+            self.sampling_tokens(updated)
             entry.clear();entry.update(updated);self.show_entry();self.error.setText(message)
         except Exception as exc:self.error.setText(str(exc))
 
@@ -574,11 +588,6 @@ class ProductionWidget(QWidget):
             ready = sum(r.get('task_category') == '待发布' for r in records)
             uncertain = sum(r.get('task_category') == '待核实' for r in records)
             self.summary.setText(f'历史发布：{published}　当前任务：制作中 {making} · 待发布 {ready} · 已发布 {posted} · 待核实 {uncertain}　｜　本次清单 {queued}')
-            latest = next((r for r in self.records if r['product_id'] == self.products.currentData() and r['mode'] == 'spread'), None)
-            if latest:
-                target = latest['target']
-                suggestion = '未知，请手动指定制作数' if s['published'] is None else str(max(0, target-s['published']-s['making']-s.get('pending', 0)-s['available']))+' 篇'
-                self.summary.setText(self.summary.text()+f'　最近目标：{target} 篇；建议补量：{suggestion}')
         else: self.summary.setText('先在商品库添加当前赛道的商品。')
 
     def baseline(self, *, key=None):
@@ -702,7 +711,9 @@ class ProductionWidget(QWidget):
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.
         return [self.tasks, self.products, self.host.tracks, self.host.search, *self.host.navigation.controls,
-                *self.image_pane.findChildren(QPushButton), self.version_dialog,
+                *self.image_pane.findChildren(QPushButton),
+                *self.image_file_tools.findChildren(QPushButton), *self.image_order_tools.findChildren(QPushButton),
+                self.version_dialog, self.restore_dialog, self.skill_workspace,
                 self.processing.start, self.processing.retry, self.processing.configure, self.review_button]
 
     def update_media_record(self, detail):
@@ -743,6 +754,7 @@ class ProductionWidget(QWidget):
 
     def show_versions(self, *args):
         self.versions.clear(); slot = self.selected_slot()
+        self.skill_workspace.select_slot(slot['id'] if slot else None)
         self.large_preview.display(slot['path'] if slot else None)
         self.processing.sync_selection()
         if not slot: return
@@ -777,6 +789,17 @@ class ProductionWidget(QWidget):
         ids = [s['id'] for s in self.active_slots()]; i = self.gallery.currentRow(); j = 0 if first else i+step
         if i >= 0 and 0 <= j < len(ids) and i != j:
             ids.insert(j, ids.pop(i)); self.edit('reorder', ids)
+
+    def reorder_images(self, context, ordered_ids, moved_slot):
+        if not self.detail or self.host.future is not None or self.copy.fill_locked or self.processing.running:return
+        draft=self.detail['draft']
+        if context!=(draft['track_id'],draft['id'],draft['revision']):
+            self.saved.setText('图片或任务已变化，请重新拖动排序。');return
+        ids=[s['id'] for s in self.active_slots()]
+        if len(ids)!=len(ordered_ids) or set(ids)!=set(ordered_ids) or moved_slot not in ids:return
+        if ids==ordered_ids:return
+        self.gallery.setCurrentRow(ids.index(moved_slot))
+        self.save_media(dict(draft),'reorder',(list(ordered_ids),))
 
     def remove(self):
         slot = self.selected_slot()

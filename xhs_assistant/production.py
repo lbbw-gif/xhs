@@ -6,6 +6,7 @@ from uuid import uuid4
 from .library import encode, now, rows
 from .review import STATE_SQL
 from .publication_plan import STATUS_SQL
+from .field_sampling import tokens
 
 
 class Production:
@@ -42,7 +43,7 @@ class Production:
                         raise ValueError('任务正在处理或填写，请停止并等待结束后再删除；整批任务均已保留。')
                 items.add(draft[0])
             for key in keys:
-                for table in ('publication_queue','publication_records','browser_fill_attempts','reviews',
+                for table in ('provenance_checks','publication_queue','publication_records','browser_fill_attempts','reviews',
                               'image_jobs','copy_jobs','copy_history','copy_drafts','draft_revisions'):
                     c.execute(f'DELETE FROM {table} WHERE draft_id=?', (key,))
                 c.execute('UPDATE image_slots SET adopted_version_id=NULL WHERE draft_id=?', (key,))
@@ -93,12 +94,7 @@ class Production:
             (uuid4().hex, product_id, count, as_of, '用户手动录入（单账号）', now()))).result()
 
     def references(self, track):
-        notes = self.library.list_notes(track)
-        result = []
-        for note in notes:
-            version = self.library.note_versions(note['id'])[0]
-            result.append({**version, 'paths': self.library.paths(version['images'])})
-        return result
+        return [dict(v,paths=self.library.paths(v['images'])) for v in self.library.sampling_references(track)]
 
     def preview(self, track, product_id, mode, target, quantity):
         self.product(track, product_id)
@@ -113,7 +109,8 @@ class Production:
         for _ in range(quantity):
             ref = random.choice(refs) if refs else None
             entries.append({'source_version_id': ref['id'] if ref else None,
-                            'images': json.loads(ref['images']) if ref else []})
+                            'images': json.loads(ref['images']) if ref else [],
+                            'sampling_tokens': tokens({f:ref for f in ('title','body')} if ref else {})})
         from .topics import Topics
         topics=Topics(self.library)
         pool=[dict(id=t['id'],name=t['name'],versions=[s['id'] for s in topics.sources(track,t['id'])])
@@ -162,7 +159,12 @@ class Production:
                     from .topics import Topics
                     Topics.write_range(c,track,number)
                 for entry in entries:
+                    from .field_sampling import validate_tokens, validate_field, validate_blank
+                    validate_tokens(c,track,entry.get('sampling_tokens',{}))
                     self._reference(c, track, entry['source_version_id'], entry['images'])
+                    if entry['source_version_id'] is not None and not c.execute('''SELECT 1 FROM note_versions v
+                        WHERE v.id=? AND v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=v.note_id)''',
+                        (entry['source_version_id'],)).fetchone():raise ValueError('参考来源已变化，请重新取材。')
                     key = uuid4().hex
                     c.execute('INSERT INTO drafts VALUES (?,?,?,?,?,?,?,?)',
                               (key, item, product_id, track, entry['source_version_id'], 1, now(), now()))
@@ -184,10 +186,15 @@ class Production:
                                 else:expected=Topics.validate(c,track,source)
                             elif source is None:
                                 expected=''
+                                if field in ('title','body') and entry['source_version_id'] is not None:
+                                    validate_blank(c,track,entry['source_version_id'],field,value)
                             else:
                                 found=rows(c,'SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE v.id=? AND n.track_id=?',(source,track))
                                 if not found:raise ValueError('参考来源已变化。')
                                 r=found[0]
+                                if c.execute('SELECT id FROM note_versions WHERE note_id=? ORDER BY rowid DESC LIMIT 1',
+                                             (r['note_id'],)).fetchone()[0]!=source:raise ValueError('参考来源已变化，请重新取材。')
+                                validate_field(c,r,field)
                                 expected=clean_body(r['body']) if field=='body' else ', '.join(parse_topics(r['topics'])) if field=='topics' else r[field]
                                 c.execute('INSERT OR IGNORE INTO draft_sources VALUES (?,?)',(key,source))
                             if expected!=value:raise ValueError('预览内容与来源不匹配，请重新预览。')

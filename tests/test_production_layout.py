@@ -16,8 +16,8 @@ def test_popup_creates_real_tasks_and_persists_copy(tmp_path,monkeypatch):
         p.products.setCurrentIndex(p.products.findData(product));settle(h)
         assert p.new_note_button.text()=='新建笔记'
         assert h.tabs.indexOf(h.plan_form)==-1
-        form=h.plan_form;form.sync();form.mode.setCurrentIndex(1);form.quantity.setValue(2)
-        assert form.findChildren(QComboBox)==[form.mode,form.material_mode]
+        form=h.plan_form;form.sync();form.quantity.setValue(2)
+        assert form.findChildren(QComboBox)==[form.material_mode]
         QTimer.singleShot(0,form.preview);p.new_note_button.click();settle(h)
         assert not form.isVisible() and h.navigation.current=='任务编排'
         assert len(p.service.list_drafts(track))==2 and form.result.text()=='已创建 2 篇笔记。'
@@ -72,7 +72,7 @@ def test_new_note_cancel_and_busy_guard(tmp_path,monkeypatch):
     w=MainWindow(Runtime(tmp_path/'data'));h=w.library;p=h.production
     try:
         track,_,product,_=seed(h,tmp_path);w.show();h.navigate('任务编排');form=h.plan_form
-        form.sync();form.mode.setCurrentIndex(1);form.quantity.setValue(3)
+        form.sync();form.quantity.setValue(3)
         QTimer.singleShot(0,form.reject);p.new_plan();settle(h)
         assert p.service.list_drafts(track)==[] and form.quantity.value()==3
         assert h.navigation.current=='任务编排'
@@ -94,17 +94,18 @@ def test_new_note_settings_shared_across_products_and_restart(tmp_path):
         track,_,product,_=seed(h,tmp_path)
         other=h.service.save_product(track,'other-settings',name='其他商品')
         p.reload();settle(h);p.products.setCurrentIndex(p.products.findData(product));settle(h)
-        f=h.plan_form;f.sync();f.mode.setCurrentIndex(1);f.target.setValue(12);f.quantity.setValue(2)
+        p.service.save_creation_preferences(track,dict(mode='spread',target=12,quantity=1,material_mode='same',topic_quantity=[3,6]))
+        f=h.plan_form;f.sync();f.quantity.setValue(2)
         f.material_mode.setCurrentIndex(1);f.topic_quantity.setValue((3,6))
         expected=p.service.creation_preferences(track)
-        assert expected==dict(mode='boost',target=12,quantity=2,material_mode='mixed',topic_quantity=[3,6])
+        assert expected==dict(mode='spread',target=12,quantity=2,material_mode='mixed',topic_quantity=[3,6])
         p.products.setCurrentIndex(p.products.findData(other));settle(h);f.sync()
-        assert f.mode.currentData()=='boost' and f.quantity.value()==2
-        assert f.target.value()==12 and f.material_mode.currentData()=='mixed'
+        assert f.quantity.value()==2
+        assert not hasattr(f,'mode') and not hasattr(f,'target') and f.material_mode.currentData()=='mixed'
         assert f.topic_quantity.value()==(3,6)
         f.quantity.setValue(7);f.topic_quantity.setValue((4,8))
         p.products.setCurrentIndex(p.products.findData(product));settle(h);f.sync()
-        assert f.quantity.value()==7 and f.target.value()==12 and f.topic_quantity.value()==(4,8)
+        assert f.quantity.value()==7 and f.topic_quantity.value()==(4,8)
         expected.update(quantity=7,topic_quantity=[4,8])
         QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc');APP.setFont(QFont('Microsoft YaHei',10))
         f.show();APP.processEvents();assert f.grab().save(str(tmp_path/'product-settings.png'))

@@ -61,11 +61,11 @@ class PublicationState:
         from .caopanshou_publication import validate_account, task_fields
         validate_account(account)
         from .publication_cooldown import require_available
-        require_available(c, account, self.clock())
         bound = c.execute('SELECT 1 FROM track_browser_bindings WHERE track_id=? AND sequence=?', (track,account['sequence'])).fetchone()
         if not account.get('simulation') and not bound:
             raise FillError('发布窗口不属于当前赛道，请重新连接。')
         assert_execution_allowed(c, key, account, plan_item_id)
+        require_available(c, self.clock(), plan_item_id=plan_item_id)
         if c.execute("SELECT 1 FROM browser_fill_attempts WHERE state='running'").fetchone():
             raise FillError('已有一篇正在执行，请等待结束。')
         snapshot = self._current(c, track, key)

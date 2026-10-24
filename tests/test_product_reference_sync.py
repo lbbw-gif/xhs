@@ -45,7 +45,7 @@ def test_legacy_migration_merges_once_and_does_not_resurrect_deleted_images(env)
     def legacy(c):
         c.execute('UPDATE products SET images=?,specs=? WHERE id=?',('[]','',product))
         c.execute('INSERT OR REPLACE INTO skill_preferences VALUES (?,?)',(product,json.dumps({'product_assets':images,'wearing_assets':images,'product_size':'3 cm','instructions':'保留场景'})))
-        c.execute('PRAGMA user_version=17')
+        (c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=17'))
     service.db.submit(legacy).result()
     import shutil,sqlite3
     from contextlib import closing

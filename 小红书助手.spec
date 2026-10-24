@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
 import sys
+import ssl
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
@@ -14,7 +15,11 @@ if os.name == 'nt':
         Path(sys.executable).parent, Path(sys._base_executable).parent,
     ]))
 
-a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage'), hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
+# This bundled Python runtime's SSLContext loads this companion PEM during
+# construction. Keep its trust policy intact in frozen applications as well.
+ssl_companion = Path(ssl.__file__).parent / 'codex-rejected-cas.pem'
+runtime_datas = [(str(ssl_companion), '.')] if ssl_companion.is_file() else []
+a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage') + runtime_datas, hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
              hookspath=[], hooksconfig={}, runtime_hooks=[],
              excludes=['xhs_assistant.vl_core', 'xhs_assistant.vl_publication', 'xhs_assistant.vl_simulation', 'DrissionRecord', 'DrissionGet', 'pytest', 'tkinter', 'playwright', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets'])
 pyz = PYZ(a.pure)

@@ -76,12 +76,11 @@ def test_reject_bad_results_without_erasing_received(env,kind):
     assert b['id'] in s.scan()['errors'];assert s.attempts(b['id'])==before
 
 
-@pytest.mark.parametrize('kind',['reorder','remove','replace','copy','product'])
+@pytest.mark.parametrize('kind',['remove','replace','copy','product'])
 def test_conflicts_preserve_candidate_and_current_images(env,kind):
     s,t,ds,tmp=env;b=s.prepare(t,ds[0],{});result(s,b);s.receive(b['id'])
     d=s.production.detail(t,ds[0]);slot=d['slots'][0]
-    if kind=='reorder':s.production.reorder(t,ds[0],d['draft']['revision'],[x['id'] for x in reversed(d['slots'])])
-    elif kind=='remove':s.production.set_active(t,ds[0],d['draft']['revision'],slot['id'],False)
+    if kind=='remove':s.production.set_active(t,ds[0],d['draft']['revision'],slot['id'],False)
     elif kind=='replace':s.production.import_images(t,ds[0],d['draft']['revision'],[ImageInput(str(tmp/'reference.png'))],[slot['id']])
     elif kind=='copy':s.db.submit(lambda c:c.execute('UPDATE copy_drafts SET revision=revision+1 WHERE draft_id=?',(ds[0],))).result()
     elif kind=='product':s.db.submit(lambda c:c.execute("UPDATE products SET name='新商品名' WHERE id=?",(b['product_id'],))).result()
@@ -162,7 +161,7 @@ def test_schema_13_upgrade_backup_preserves_drafts(tmp_path):
     runtime=Runtime(tmp_path/'data');lib=Library(runtime);track=lib.save_track('迁移前赛道');runtime.close()
     with sqlite3.connect(tmp_path/'data/xhs.sqlite3') as c:
         for table in ('skill_attempts','skill_batches','skill_preferences'):c.execute('DROP TABLE '+table)
-        c.execute('PRAGMA user_version=13')
+        (c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=13'))
     runtime=Runtime(tmp_path/'data')
     try:
         lib=Library(runtime);assert lib.query('SELECT id FROM tracks')[0]['id']==track

@@ -197,7 +197,7 @@ class PublicationPlansWidget(QWidget):
         context_row=QHBoxLayout();box.addLayout(context_row)
         self.context_label=label();self.context_label.setObjectName('sectionTitle');context_row.addWidget(self.context_label,1)
         self.saved_state=label('新建计划');context_row.addWidget(self.saved_state)
-        self.banner=label('选择成稿、设置窗口和间隔，检查并保存后，连接参与窗口并开始计划。')
+        self.banner=label('选择成稿、设置窗口和间隔，检查并保存后开始计划；软件会先自动核对本批所需窗口。')
         self.banner.setObjectName('muted');box.addWidget(self.banner)
         self.stages=PlanSteps();self.stages.layout().setSizeConstraint(QLayout.SetNoConstraint);box.addWidget(self.stages,1)
         self.setup=QWidget();preparation=QHBoxLayout(self.setup);preparation.setContentsMargins(0,8,0,0);preparation.setSpacing(20)
@@ -241,7 +241,7 @@ class PublicationPlansWidget(QWidget):
         self.window_filter=QComboBox();row.addWidget(self.window_filter);row.addStretch()
         self.setup_toggle=button('返回修改',self.toggle_setup,row)
         self.summary=label();self.summary.setObjectName('muted');review_box.addWidget(self.summary)
-        self.timing_hint=label('首篇在开始后轮到此窗时执行；后续从本窗上篇结束后计时，具体时刻受执行耗时和排队影响。')
+        self.timing_hint=label('间隔仅限本批同一窗口：首篇在手动开始后轮到此窗时执行，不等待上一批；后续从本窗上篇结束后计时，具体时刻受执行耗时和排队影响。')
         self.timing_hint.setObjectName('muted');review_box.addWidget(self.timing_hint)
         self.review_split=QSplitter(Qt.Horizontal);review_box.addWidget(self.review_split,1)
         self.window_cards=QWidget();self.cards_layout=QGridLayout(self.window_cards);self.cards_layout.setContentsMargins(0,0,12,0);self.cards_layout.setSpacing(8)
@@ -390,7 +390,7 @@ class PublicationPlansWidget(QWidget):
             self.settings_baseline=self.settings_signature();self.layout_dirty=False
             self.loading=False; self.fit_window_controls(); self.render_items()
             self.install_picker(); self.set_stage(1 if plan else 0)
-            self.status.setText(status_message or ('已读取计划；请先连接参与窗口，再开始或继续。' if plan and plan['state'] not in TERMINAL else '本批已结束，结果已保存。' if plan else '先选成稿，再勾选参与窗口并设置篇数。'))
+            self.status.setText(status_message or ('已读取计划；点击开始或继续后，会先自动核对本批所需窗口。' if plan and plan['state'] not in TERMINAL else '本批已结束，结果已保存。' if plan else '先选成稿，再勾选参与窗口并设置篇数。'))
             self.shrink_button.hide(); self.actions()
         self._run(work,finish)
 

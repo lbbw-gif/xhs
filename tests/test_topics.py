@@ -48,7 +48,7 @@ def test_schema11_migration_extracts_existing_topics_without_changing_notes(tmp_
     before=lib.query('SELECT * FROM note_versions')
     for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'):
         lib.db.submit(lambda c,t=table:c.execute('DROP TABLE '+t)).result()
-    lib.db.submit(lambda c:c.execute('PRAGMA user_version=11')).result();r.close()
+    lib.db.submit(lambda c:(c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=11'))).result();r.close()
     r=Runtime(tmp_path/'old');lib=Library(r)
     try:
         assert lib.query('SELECT * FROM note_versions')==before

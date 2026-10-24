@@ -59,6 +59,29 @@ def product_matches_request(product, request):
     except (KeyError,TypeError,ValueError):return False
 
 
+def batch_matches_media(batch, detail):
+    """Order-only revisions preserve slot identity, including revisions from old EXEs.
+
+    Keep the immutable request and the batch's adoption checkpoint unchanged.
+    Any missing revision or edit other than reorder still invalidates the batch.
+    """
+    if not batch or not detail:return False
+    draft=detail['draft'];request=json.loads(batch['request'])
+    if (draft['id']!=batch['draft_id'] or draft['track_id']!=batch['track_id']
+            or draft['product_id']!=batch['product_id']
+            or not product_matches_request(detail['product'],request)):return False
+    active=[s['id'] for s in detail['slots'] if s['active']]
+    targets=[t['slot_id'] for t in request['targets']]
+    if len(active)!=len(targets) or set(active)!=set(targets):return False
+    expected=batch['expected_revision'];current=draft['revision']
+    if current==expected:return True
+    if current<expected:return False
+    history=[r for r in detail['revisions'] if expected<r['revision']<=current]
+    return (len(history)==current-expected
+            and {r['revision'] for r in history}==set(range(expected+1,current+1))
+            and all(r['reason']=='调整图片顺序 / 首图' for r in history))
+
+
 class SkillJobs:
     def __init__(self, library):
         self.library = library
@@ -244,9 +267,7 @@ class SkillJobs:
         detail = self.production.detail(batch['track_id'], batch['draft_id'])
         request = json.loads(batch['request'])
         copy_revision = self.library.query('SELECT revision FROM copy_drafts WHERE draft_id=?', (batch['draft_id'],))[0]['revision']
-        if (detail['draft']['revision'] != batch['expected_revision'] or copy_revision != batch['copy_revision']
-                or not product_matches_request(detail['product'], request)
-                or [s['id'] for s in detail['slots'] if s['active']] != [t['slot_id'] for t in request['targets']]):
+        if not batch_matches_media(batch,detail) or copy_revision != batch['copy_revision']:
             raise ValueError('当前图文或商品已变化，旧任务包不能继续复制执行指令；请重新准备任务包。')
         text = '$xhs-app-image-assistant\n请处理单篇任务包：'+str(self.directory(batch)/'request.json')
         if request.get('workflow')=='reference_image_edit':
@@ -270,6 +291,9 @@ class SkillJobs:
             if any(pair not in candidates for pair in selected): raise ValueError('候选尚未接收')
             pending = [candidates[p] for p in selected if not candidates[p]['adopted_version']]
             if not pending: return []
+            detail=self.production.detail(batch['track_id'],batch['draft_id'])
+            if not batch_matches_media(batch,detail):
+                raise ValueError('当前图片或商品已变化，请重新准备任务包；仅调整顺序不影响采用。')
             staged = []
             for a in pending:
                 value = a['value']
@@ -286,17 +310,18 @@ class SkillJobs:
                 if c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(draft['id'],)).fetchone()[0] != batch['copy_revision']:
                     raise ValueError('笔记文案已变化，请重新打包核对')
                 active = rows(c,'SELECT * FROM image_slots WHERE draft_id=? AND active=1 ORDER BY position,rowid',(draft['id'],))
-                if [s['id'] for s in active] != [t['slot_id'] for t in request['targets']]: raise ValueError('图片位置或顺序已改变')
+                if len(active)!=len(request['targets']) or {s['id'] for s in active}!={t['slot_id'] for t in request['targets']}:
+                    raise ValueError('图片位置已增删，请重新准备任务包')
                 for a,asset in staged:
                     slot = self.production._slot(c,draft['id'],a['slot_id'])
-                    # Revision protects all intervening edits, including adopted/processed partial returns.
+                    # The current revision protects staging; only proven reorder history can bridge the batch checkpoint.
                     self.library.register(c,[asset]); version = uuid4().hex
                     c.execute('INSERT INTO image_versions VALUES (?,?,?,?,?)',(version,slot['id'],asset['id'],now(),'Skill AI 成品'))
                     c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?',(version,slot['id']))
                     c.execute('UPDATE skill_attempts SET adopted_version=? WHERE batch_id=? AND slot_id=? AND attempt=?',
                         (version,key,slot['id'],a['attempt']))
                 c.execute('UPDATE skill_batches SET expected_revision=? WHERE id=?',(draft['revision']+1,key))
-            self.production._edit(batch['track_id'],batch['draft_id'],batch['expected_revision'],'采用 Skill 成品',change)
+            self.production._edit(batch['track_id'],batch['draft_id'],detail['draft']['revision'],'采用 Skill 成品',change)
             return [a['slot_id'] for a in pending]
 
     def queue_processing(self, key, selected, settings):

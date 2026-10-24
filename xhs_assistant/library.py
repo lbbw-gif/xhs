@@ -182,6 +182,40 @@ class Library:
     def note_versions(self, note_id):
         return self.query('SELECT * FROM note_versions WHERE note_id=? ORDER BY rowid DESC',(note_id,))
 
+    def sampling_state(self, track, note_id):
+        from .field_sampling import state
+        def read(c):
+            if not c.execute('SELECT 1 FROM notes WHERE id=? AND track_id=?',(note_id,track)).fetchone():
+                raise ValueError('笔记不属于当前赛道。')
+            return state(c,note_id)
+        return self.db.submit(read).result()
+
+    def set_sampling_enabled(self, track, note_id, field, enabled):
+        from .field_sampling import state, FIELDS, LABELS
+        if field not in FIELDS or type(enabled) is not bool:raise ValueError('随机字段或状态无效。')
+        def write(c):
+            c.execute('BEGIN IMMEDIATE')
+            if not c.execute('SELECT 1 FROM notes WHERE id=? AND track_id=?',(note_id,track)).fetchone():
+                raise ValueError('笔记不属于当前赛道。')
+            current=state(c,note_id)[field]
+            if current['enabled']!=enabled:
+                c.execute('''INSERT INTO note_field_sampling VALUES (?,?,?,?)
+                    ON CONFLICT(note_id,field) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision''',
+                          (note_id,field,int(enabled),current['revision']+1))
+                c.execute('INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)',
+                          (now(),'资料管理',note_id,'信息','随机池管理',LABELS[field]+('已恢复随机。' if enabled else '已移出随机池，原文及已有任务保留。')))
+            return state(c,note_id)
+        with self.lock:return self.db.submit(write).result()
+
+    def sampling_references(self, track):
+        from .field_sampling import state
+        def read(c):
+            versions=rows(c,'''SELECT v.* FROM notes n JOIN note_versions v ON v.note_id=n.id
+                WHERE n.track_id=? AND v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id)
+                ORDER BY n.rowid DESC''',(track,))
+            return [dict(v,sampling=state(c,v['note_id'])) for v in versions]
+        return self.db.submit(read).result()
+
     def save_note(self, track, note_id, expected_version, title, body, topics, link):
         """Append an edited snapshot without changing imported versions or task sources."""
         def write(c):

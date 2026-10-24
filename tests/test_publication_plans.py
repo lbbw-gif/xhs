@@ -173,7 +173,7 @@ def test_schema16_upgrade_preserves_old_queue_records_and_conflicts(scene):
         for table in ('publication_execution_owner','publication_item_images','publication_draft_targets',
                       'publication_reservations','publication_plan_items','publication_plan_windows','publication_plans'):
             c.execute('DROP TABLE '+table)
-        c.execute('PRAGMA user_version=16')
+        (c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=16'))
     again=Runtime(root)
     try:
         fresh=Library(again)

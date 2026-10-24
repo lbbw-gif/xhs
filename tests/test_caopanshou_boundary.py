@@ -19,12 +19,12 @@ from xhs_assistant.caopanshou_core import EvidenceMissing
 
 def test_setting_default_and_old_config_is_not_read(tmp_path):
     (tmp_path/'vl-publish-settings.json').write_text('{invalid old config', encoding='utf-8')
-    assert load_config(tmp_path) == {'bind_product': True, 'after_publish_window': 'keep'}
+    assert load_config(tmp_path) == {'bind_product': True, 'after_publish_window': 'keep', 'browser_layout': 'tile'}
     save_config(tmp_path, {'bind_product': False})
-    assert load_config(tmp_path) == {'bind_product': False, 'after_publish_window': 'keep'}
+    assert load_config(tmp_path) == {'bind_product': False, 'after_publish_window': 'keep', 'browser_layout': 'tile'}
     with pytest.raises(ValueError):
         save_config(tmp_path, {'bind_product': 'false'})
-    assert load_config(tmp_path) == {'bind_product': False, 'after_publish_window': 'keep'}
+    assert load_config(tmp_path) == {'bind_product': False, 'after_publish_window': 'keep', 'browser_layout': 'tile'}
 
 
 def test_single_option_frozen_and_product_metadata_preserved(scene):

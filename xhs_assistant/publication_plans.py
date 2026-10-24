@@ -103,7 +103,7 @@ def _settle(c, plan_id, *, keep_running=False):
                 if not sync_plan(c, item['attempt_id']):
                     raw=c.execute('SELECT snapshot FROM browser_fill_attempts WHERE id=?',(item['attempt_id'],)).fetchone()
                     if raw:
-                        persist(c,item['attempt_id'],json.loads(raw[0])['account'],utcnow())
+                        persist(c,item['attempt_id'],utcnow())
             changed = True
     if keep_running and plan[0]=='running':
         if changed:c.execute('UPDATE publication_plans SET revision=revision+1,updated=? WHERE id=?',(now(),plan_id))

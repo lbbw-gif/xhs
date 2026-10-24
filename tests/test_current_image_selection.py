@@ -31,8 +31,9 @@ def test_selected_images_keep_old_batches_read_only_without_extra_selection(tmp_
         ui.service.keep_images(track,key,ui.detail['draft']['revision'],selected)
         ui.reload(key);settle(h);drain(panel)
         assert [slot['id'] for slot in ui.active_slots()]==selected
-        # An old package keeps its original targets available for read-only review.
-        assert [r['slot'] for r in panel.rows]==original
+        # The unified gallery follows current images; the old request stays immutable.
+        assert [r['slot'] for r in panel.rows]==selected
+        assert ui.removed.count()==6
         assert panel.batches.count()==1 and panel.batches.currentData()==old['id']
         assert '仅查看旧结果' in panel.batches.currentText() and not panel.batch_current(old)
         assert not panel.copy_button.isEnabled() and not panel.redo_button.isEnabled()
@@ -51,16 +52,18 @@ def test_selected_images_keep_old_batches_read_only_without_extra_selection(tmp_
         with pytest.raises(ValueError):ui.service.keep_images(track,key,revision,[])
         with pytest.raises(ValueError):ui.service.keep_images(track,key,revision,['other-task-slot'])
         assert ui.service.detail(track,key)['draft']['revision']==revision
-        # Reordering invalidates both normal and redo instructions.
+        # Reordering preserves the new package; the package with removed slots stays stale.
         ui.service.reorder(track,key,revision,selected[::-1])
-        with pytest.raises(ValueError,match='重新准备'):s.instruction(fresh['id'],[selected[0]],'重做')
+        assert selected[0] in s.instruction(fresh['id'],[selected[0]],'重做')
+        assert '$xhs-app-image-assistant' in s.instruction(fresh['id'])
         ui.reload(key);settle(h);drain(panel)
         assert [slot['id'] for slot in ui.active_slots()]==selected[::-1]
         assert panel.batches.currentData()==fresh['id']
-        assert [r['slot'] for r in panel.rows]==selected
-        assert '仅查看旧结果' in panel.batches.currentText() and not panel.batch_current(fresh)
-        assert not panel.copy_button.isEnabled() and not panel.redo_button.isEnabled()
-        assert '仅可查看' in panel.adoption_plan()[1]
+        assert [r['slot'] for r in panel.rows]==selected[::-1]
+        assert '仅查看旧结果' not in panel.batches.currentText() and panel.batch_current(fresh)
+        assert panel.copy_button.isEnabled() and panel.redo_button.isEnabled()
+        assert '未生成' in panel.adoption_plan()[1]
+        assert not panel.batch_current(old)
         assert [t['slot_id'] for t in json.loads(s.batch(fresh['id'])['request'])['targets']]==selected
         assert len([slot for slot in ui.detail['slots'] if not slot['active']])==6
         assert all(slot['path'].is_file() for slot in ui.detail['slots'])

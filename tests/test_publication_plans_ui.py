@@ -98,6 +98,26 @@ def test_service_error_preserves_unsaved_preview(ui):
     assert not host.service.query('SELECT * FROM publication_plans')
 
 
+def test_start_includes_connection_in_layout_tab_order_and_state(ui):
+    _,host,page,_,_=ui
+    runner=page.runner
+    from PySide6.QtWidgets import QHBoxLayout
+    row=next(layout for layout in page.execution.findChildren(QHBoxLayout) if layout.indexOf(page.save_button)>=0)
+    assert [row.itemAt(i).widget() for i in range(4)]==[
+        page.save_button,page.cancel_button,page.start_button,runner.pause_button]
+    assert not hasattr(runner,'connect_button')
+    assert page.cancel_button.nextInFocusChain() is page.start_button
+    assert page.start_button.nextInFocusChain() is runner.pause_button
+    assert not runner.accounts and runner.checked_context is None
+    generate(ui);page.save_button.click();settle(host)
+    assert page.start_button.isEnabled() and not runner.accounts
+    assert page.start_button.isEnabled() and page.start_button.text()=='开始计划'
+    page.plan['state']='paused';runner.controls()
+    assert page.start_button.isEnabled() and page.start_button.text()=='继续计划'
+    runner.reset();runner.controls()
+    assert page.start_button.isEnabled()
+
+
 def test_picker_filters_and_snapshot_preview(ui):
     _,host,page,_,keys=ui
     records=[*page.candidates,dict(draft_id='unavailable',title='待核实示例',eligible=False,in_queue=False,reason='结果待核实')]
@@ -120,7 +140,8 @@ def test_development_only_simulation_uses_formal_receipt(ui,scenario,expected):
     page.scenario.setCurrentIndex(page.scenario.findData(scenario));page.simulate_button.click();settle(host)
     item=next(i for i in page.items if i['draft_id']==key)
     assert item['state']==expected and page.plan['state']=='paused'
-    assert not page.setup.isEnabled() and not page.start_button.isEnabled()
+    assert not page.setup.isEnabled() and page.start_button.isEnabled()
+    assert not page.runner.accounts
     attempts=host.service.query('SELECT * FROM browser_fill_attempts')
     assert len(attempts)==1
     host.production.browser.connect_selected()

@@ -24,6 +24,17 @@ def button(text, callback, layout, primary=False):
 
 
 class ContentWorkspace:
+    def change_image(self,action):
+        ui=self.ui;gallery=ui.skill_workspace.card_grid.gallery
+        if not ui.flush_copy():return
+        ui.gallery.setCurrentRow(gallery.currentRow())
+        if action=='delete':
+            slot=ui.selected_slot()
+            if slot:ui.save_media(dict(ui.detail['draft']),'set_active',(slot['id'],False),
+                lambda:ui.saved.success('图片已从本篇移除，可通过“图片管理 → 恢复移除图片”恢复。'))
+        elif action=='cover':ui.move(first=True)
+        else:ui.move(-1 if action=='previous' else 1)
+
     def __init__(self, ui, outer, editor, header):
         self.ui = ui
         self.index = 0
@@ -92,22 +103,32 @@ class ContentWorkspace:
             text.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.copy_preview.setMinimumWidth(210); self.copy_preview.setMaximumWidth(320)
         ui.upper.addWidget(self.copy_preview); ui.upper.setSizes([740, 280])
-        # Image editing and cleaning share the same selected image and version controls.
+        # One visible comparison; the hidden legacy gallery owns persistent selection.
         self.images_page = QWidget(); iv = QVBoxLayout(self.images_page); iv.setContentsMargins(0, 0, 0, 0)
-        self.image_manager = QPushButton('图片管理 · 导入 / 排序 / 版本恢复')
-        self.image_manager.setCheckable(True); header.addWidget(self.image_manager)
-        self.image_manager.toggled.connect(lambda shown: ui.image_scroll.setVisible(shown and self.index == 1))
-        self.image_split = QSplitter(Qt.Horizontal); self.image_split.setChildrenCollapsible(False)
-        iv.addWidget(self.image_split)
-        ui.image_scroll.setMinimumWidth(360); self.image_split.addWidget(ui.image_scroll)
-        self.image_split.addWidget(ui.skill_workspace); ui.skill_workspace.show(); self.image_split.setSizes([620, 400])
+        ui.image_scroll.setParent(self.images_page); ui.image_scroll.hide()
+        self.image_tools = QWidget(); tools = QHBoxLayout(self.image_tools); tools.setContentsMargins(8,0,8,0)
+        tools.setSpacing(8)
+        self.random_images = button('随机图片', lambda: ui.resample('images'), tools)
+        self.random_images.setToolTip('仅当前笔记：随机取一整套参考图片，采用后同步文案步骤中的图片')
+        for i,widget in enumerate((ui.image_file_tools,ui.image_order_tools)):
+            if i:
+                divider=QFrame();divider.setFrameShape(QFrame.VLine);tools.addWidget(divider)
+            for caption in widget.findChildren(QLabel): caption.hide()
+            widget.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Preferred)
+            tools.addWidget(widget)
+        tools.addStretch()
+        hint=QLabel('右键图片可排序或删除 · 长按可拖动 · 第一张为封面')
+        hint.setObjectName('muted');hint.setWordWrap(True);tools.addWidget(hint)
+        iv.addWidget(self.image_tools)
+        iv.addWidget(ui.skill_workspace,1); ui.skill_workspace.show()
+        iv.addWidget(ui.saved)
         ui.workspaces.addWidget(self.images_page)
         self.clean_page = QWidget(); self.clean_layout = QVBoxLayout(self.clean_page)
         self.clean_layout.setContentsMargins(0, 0, 0, 0)
         self.clean_hint = label('调用本地 ImageMarkCleaner / CtrlRegen 处理当前成品；Skill 只负责清理明水印。')
         self.clean_layout.addWidget(self.clean_hint)
-        settings = QHBoxLayout(); self.clean_layout.addLayout(settings)
-        settings.addWidget(ui.processing.configure); settings.addStretch()
+        ui.processing.media.actions.insertWidget(0,ui.processing.configure)
+        self.clean_layout.addWidget(ui.processing.media)
         from .clean_cards_ui import CleanCards
         self.clean_cards = CleanCards(self);self.clean_layout.addWidget(self.clean_cards,1)
         self.clean_layout.addWidget(ui.processing)
@@ -168,8 +189,7 @@ class ContentWorkspace:
         if index == 1 and self.index != 1: ui.skill_workspace.restore_confirmed()
         self.index = index
         with QSignalBlocker(ui.workspace_switch): ui.workspace_switch.setCurrentIndex(index)
-        self.image_split.insertWidget(0, ui.image_scroll)
-        ui.image_scroll.setVisible(index == 1 and self.image_manager.isChecked())
+        ui.image_scroll.hide()
         ui.image_file_tools.setVisible(index == 1)
         ui.image_order_tools.setVisible(index == 1)
         ui.single_processing.setVisible(index == 2)
@@ -206,8 +226,8 @@ class ContentWorkspace:
             ui.workspaces.setCurrentIndex(self.index)
             self.primary.setVisible(True)
             self.history_button.setVisible(self.index == 0)
-            self.image_manager.setVisible(self.index == 1)
             ui.resample_button.setVisible(self.index == 0)
+            self.random_images.setEnabled(bool(detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked)
             counts = [int(bool(state.get(k))) for k, _ in STEPS]
             title = ui.copy.editors['title'].toPlainText() if detail else '请选择笔记'
             self.heading.setText(STEPS[self.index][1]+' / '+(title or '未填写标题'))
@@ -242,7 +262,7 @@ class ContentWorkspace:
             self.primary.setEnabled(enabled)
             if self.index == 2 and not state.get('clean'):
                 self.primary.setEnabled(enabled and bool(self.clean_cards.selected()))
-            self.clean_hint.setText(f"处理已采用成品 {state.get('made',0)} / {state.get('total',0)} 张 · 已去除暗水印 {state.get('processed',0)} 张。批量跳过同参数已完成图片；单张重做始终使用去暗水印前的 AI 成品。")
+            self.clean_hint.setText(f"已采用成品 {state.get('made',0)} / {state.get('total',0)} 张 · 本地处理完成 {state.get('processed',0)} 张。处理成功与官方检测分别记录；单张重做保留制作原图。")
             messages = ['标题、正文、话题 · 自动保存，确认后进入图片制作',
                 image_error or '默认采用各图当前展示的成品；只有不满意的图片才勾选“需要重做”',
                 f"已处理 {state.get('processed',0)} / {state.get('total',0)} 张 · 原图和成品版本保留",

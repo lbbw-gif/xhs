@@ -99,6 +99,9 @@ def test_no_capture_runtime_never_installs_screenshot_diagnostics(monkeypatch,tm
         folder=tmp_path,warning=Mock(),fill_test_scope=scope,job=j,fill_only=True,
         capture_failures=False)
     assert build.call_args.kwargs['diagnostics'] is None
+    from xhs_assistant.caopanshou_core.foreground import ForegroundController
+    foreground = build.call_args.kwargs['foreground']
+    assert isinstance(foreground, ForegroundController) and foreground.backend is None
     capture.assert_not_called()
 
 

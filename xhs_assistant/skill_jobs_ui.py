@@ -1,13 +1,13 @@
 """Skill workspace: independent polling, explicit file handoff, formal adoption."""
 import json
 from concurrent.futures import ThreadPoolExecutor
-from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QUrl, Signal, QSize
-from PySide6.QtGui import QDesktopServices, QPixmap, QIcon
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QUrl, Signal, QSize, QMimeData
+from PySide6.QtGui import QDesktopServices, QPixmap, QIcon, QDrag, QPainter, QColor, QPen
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QScrollArea, QCheckBox, QLineEdit, QPlainTextEdit, QDialog,
     QDialogButtonBox, QFileDialog, QApplication, QFormLayout, QSizePolicy, QStackedWidget, QListWidget, QListWidgetItem, QFrame,
     QStyledItemDelegate, QStyleOptionViewItem, QStyle)
-from .skill_jobs import SkillJobs, safe_path, product_matches_request
+from .skill_jobs import SkillJobs, safe_path, batch_matches_media
 
 
 STATES = {'prepared':'已准备／等待执行','running':'修图中','paused':'已暂停','awaiting_review':'等待确认'}
@@ -69,13 +69,131 @@ class ThumbnailTileDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class ThumbnailOrderList(QListWidget):
+    """Request a persisted reorder; never move the view ahead of the database."""
+    orderRequested = Signal(object, object, str)
+    MIME = 'application/x-xhs-current-image-order'
+    HOLD_MS = 350
+
+    def __init__(self):
+        super().__init__()
+        self.context = None; self.can_reorder = lambda: True
+        self._pressed = None; self._armed = False; self._drag_snapshot = None; self._insertion = None
+        self._hold = QTimer(self); self._hold.setSingleShot(True)
+        self._hold.timeout.connect(self._arm)
+        self._scroll = QTimer(self);self._scroll.setInterval(50);self._scroll.timeout.connect(self._scroll_edge)
+        self._hover_point=None
+        self.setDragEnabled(True); self.setAcceptDrops(True)
+        self.setDragDropMode(QListWidget.InternalMove); self.setDefaultDropAction(Qt.MoveAction)
+        self.setDropIndicatorShown(False);self.setAutoScroll(False)
+        self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.setToolTip('点击切换图片；按住缩略图约 0.35 秒后拖动排序，第一张为封面。右键可排序或删除图片。')
+
+    def slot_ids(self):
+        return [self.item(i).data(Qt.UserRole+1) for i in range(self.count())]
+
+    def _arm(self):
+        if self._pressed is not None and self.isEnabled() and self.can_reorder():
+            self._armed = True; self.viewport().setCursor(Qt.OpenHandCursor)
+
+    def _reset_press(self):
+        self._hold.stop(); self._pressed = None; self._armed = False
+        self.viewport().unsetCursor()
+
+    def mousePressEvent(self, event):
+        self._reset_press()
+        super().mousePressEvent(event)
+        if event.button()==Qt.LeftButton and self.itemAt(event.position().toPoint()) and self.can_reorder():
+            self._pressed = event.position().toPoint(); self._hold.start(self.HOLD_MS)
+
+    def mouseMoveEvent(self, event):
+        if self._pressed is not None and (event.position().toPoint()-self._pressed).manhattanLength()>=QApplication.startDragDistance():
+            if self._armed and event.buttons() & Qt.LeftButton:
+                self.startDrag(Qt.MoveAction)
+            else:
+                self._reset_press()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._reset_press(); super().mouseReleaseEvent(event)
+
+    def startDrag(self, supportedActions):
+        if not self.isEnabled() or not self._armed or not self.context or not self.can_reorder() or self.count()<2:return
+        item=self.currentItem()
+        if item is None:return
+        self._drag_snapshot=(self.context,tuple(self.slot_ids()),item.data(Qt.UserRole+1))
+        drag=QDrag(self);mime=QMimeData();mime.setData(self.MIME,b'1');drag.setMimeData(mime)
+        pix=item.icon().pixmap(QSize(62,70));drag.setPixmap(pix);drag.setHotSpot(pix.rect().center())
+        self.viewport().setCursor(Qt.ClosedHandCursor)
+        try:drag.exec(Qt.MoveAction)
+        finally:
+            self._scroll.stop()
+            self._drag_snapshot=None;self._insertion=None;self.viewport().update();self._reset_press()
+
+    def _accepts(self,event):
+        return bool(event.source() is self and event.mimeData().hasFormat(self.MIME)
+                    and self.isEnabled() and self.can_reorder() and self._drag_snapshot
+                    and self._drag_snapshot[:2]==(self.context,tuple(self.slot_ids())))
+
+    def insertion_at(self,point):
+        item=self.itemAt(point)
+        if item:
+            return self.row(item)+(point.y()>=self.visualItemRect(item).center().y())
+        return 0 if self.count() and point.y()<self.visualItemRect(self.item(0)).top() else self.count()
+
+    def dragEnterEvent(self,event):
+        if self._accepts(event):event.setDropAction(Qt.MoveAction);event.accept()
+        else:event.ignore()
+
+    def dragMoveEvent(self,event):
+        if not self._accepts(event):
+            self._scroll.stop()
+            self._insertion=None;self.viewport().update();event.ignore();return
+        self._hover_point=event.position().toPoint()
+        self._insertion=self.insertion_at(self._hover_point);self.viewport().update()
+        self._scroll.start()
+        event.setDropAction(Qt.MoveAction);event.accept()
+
+    def _scroll_edge(self):
+        if not self.isEnabled() or not self.can_reorder() or self._hover_point is None:
+            self._scroll.stop();return
+        y=self._hover_point.y();bar=self.verticalScrollBar()
+        step=-18 if y<28 else 18 if y>self.viewport().height()-28 else 0
+        if step:
+            bar.setValue(bar.value()+step)
+            self._insertion=self.insertion_at(self._hover_point);self.viewport().update()
+
+    def dragLeaveEvent(self,event):
+        self._scroll.stop()
+        self._insertion=None;self.viewport().update();super().dragLeaveEvent(event)
+
+    def dropEvent(self,event):
+        self._scroll.stop()
+        self._insertion=None;self.viewport().update()
+        if not self._accepts(event):event.ignore();return
+        insertion=self.insertion_at(event.position().toPoint())
+        context,original,moved=self._drag_snapshot;ordered=list(original);index=ordered.index(moved)
+        ordered.pop(index);ordered.insert(insertion-(index<insertion),moved)
+        event.setDropAction(Qt.MoveAction);event.accept()
+        if ordered!=list(original):self.orderRequested.emit(context,ordered,moved)
+
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        if self._insertion is None or not self.count():return
+        rect=self.visualItemRect(self.item(min(self._insertion,self.count()-1)))
+        y=rect.top() if self._insertion<self.count() else rect.bottom()
+        painter=QPainter(self.viewport());painter.setPen(QPen(QColor('#245dc1'),3))
+        painter.drawLine(4,y,self.viewport().width()-4,y);painter.end()
+
+
 class CardGrid(QWidget):
     """One comparison at a time; all version and redo controls stay alive."""
     def __init__(self):
         super().__init__(); self.cards = []
         layout=QHBoxLayout(self);layout.setContentsMargins(0,0,0,0)
         self.stack=QStackedWidget();layout.addWidget(self.stack,1)
-        self.gallery=QListWidget();self.gallery.setViewMode(QListWidget.ListMode)
+        self.gallery=ThumbnailOrderList();self.gallery.setViewMode(QListWidget.ListMode)
         self.gallery.setItemDelegate(ThumbnailTileDelegate(self.gallery))
         self.gallery.setIconSize(QSize(62,70));self.gallery.setGridSize(QSize(144,120))
         self.gallery.setWrapping(False);self.gallery.setFixedWidth(164)
@@ -197,6 +315,7 @@ class SkillWorkspace(QWidget):
         super().__init__(ui); self.ui=ui; self.detail=None; self.snapshot={}; self.rows=[]; self.signature=None
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='skill-receive'); self.future=None; self.closed=False
         self.source=None; self.last_error=''; self.restore_selection=True; self.redo_choices={}
+        self.result_views={}; self.restore_adopted=False
         layout=QVBoxLayout(self); layout.setContentsMargins(8,8,8,8)
         self.summary=QLabel('选择一篇笔记，准备独立修图任务包。'); self.summary.setWordWrap(True); self.summary.hide()
         top=QHBoxLayout(); layout.addLayout(top)
@@ -212,12 +331,9 @@ class SkillWorkspace(QWidget):
         self.batches.currentIndexChanged.connect(self.render)
         status_row=QHBoxLayout();layout.addLayout(status_row)
         self.status=QLabel(); self.status.setWordWrap(True); self.status.setTextFormat(Qt.PlainText); status_row.addWidget(self.status,1)
-        self.reference_toggle=QPushButton('本任务包参考（快照）');self.reference_toggle.setCheckable(True);status_row.addWidget(self.reference_toggle)
         self.edit_references_button=QPushButton('编辑商品参考、尺寸与要求');status_row.addWidget(self.edit_references_button)
         if manual_notes.ENABLED:self.edit_references_button.setText('编辑补充参考与要求')
         self.edit_references_button.clicked.connect(self.edit_references)
-        self.reference_panel=None
-        self.reference_toggle.toggled.connect(lambda shown:self.reference_panel.setVisible(shown) if self.reference_panel else None)
         self.scroll=QScrollArea(); self.scroll.setWidgetResizable(True); layout.addWidget(self.scroll,1)
         bottom=QHBoxLayout(); layout.addLayout(bottom)
         self.feedback=QLineEdit(); self.feedback.setPlaceholderText('选择需重做的图片，在此填写反馈'); self.feedback.setAccessibleName('重做反馈'); bottom.addWidget(self.feedback,1)
@@ -235,6 +351,7 @@ class SkillWorkspace(QWidget):
         if self.future:
             self.future.result(); self.future=None
         self.snapshot={}; self.signature=None
+        self.result_views.clear()
 
     def shutdown(self):
         if self.closed:return
@@ -270,7 +387,7 @@ class SkillWorkspace(QWidget):
         return versions
 
     def restore_confirmed(self):
-        self.restore_selection=True; self.signature=None; self.rows=[]; self.sync_batches()
+        self.restore_selection=True; self.restore_adopted=True; self.signature=None; self.rows=[]; self.sync_batches()
 
     def sync_batches(self):
         selected=self.batches.currentData(); draft=self.detail['draft']['id'] if self.detail else None
@@ -303,11 +420,9 @@ class SkillWorkspace(QWidget):
 
     def batch_current(self, batch):
         if not batch or not self.detail: return False
-        request=json.loads(batch['request']);copy=self.ui.copy
-        return (self.detail['draft']['revision']==batch['expected_revision']
-                and product_matches_request(self.detail['product'],request)
-                and copy.current and not copy.dirty and copy.current['revision']==batch['copy_revision']
-                and [s['id'] for s in self.detail['slots'] if s['active']]==[t['slot_id'] for t in request['targets']])
+        copy=self.ui.copy
+        return (batch_matches_media(batch,self.detail)
+                and copy.current and not copy.dirty and copy.current['revision']==batch['copy_revision'])
 
     def render(self, *_):
         key=self.batches.currentData(); self.copy_button.setEnabled(bool(key))
@@ -325,7 +440,13 @@ class SkillWorkspace(QWidget):
         related_jobs={a['processing_job']:self.snapshot.get('jobs',{}).get(a['processing_job']) for a in values if a['processing_job']}
         signature=(key,encode_view(values),encode_view(related_jobs),current,
                    tuple((s['id'],str(s['path'])) for s in self.detail['slots'] if s['active']) if self.detail else ())
+        if hasattr(self,'card_grid'):
+            self.card_grid.gallery.context=self.order_context()
         if signature==self.signature:return
+        if hasattr(self,'card_grid') and self.card_grid.gallery._drag_snapshot is not None:
+            # Polls/task switches can arrive inside QDrag's event loop. Keep its
+            # source alive until cancellation unwinds, then rebuild from saved data.
+            QDrag.cancel();QTimer.singleShot(50,self.render);return
         previous={r['slot']: (r['check'].isChecked(),r['combo'].currentData(),r['combo'].itemData(0)) for r in self.rows}
         if self.signature and self.signature[0]!=key:previous={}
         same_batch=bool(self.signature and self.signature[0]==key)
@@ -335,39 +456,30 @@ class SkillWorkspace(QWidget):
             if 0<=index<len(self.rows):selected_slot=self.rows[index]['slot']
         self.signature=signature; self.rows=[]
         scroll_position=self.scroll.verticalScrollBar().value()
-        reference_open=getattr(self, 'reference_toggle', None)
-        reference_open=bool(reference_open and reference_open.isChecked() and same_batch)
         content=QWidget(); box=QVBoxLayout(content); box.setContentsMargins(4,4,4,4)
         self.card_grid=CardGrid()
-        self.reference_toggle.setVisible(bool(b))
-        with QSignalBlocker(self.reference_toggle): self.reference_toggle.setChecked(reference_open)
-        self.reference_panel=None
+        self.card_grid.gallery.context=self.order_context()
+        self.card_grid.gallery.can_reorder=lambda:bool(self.ui.detail) and self.ui.host.future is None and not self.ui.copy.fill_locked and not self.ui.processing.running
+        self.card_grid.gallery.orderRequested.connect(self.ui.reorder_images)
+        from .image_context_menu import ImageContextMenu,production_context,editable
+        gallery=self.card_grid.gallery
+        self.image_menu=ImageContextMenu(gallery,
+            lambda:production_context(self.ui,gallery,self.ui.active_slots()) if self.card_grid.gallery is gallery else None,
+            lambda:editable(self.ui),lambda action:self.ui.content_flow.change_image(action),
+            lambda text:self.ui.saved.setText(text))
         if b or self.detail:
             request=json.loads(b['request']) if b else dict(references=[],instructions='',targets=[dict(slot_id=s['id'],position=i+1,path=str(s['path'])) for i,s in enumerate(s for s in self.detail['slots'] if s['active'])])
-            reference_panel=QWidget();reference_box=QVBoxLayout(reference_panel);reference_box.setContentsMargins(0,0,0,0)
-            self.reference_panel=reference_panel
-            box.addWidget(reference_panel);reference_panel.setVisible(reference_open)
-            info=QLabel('本任务包创建时的参考快照。修改或移除请点“编辑商品参考、尺寸与要求”，之后准备新包。\n尺寸：'+(request.get('product_size') or '按参考核对')+'\n要求：'+request['instructions']); info.setWordWrap(True); info.setTextFormat(Qt.PlainText); reference_box.addWidget(info)
-            from . import manual_notes
-            if manual_notes.ENABLED:info.setText('本任务包参考快照；修改要求后请准备新包。\n要求：'+request['instructions'])
-            from .library_ui import Gallery
-            from PySide6.QtWidgets import QListWidgetItem
-            from PySide6.QtGui import QIcon
-            from PySide6.QtCore import QSize
-            references=Gallery();references.setIconSize(QSize(56,56));references.setFixedHeight(104);references.setWrapping(False);reference_box.addWidget(references)
-            for ref in request['references']:
-                item=QListWidgetItem('商品参考' if ref['role']=='product' else '佩戴参考')
-                try:
-                    path=str(safe_path(self.service.directory(b),ref['path']))
-                    item.setIcon(QIcon(QPixmap(path)));item.setData(Qt.UserRole,path)
-                except Exception:item.setText('缺少参考')
-                references.addItem(item)
             box.addWidget(self.card_grid,1)
-            for target in request['targets']:
+            originals={t['slot_id']:t for t in request['targets']}
+            targets=[]
+            for i,slot in enumerate(self.ui.active_slots()):
+                target=dict(originals[slot['id']]) if current and slot['id'] in originals else dict(slot_id=slot['id'],path=str(slot['path']),live=True)
+                target['position']=i+1;targets.append(target)
+            for target in targets:
                 card=QFrame();card.setObjectName('skillImageCard')
                 card.setStyleSheet('QFrame#skillImageCard {background: white; border: 1px solid #dce5e1; border-radius: 10px;}')
                 self.card_grid.cards.append(card)
-                thumb=QListWidgetItem();self.card_grid.gallery.addItem(thumb)
+                thumb=QListWidgetItem();thumb.setData(Qt.UserRole+1,target['slot_id']);self.card_grid.gallery.addItem(thumb)
                 card_box=QVBoxLayout(card);card_box.setContentsMargins(10,10,10,10);card_box.setSpacing(6)
                 row={'slot':target['slot_id'], 'card':card, 'thumb':thumb, 'position':target['position']}; heading=QHBoxLayout();card_box.addLayout(heading)
                 heading.addWidget(QLabel('图 '+str(target['position'])+(' · 封面' if target['position']==1 else '')))
@@ -387,14 +499,24 @@ class SkillWorkspace(QWidget):
                     phase=(' · 去暗水印 '+{'succeeded':'完成','failed':'失败','interrupted':'中断','queued':'等待','running':'处理中'}.get(job.get('state'),job.get('state','')) if job else ' · 已采用，待处理' if a['adopted_version'] else '')
                     row['combo'].addItem(f"尝试 {a['attempt']} · {RESULTS[a['value']['status']]}"+phase,a['attempt'])
                 if not candidates:row['combo'].addItem('尚无结果',None)
+                view_key=(key,row['slot'])
+                cached=self.result_views.get(view_key,{})
                 old=previous.get(row['slot'])
+                chosen=old[1] if old else cached.get('choice')
+                usable=[a for a in candidates if self.usable_result(b,a)]
+                latest=max(usable,key=lambda a:a['attempt'],default=None)
+                latest_number=latest['attempt'] if latest else None
                 adopted=next((a for a in candidates if a['adopted_version'] and a['adopted_version']==confirmed.get(row['slot'])),None)
-                if old and old[1] is None and candidates:old=None
-                if not old and adopted:row['combo'].setCurrentIndex(row['combo'].findData(adopted['attempt']))
-                if old and row['combo'].findData(old[1])>=0:row['combo'].setCurrentIndex(row['combo'].findData(old[1]))
+                if chosen is None:chosen=adopted['attempt'] if adopted else latest_number
+                if self.restore_adopted and adopted and not cached.get('follow_new'):chosen=adopted['attempt']
+                # A fresh successful arrival wins once; unchanged polls preserve history browsing.
+                fresh=bool(latest and cached and latest_number>cached.get('latest',0))
+                if fresh:chosen=latest_number
+                index=row['combo'].findData(chosen)
+                if index>=0:row['combo'].setCurrentIndex(index)
+                self.result_views[view_key]={'choice':row['combo'].currentData(),'latest':max(latest_number or 0,cached.get('latest',0)),
+                                           'follow_new':fresh or bool(cached.get('follow_new') and chosen==latest_number)}
                 row['check'].setChecked(bool(b) and self.redo_choices.get((key,row['slot']),False))
-                if row['check'].isChecked() and candidates and (not old or candidates[0]['attempt'] != old[2]):
-                    row['combo'].setCurrentIndex(0)
                 row['check'].toggled.connect(lambda checked,k=key,slot=row['slot']:self.set_redo(k,slot,checked))
                 pictures=QHBoxLayout();card_box.addLayout(pictures,1)
                 row['before']=CardImage();row['after']=CardImage()
@@ -403,7 +525,7 @@ class SkillWorkspace(QWidget):
                 row['after'].setAlignment(Qt.AlignLeft|Qt.AlignVCenter)
                 for image in (row['before'],row['after']):
                     image.setStyleSheet('background:transparent;')
-                for caption,label in ((('任务包原图' if b else '当前笔记用图'),row['before']),('AI 成品',row['after'])):
+                for caption,label in ((('任务包原图' if b and not target.get('live') else '当前笔记用图'),row['before']),('AI 成品',row['after'])):
                     column=QVBoxLayout();pictures.addLayout(column,1)
                     caption_label=QLabel(caption)
                     caption_label.setAlignment(Qt.AlignRight if label is row['before'] else Qt.AlignLeft)
@@ -419,11 +541,14 @@ class SkillWorkspace(QWidget):
                 row['next_pending'].clicked.connect(self.next_pending)
                 overview_box.addWidget(row['next_pending']);overview_box.addStretch()
                 pictures.addWidget(overview)
-                try:row['before'].display(safe_path(self.service.directory(b),target['path']) if b else target['path'], '原图缺失')
+                try:row['before'].display(safe_path(self.service.directory(b),target['path']) if b and not target.get('live') else target['path'], '原图缺失')
                 except Exception:row['before'].display(placeholder='原图缺失')
                 actions=QHBoxLayout();card_box.addLayout(actions);actions.addWidget(row['combo'],1);actions.addWidget(enlarge)
                 row['issues']=QLabel();row['issues'].setTextFormat(Qt.PlainText);row['issues'].setWordWrap(True);card_box.addWidget(row['issues'])
-                def show(_,r=row,items=candidates,batch=b):
+                def show(_,r=row,items=candidates,batch=b,vkey=view_key):
+                    view=self.result_views.setdefault(vkey,{})
+                    view['choice']=r['combo'].currentData()
+                    if view['choice']!=view.get('latest'):view['follow_new']=False
                     a=next((a for a in items if a['attempt']==r['combo'].currentData()),None)
                     r['result_status']=a['value']['status'] if a else 'pending'
                     r['after'].display(placeholder='等待生成' if batch else '请按当前用图准备任务包');r['issues'].clear();r['issues'].hide()
@@ -439,10 +564,12 @@ class SkillWorkspace(QWidget):
                 row['combo'].currentIndexChanged.connect(show)
                 row['combo'].currentIndexChanged.connect(self.notify_flow)
                 show(0);self.rows.append(row)
+            if b:self.restore_adopted=False
         else:
             hint=QLabel('准备任务包后，在此逐张对照原图与 AI 成品。');hint.setWordWrap(True);box.addWidget(hint)
         self.card_grid.reflow()
         self.update_overview()
+        self.card_grid.gallery.currentRowChanged.connect(self.select_current_image)
         self.card_grid.gallery.setCurrentRow(next((i for i,r in enumerate(self.rows) if r['slot']==selected_slot),0) if self.rows else -1)
         if not self.rows: box.addStretch()
         old=self.scroll.takeWidget()
@@ -450,6 +577,36 @@ class SkillWorkspace(QWidget):
         self.scroll.setWidget(content)
         self.scroll.verticalScrollBar().setValue(scroll_position)
         self.notify_flow()
+
+    def usable_result(self,batch,attempt):
+        value=attempt['value']
+        if not batch or value['status']!='ready' or not value.get('output'):return False
+        try:
+            from .library import sha
+            path=safe_path(self.service.directory(batch),value['output'],True)
+            return sha(path)==value['sha256'] and not QPixmap(str(path)).isNull()
+        except (OSError,ValueError,KeyError):return False
+
+    def select_current_image(self,index):
+        if not 0<=index<len(self.rows):return
+        slot=self.rows[index]['slot']
+        for i in range(self.ui.gallery.count()):
+            if self.ui.gallery.item(i).data(Qt.UserRole+1)==slot:
+                self.ui.gallery.setCurrentRow(i);return
+
+    def order_context(self):
+        d=self.detail['draft'] if self.detail else None
+        return (d['track_id'],d['id'],d['revision']) if d else None
+
+    def select_slot(self,slot):
+        if not hasattr(self,'card_grid'):return
+        index=next((i for i,r in enumerate(self.rows) if r['slot']==slot),-1)
+        if index>=0 and self.card_grid.gallery.currentRow()!=index:
+            # During media refresh the two views may briefly have different orders.
+            # Reflect selection without feeding the stale row back into the source.
+            with QSignalBlocker(self.card_grid.gallery):
+                self.card_grid.gallery.setCurrentRow(index)
+            self.card_grid.select(index)
 
     def notify_flow(self, *_):
         if hasattr(self.ui, 'content_flow'): self.ui.content_flow.schedule_refresh()
@@ -524,6 +681,7 @@ class SkillWorkspace(QWidget):
 
     def compare(self, batch, target, attempt):
         from .production_ui import ImagePreview
+        if target.get('live'):batch=None
         if batch is None:
             dialog=QDialog(self);dialog.setWindowTitle('当前笔记用图');dialog.resize(800,700)
             box=QVBoxLayout(dialog);picture=ImagePreview();box.addWidget(picture);picture.display(target['path']);dialog.exec();return

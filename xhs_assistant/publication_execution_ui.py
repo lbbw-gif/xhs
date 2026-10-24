@@ -1,8 +1,7 @@
-"""Background bridge for explicit plan connection and execution."""
+"""Explicit start checks the selected windows before executing the saved plan."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from queue import SimpleQueue, Empty
-from threading import Event
 
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QPushButton, QMessageBox
@@ -16,10 +15,11 @@ class PlanExecution(QObject):
         super().__init__(page);self.page=page;self.future=None;self.scheduler=None
         self.accounts={};self.checked_context=None;self.events=SimpleQueue();self.mode=''
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='publication-plan')
-        self.connect_button=QPushButton('连接参与窗口');row.addWidget(self.connect_button)
+        page.setTabOrder(page.cancel_button,page.start_button)
         self.pause_button=QPushButton('暂停计划');row.addWidget(self.pause_button)
-        self.connect_button.clicked.connect(self.connect_windows);self.pause_button.clicked.connect(self.pause)
-        page.start_button.setText('开始计划');page.start_button.setToolTip('按当前分配逐篇填写、核对并实际发布。')
+        page.setTabOrder(page.start_button,self.pause_button)
+        self.pause_button.clicked.connect(self.pause)
+        page.start_button.setText('开始计划')
         page.start_button.clicked.connect(self.start)
         self.timer=QTimer(self);self.timer.setInterval(250);self.timer.timeout.connect(self.poll)
         self.last_refresh=0
@@ -35,13 +35,10 @@ class PlanExecution(QObject):
 
     def controls(self):
         p=self.page;available=bool(p.plan and p.plan['state'] in ('ready','paused') and not p.dirty and self.needed())
-        if p.plan and not p.plan['simulation']:
-            self.connect_button.setToolTip('核对本计划所选比特窗口。')
-            p.start_button.setToolTip('按当前分配逐篇填写、实际发布并保存结果。')
-        valid=self.checked_context==self.context() and self.needed()<=set(self.accounts)
-        self.connect_button.setEnabled(available and not self.running)
-        p.start_button.setEnabled(available and valid and not self.running)
-        p.start_button.setText('继续计划' if p.plan and p.plan['state']=='paused' else '开始计划')
+        p.start_button.setToolTip('确认后自动核对本批所需窗口；全部通过后，按当前分配逐篇填写、发布并保存结果。')
+        p.start_button.setEnabled(available and not self.running)
+        p.start_button.setText('正在核对窗口…' if self.running and self.mode=='connect' else
+                              '继续计划' if p.plan and p.plan['state']=='paused' else '开始计划')
         self.pause_button.setEnabled(self.running and self.mode=='execute' and self.scheduler is not None and not self.scheduler.wake.is_set())
         p.history.setEnabled(not self.running);p.refresh_button.setEnabled(not self.running)
         if self.running:p.cancel_button.setEnabled(self.mode=='execute' and self.scheduler is not None and not self.scheduler.end_requested)
@@ -54,15 +51,20 @@ class PlanExecution(QObject):
             self.page.status.setText('请等待当前操作结束。');return False
         self.mode=mode;self.future=self.pool.submit(work);self.timer.start();self.page.actions();return True
 
-    def connect_windows(self):
+    def start(self):
         p=self.page
-        if self.running or not p.plan or p.dirty or p.plan['state'] not in ('ready','paused'):return
+        if (self.running or p.host.future is not None or p.host.production.browser.running
+                or not p.plan or p.dirty or p.plan['state'] not in ('ready','paused') or not self.needed()):return
         context=self.context();sequences=sorted(self.needed());simulation=bool(p.plan['simulation'])
         if getattr(p.host.runtime,'publication_simulation',False) and not simulation:
             p.status.setText('隔离验收入口禁止连接真实计划窗口。');return
         if simulation and not getattr(p.host.runtime,'publication_simulation',False):
             p.status.setText('模拟计划只允许在隔离验收入口执行。');return
+        if QMessageBox.question(p,'开始发布计划',f"将先核对 {len(sequences)} 个窗口，通过后按计划{'模拟' if simulation else '实际'}发布 {sum(i['state']=='queued' for i in p.items)} 篇。暂停或结束会等待当前篇完成。继续？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+        if context!=self.context() or p.dirty:
+            p.status.setText('计划已变化，请检查并保存后重新开始。');return
         self.reset()
+        p.status.setText('正在核对本批所需窗口，全部通过后开始执行…')
         def work():
             accounts={};messages=[]
             for seq in sequences:
@@ -79,18 +81,19 @@ class PlanExecution(QObject):
             return context,accounts
         self.launch('connect',work)
 
-    def start(self):
+    def _execute_checked_plan(self):
+        """Continue the same explicit start; never skip the fresh window checks."""
         p=self.page
         if self.running or not p.plan or p.dirty or self.context()!=self.checked_context or not self.needed()<=set(self.accounts):return
         if p.plan['state'] not in ('ready','paused'):return
         simulated=bool(p.plan['simulation'])
         if not simulated and getattr(p.host.runtime,'publication_simulation',False):return
         if simulated and not getattr(p.host.runtime,'publication_simulation',False):return
-        if QMessageBox.question(p,'开始发布计划',f"将按计划{'模拟' if simulated else '实际'}发布 {sum(i['state']=='queued' for i in p.items)} 篇，使用 {len(self.needed())} 个窗口。暂停或结束会等待当前篇完成。继续？",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         lib=p.host.service;plan=deepcopy(p.plan);track=p.host.current_track()
         scenario=p.scenario.currentData() if simulated else None
         from .caopanshou_publication import CaopanshouBatch
-        batch = None if simulated else CaopanshouBatch(self.accounts,lib.root)
+        batch = None if simulated else CaopanshouBatch(self.accounts,lib.root,
+            layout_sequences=[w['sequence'] for w in plan['windows']])
         def factory(attempt):
             account=attempt['snapshot']['account']
             if simulated:
@@ -104,7 +107,10 @@ class PlanExecution(QObject):
                 scheduler.start(plan['revision']);scheduler.run()
             finally:
                 if batch:batch.close()
-        if not self.launch('execute',work):self.scheduler=None
+        if not self.launch('execute',work):
+            self.scheduler=None
+            return False
+        return True
 
     def pause(self):
         if self.scheduler and self.running:
@@ -127,17 +133,26 @@ class PlanExecution(QObject):
                 p.items=deepcopy(p.plan['items']);p.render_items();p.actions()
             except Exception:p.status.setText('执行状态读取失败，请暂停并查看日志。');self.pause()
         if not self.future.done():return
-        future=self.future;self.future=None;self.timer.stop()
+        future=self.future;mode=self.mode;self.future=None;self.timer.stop()
         final_message=None
         try:
             result=future.result()
-            if self.mode=='connect':
+            if mode=='connect':
                 context,accounts=result
-                if context==self.context():self.checked_context=context;self.accounts=accounts
+                if context!=self.context() or p.dirty:
+                    final_message='计划已变化，未开始执行。请检查并保存后重新开始。'
+                elif not self.needed()<=set(accounts):
+                    final_message='窗口核对未全部通过，未开始执行。请检查比特浏览器及窗口绑定后重新开始。\n'+p.status.text()
+                else:
+                    self.checked_context=context;self.accounts=accounts
+                    p.status.setText('窗口核对完成，正在开始计划…')
+                    if self._execute_checked_plan():return
+                    final_message='计划未开始，请检查计划状态及当前操作后重新开始。'
             else:final_message='本批已停止执行，结果已保存。\n'+p.status.text()
         except Exception as exc:final_message='计划未继续：'+str(exc)
-        if self.mode=='execute':
-            self.reset();p.refresh(selected=p.plan['id'],status_message=final_message)
+        self.reset()
+        if mode=='execute':
+            p.refresh(selected=p.plan['id'],status_message=final_message)
         if final_message:p.status.setText(final_message)
         self.scheduler=None;p.actions()
 

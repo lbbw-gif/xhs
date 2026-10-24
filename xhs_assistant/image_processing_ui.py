@@ -40,6 +40,12 @@ class ProcessingPanel(QWidget):
         self.message.setMaximumHeight(40)
         for button in self.findChildren(QPushButton): button.setMinimumHeight(28)
         self.jobs.setMinimumHeight(25)
+        from .media_services_ui import MediaServices
+        self.media = MediaServices(production)
+        check_before = QPushButton('检测处理前图片'); history.insertWidget(4,check_before)
+        check_before.clicked.connect(self.check_before)
+        check_version = QPushButton('检测所选图片版本');history.insertWidget(5,check_version)
+        check_version.clicked.connect(self.check_version)
         self.setMinimumHeight(44)
         self.timer = QTimer(self); self.timer.setInterval(400); self.timer.timeout.connect(self.poll)
 
@@ -225,8 +231,18 @@ class ProcessingPanel(QWidget):
         seed = QLineEdit('' if value['seed'] is None else str(value['seed'])); seed.setPlaceholderText('留空为随机')
         form.addRow('处理强度', intensity); form.addRow('步数', steps); form.addRow('随机种子', seed)
         hint = QLabel('强度越大，图片细节变化可能越明显。原图始终保留。'); hint.setWordWrap(True); layout.addWidget(hint)
+        media_fields = None
+        if not redo:
+            dialog.resize(700,650)
+            self.media.select_component(executable.text().strip())
+            media_fields = self.media.settings_fields(layout)
+            media_fields[3].clicked.connect(lambda:self.media.check_updates(manual=True,executable=executable.text().strip()))
+            executable.editingFinished.connect(lambda:self.media.select_component(executable.text().strip()))
+            dialog.finished.connect(lambda _:self.media.select_component(self.service.settings()['executable']))
         error = QLabel(); error.setWordWrap(True); layout.addWidget(error)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel); layout.addWidget(buttons)
+        buttons.button(QDialogButtonBox.Save).setText('保存')
+        buttons.button(QDialogButtonBox.Cancel).setText('取消')
         if redo: buttons.button(QDialogButtonBox.Save).setText('开始处理')
         buttons.rejected.connect(dialog.reject)
         def save():
@@ -234,7 +250,11 @@ class ProcessingPanel(QWidget):
                 from .image_processing import validate_settings
                 settings = validate_settings({'executable': executable.text().strip(), 'intensity': intensity.value(),
                     'steps': steps.value(), 'seed': int(seed.text()) if seed.text().strip() else None})
-                if not redo: self.service.save_settings(settings)
+                if not redo:
+                    enabled,key,limit,_,save_github = media_fields
+                    if not save_github(): return
+                    self.media.checks.settings.save({'enabled':enabled.isChecked(),'api_key':key.text(),'timeout':limit.value()})
+                    self.service.save_settings(settings)
                 dialog.accept()
                 if redo: self.submit(True, settings=settings)
             except Exception as exc: error.setText(str(exc))
@@ -297,4 +317,20 @@ class ProcessingPanel(QWidget):
         self.ui.host.busy(work, self.ui.update_media_record, lambda exc: self.message.setText(str(exc)), controls=self.ui.local_controls())
 
     def shutdown(self):
+        self.media.shutdown()
         self.timer.stop(); self.pool.shutdown(wait=True); self.engine.close()
+
+    def check_before(self):
+        slot = self.ui.selected_slot()
+        if not slot: return
+        try:
+            asset,version = self.service.original_input(slot)
+            self.media.detect(asset=asset,version=version)
+        except Exception as exc:
+            self.media.status.setText(str(exc))
+
+    def check_version(self):
+        key = self.ui.versions.currentData()
+        if not key: return
+        found = self.media.checks.library.query('SELECT asset_id FROM image_versions WHERE id=?',(key,))
+        if found: self.media.detect(asset=found[0]['asset_id'],version=key)

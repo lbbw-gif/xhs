@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 18
+VERSION = 20
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -58,6 +58,12 @@ def migrate(conn, path, version):
                 'CREATE INDEX versions_slot ON image_versions(slot_id)',
             ]:
                 conn.execute(sql)
+        if version < 19:
+            conn.execute('''CREATE TABLE note_field_sampling (
+                note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                field TEXT NOT NULL CHECK(field IN ('title','body')),
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                revision INTEGER NOT NULL CHECK(revision>0), PRIMARY KEY(note_id,field))''')
         if version < 4:
             conn.execute('''CREATE TABLE copy_drafts (draft_id TEXT PRIMARY KEY REFERENCES drafts(id),
                 revision INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, topics TEXT NOT NULL,
@@ -152,5 +158,8 @@ def migrate(conn, path, version):
                     (json.dumps(merged),product[1] or prefs.get('product_size',''),product_id))
                 prefs.pop('product_assets',None);prefs.pop('product_paths',None);prefs.pop('product_size',None)
                 conn.execute('UPDATE skill_preferences SET value=? WHERE product_id=?',(json.dumps(prefs,ensure_ascii=False),product_id))
+        if version < 20:
+            from .provenance import install
+            install(conn)
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

@@ -66,7 +66,7 @@ class Publication(PublicationState):
                 raise FillError('本地任务快照不一致，未执行。')
             if not c.execute("SELECT 1 FROM browser_fill_attempts WHERE id=? AND state='running' AND stage='准备检查'", (identity,)).fetchone():
                 return False
-            require_available(c, snapshot['account'], self.clock())
+            require_available(c, self.clock(), attempt_id=identity)
             return c.execute("UPDATE browser_fill_attempts SET stage='连接窗口' WHERE id=? AND state='running' AND stage='准备检查'", (identity,)).rowcount == 1
         try:
             claimed = self.db.submit(claim).result()
@@ -96,7 +96,7 @@ class Publication(PublicationState):
                         simulation=bool(snapshot['account'].get('simulation')))),now()))
                     self.log(c,key,'待核实','已持久化提交意图，尚未取得成功结果。')
                     from .publication_cooldown import persist
-                    persist(c, identity, snapshot['account'], self.clock())
+                    persist(c, identity, self.clock())
                 self.db.submit(intent).result()
                 state['intent'] = True
                 state['attempted'] = True
@@ -149,7 +149,7 @@ class Publication(PublicationState):
             c.execute('BEGIN IMMEDIATE')
             if not fill_only:
                 from .publication_cooldown import persist
-                persist(c, identity, snapshot['account'], self.clock())
+                persist(c, identity, self.clock())
             if final != 'filled':
                 if state['intent']:
                     changed = c.execute("UPDATE publication_records SET state=?,evidence=? WHERE id=? AND state='uncertain'", (final,encode(evidence),identity)).rowcount

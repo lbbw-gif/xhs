@@ -109,6 +109,9 @@ class MaterialDialog(QDialog):
         self.saving=True;self.setEnabled(False)
         def success(_):
             self.saving=False;self.setEnabled(True);self.accept()
+            if 'images' in candidate['values']:
+                self.ui.pending_slot = None
+                self.ui.gallery.setCurrentRow(-1)
             self.ui.show_task()
         def failed(exc):
             self.saving=False;self.setEnabled(True);self.adopt_button.setEnabled(False);self.hint.setText(str(exc))

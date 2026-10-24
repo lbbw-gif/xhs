@@ -20,7 +20,8 @@ class PublicationScheduler:
         self.batch=None
         if adapter_factory is None:
             from .caopanshou_publication import CaopanshouBatch
-            self.batch=CaopanshouBatch(self.accounts,library.root,offline_core_factory=offline_core_factory)
+            self.batch=CaopanshouBatch(self.accounts,library.root,offline_core_factory=offline_core_factory,
+                layout_sequences=[w['sequence'] for w in self.plans.get(track,plan_id)['windows']])
             self.adapter_factory=lambda attempt:self.batch.publisher(attempt['snapshot']['account'])
         else:
             if offline_core_factory is not None:raise ValueError('不可同时指定两种执行工厂')
@@ -82,9 +83,7 @@ class PublicationScheduler:
                 if not items:continue
                 pending=True
                 if w['held_reason']:continue
-                due=datetime.fromisoformat(w['next_due']) if w['next_due'] else self.clock()
-                delay=max((due-self.clock()).total_seconds(),
-                          remaining(c,self.accounts[w['sequence']],self.clock()))
+                delay=remaining(c,self.plan_id,w['sequence'],self.clock())
                 if delay>0:delays.append(delay);continue
                 try:self.plans._window(c,self.track,w['sequence'])
                 except ValueError as exc:

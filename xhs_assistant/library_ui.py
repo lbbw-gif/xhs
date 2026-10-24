@@ -24,6 +24,10 @@ class Gallery(QListWidget):
     def __init__(self):
         super().__init__()
         self.setViewMode(QListWidget.IconMode); self.setIconSize(QSize(120,120))
+        # IconMode defaults to free positioning, which never updates saved order.
+        # Galleries use explicit ordering controls; drag sorting has its own widget.
+        self.setMovement(QListWidget.Static)
+        self.setDragDropMode(QAbstractItemView.NoDragDrop)
         self.setResizeMode(QListWidget.Adjust); self.setSpacing(8)
         self.setMinimumHeight(160)
         self.itemDoubleClicked.connect(self.enlarge)
@@ -177,8 +181,20 @@ class LibraryWidget(QWidget):
         form=QFormLayout();ndv.addLayout(form,1)
         self.note_title=QLineEdit();self.note_text=QPlainTextEdit();self.note_topics=QPlainTextEdit();self.note_link=QLineEdit()
         self.note_topics.setMaximumHeight(90)
+        self.note_sampling={};self.sampling_buttons={};self.sampling_labels={}
         for label,field in [('标题',self.note_title),('正文',self.note_text),('标签',self.note_topics),('来源',self.note_link)]:
-            field.setReadOnly(True);field.setAccessibleName(label);form.addRow(label,field)
+            field.setReadOnly(True);field.setAccessibleName(label)
+            key={'标题':'title','正文':'body'}.get(label)
+            if key:
+                row=QWidget();line=QHBoxLayout(row);line.setContentsMargins(0,0,0,0);line.addWidget(field,1)
+                controls=QVBoxLayout();line.addLayout(controls)
+                hint=QLabel();hint.setTextFormat(Qt.PlainText);controls.addWidget(hint)
+                action=QPushButton('移出随机池');action.setAccessibleName(label+'随机资格')
+                action.setToolTip('仅影响本篇的后续随机；保留原文、历史版本和已有任务。')
+                action.clicked.connect(lambda checked=False,f=key:self.toggle_sampling(f))
+                controls.addWidget(action);controls.addStretch()
+                self.sampling_buttons[key]=action;self.sampling_labels[key]=hint;form.addRow(label,row)
+            else:form.addRow(label,field)
         self.note_warning=QLabel();self.note_warning.setWordWrap(True);self.note_warning.setTextFormat(Qt.PlainText);ndv.addWidget(self.note_warning)
         self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'对标笔记')
         from .production_ui import ProductionWidget
@@ -469,6 +485,9 @@ class LibraryWidget(QWidget):
         self.version.clear();self.note_text.clear();self.note_gallery.clear()
         self.note_title.clear();self.note_topics.clear();self.note_link.clear();self.note_warning.clear()
         self.edit_note_button.setEnabled(False);self.restore_note_button.setEnabled(False)
+        self.note_sampling={}
+        for field,control in self.sampling_buttons.items():
+            control.setEnabled(False);self.sampling_labels[field].clear()
 
     def check_notes(self, checked):
         for i in range(self.note_list.count()):
@@ -504,12 +523,12 @@ class LibraryWidget(QWidget):
         key=record['id'];generation=self.detail_generation
         def work():
             versions=self.service.note_versions(key)
-            return versions,[self.service.paths(v['images']) for v in versions]
+            return versions,[self.service.paths(v['images']) for v in versions],self.service.sampling_state(track,key)
         def finish(data):
             current=self.note_list.currentItem()
             if (generation!=self.detail_generation or track!=self.current_track()
                     or current is None or current.data(Qt.UserRole)['id']!=key):return
-            self.versions,self.version_paths=data;self.version.blockSignals(True);self.version.clear()
+            self.versions,self.version_paths,self.note_sampling=data;self.version.blockSignals(True);self.version.clear()
             for i,v in enumerate(self.versions):self.version.addItem(('最新版本' if i==0 else '历史版本')+' · '+v['created'][:19])
             self.version.blockSignals(False);self.show_version()
         self.busy(work,finish)
@@ -521,7 +540,21 @@ class LibraryWidget(QWidget):
         self.note_topics.setPlainText(v['topics']);self.note_link.setText(v['link'])
         self.note_warning.setText('需核对：'+'；'.join(warnings) if warnings else '')
         self.edit_note_button.setEnabled(i==0);self.restore_note_button.setEnabled(i>0)
+        for field,control in self.sampling_buttons.items():
+            enabled=self.note_sampling.get(field,{}).get('enabled',True)
+            control.setText('移出随机池' if enabled else '恢复随机');control.setEnabled(i==0)
+            self.sampling_labels[field].setText('参与随机' if enabled else '已移出随机池')
         self.note_gallery.set_images(self.version_paths[i])
+
+    def toggle_sampling(self,field):
+        if self.future is not None or self.version.currentIndex()!=0 or not self.versions:return
+        track=self.current_track();key=self.versions[0]['note_id']
+        enabled=not self.note_sampling[field]['enabled']
+        def done(value):
+            if track==self.current_track() and self.versions and self.versions[0]['note_id']==key:
+                self.note_sampling=value;self.show_version()
+            self.status.success(('标题' if field=='title' else '正文')+('已恢复随机。' if enabled else '已移出随机池，原文和已有任务保留。'))
+        self.busy(lambda:self.service.set_sampling_enabled(track,key,field,enabled),done,operation='更新随机资格')
 
     def reload_edited_note(self,key):
         self.notes=self.service.list_notes(self.current_track());self.render_lists()
@@ -702,6 +735,7 @@ class LibraryWidget(QWidget):
             self.production.processing.release_engine()
             self.production.skill_workspace.suspend()
             old=self.runtime;self.runtime=new;self.service=Library(new)
+            self.production.processing.media.switch_library(self.service)
             self.plan_workspace.context_changed()
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
             from .copywriting import Copywriting

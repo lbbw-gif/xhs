@@ -5,6 +5,7 @@ No scheduler, no task sleep, no whole-note retry, and no secondary webpage judge
 from threading import Lock
 
 from .readiness import EvidenceMissing
+from .foreground import WindowForegroundError
 
 
 class Stopped(Exception):
@@ -43,6 +44,8 @@ class PublishPipeline:
         def boundary():
             if not attempted and stop.is_set():
                 raise Stopped()
+            if not attempted and tab is not None and hasattr(self.lifecycle,'ensure_visible'):
+                self.lifecycle.ensure_visible()
         def phase(name):
             nonlocal stage
             boundary()
@@ -128,8 +131,11 @@ class PublishPipeline:
                 except Exception:
                     pass  # local success flag still survives callback failure
             category = ('post_publish' if success else 'uncertain' if attempted else
+                        'window_error' if isinstance(exc,WindowForegroundError) else
                         'evidence_missing' if isinstance(exc, EvidenceMissing) else 'unknown')
             # Don't copy raw transport/DOM exception text into business logs.
             return result('failed', error_type=category, exception_class=type(exc).__name__,
                           error='发布成功后的处理失败' if success else
-                                '发布结果待核实' if attempted else '提交前执行未完成')
+                                '发布结果待核实' if attempted else
+                                '指定窗口未能恢复到前台，请手动打开该窗口后重新开始。' if isinstance(exc,WindowForegroundError) else
+                                '提交前执行未完成')

@@ -8,6 +8,7 @@ from .library import rows, now
 from .copywriting import Copywriting
 from .sampling import choose_sources
 from .topics import Topics, clean_body, parse_topics
+from .field_sampling import allowed, tokens, validate_tokens, validate_field, validate_blank
 
 KINDS = {'same': ('title', 'body', 'images', 'topics'),
          'mixed': ('title', 'body', 'images', 'topics'),
@@ -47,7 +48,7 @@ class MaterialSampling:
                 raise
             if len(material_fields)==1:
                 f=material_fields[0]
-                eligible=[r for r in refs if (bool(json.loads(r['images'])) and all(Path(p).is_file() for p in r['paths']))] if f=='images' else [r for r in refs if (clean_body(r[f]) if f=='body' else r[f].strip())]
+                eligible=[r for r in refs if (bool(json.loads(r['images'])) and all(Path(p).is_file() for p in r['paths']))] if f=='images' else [r for r in refs if allowed(r,f) and (clean_body(r[f]) if f=='body' else r[f].strip())]
                 if len(eligible)==1:hints.append('当前只有一份有效来源，无法换取新的来源。')
             elif all(previous.get('sources',{}).get(f)==r['id'] for f,r in chosen.items()):
                 hints.append('暂无新的不同来源组合。')
@@ -56,6 +57,9 @@ class MaterialSampling:
             ref = chosen.get(f)
             values[f] = (json.loads(ref['images']) if f == 'images' else clean_body(ref[f]) if f == 'body' else ref[f]) if ref else ([] if f == 'images' else '')
             sources[f] = ref['id'] if ref else None
+            if ref and not allowed(ref,f):
+                values[f]='';sources[f]=None
+                hints.append(('标题' if f=='title' else '正文')+'已移出随机池，本次留空；采用后请补充或单独随机。')
         if 'topics' in fields:
             service = Topics(self.library)
             pool = [t for t in service.list(track) if t['enabled'] and (t['manual'] or t['source_count'])]
@@ -71,7 +75,7 @@ class MaterialSampling:
                 hints.append('话题库为空，保留当前话题。')
         if previous.get('values') and all(previous['values'].get(f) == v for f, v in values.items()):
             hints.append('本次候选与上次内容相同，没有抽到新组合。')
-        return dict(values=values, sources=sources, hints=hints, quantity=quantity, kind=kind)
+        return dict(values=values, sources=sources, hints=hints, quantity=quantity, kind=kind,sampling_tokens=tokens(chosen))
 
     def create(self, track, product, mode, target, quantity, material_mode='same', topic_quantity=None):
         if material_mode not in ('same', 'mixed'): raise ValueError('初始取材方式无效。')
@@ -85,7 +89,7 @@ class MaterialSampling:
                 values = candidate['values']; sources = candidate['sources']
                 entries.append(dict(source_version_id=sources['images'], images=values['images'],
                                     values={f: values[f] for f in ('title','body','topics')},
-                                    sources={f: sources[f] for f in ('title','body','topics')}))
+                                    sources={f: sources[f] for f in ('title','body','topics')},sampling_tokens=candidate['sampling_tokens']))
                 actual=len(parse_topics(values.get('topics','')))
                 hints.append(f'第 {index+1} 篇：{actual} 个话题（独立抽中 {candidate["quantity"]} 个）。')
                 hints.extend(h for h in candidate['hints'] if not h.startswith('本次抽取 '))
@@ -120,8 +124,14 @@ class MaterialSampling:
                 raise ValueError('候选已过期，文案或图片已变化，请重新取材。')
             if c.execute("SELECT 1 FROM browser_fill_attempts WHERE draft_id=? AND state='running'", (key,)).fetchone():
                 raise ValueError('当前笔记正在填写，暂不能采用。')
+            if 'images' in values and c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')", (key,)).fetchone():
+                raise ValueError('当前笔记正在处理图片，暂不能换图。')
+            validate_tokens(c,track,candidate.get('sampling_tokens',{}))
             for f, value in values.items():
                 source = sources[f]
+                if source is None and f in ('title','body') and candidate['kind']=='same':
+                    validate_blank(c,track,sources.get('images'),f,value)
+                    continue
                 if f == 'topics':
                     expected = Topics.validate(c, track, source)
                 else:
@@ -129,6 +139,7 @@ class MaterialSampling:
                         WHERE n.track_id=? AND v.id=? AND v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id)''', (track, source))
                     if not found: raise ValueError('参考来源已变化，请重新取材。')
                     ref = found[0]
+                    validate_field(c,ref,f)
                     expected = json.loads(ref['images']) if f == 'images' else clean_body(ref[f]) if f == 'body' else ref[f]
                     c.execute('INSERT OR IGNORE INTO draft_sources VALUES (?,?)', (key, source))
                 if expected != value: raise ValueError('候选与来源不匹配。')

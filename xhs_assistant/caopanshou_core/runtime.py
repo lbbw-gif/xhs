@@ -72,7 +72,7 @@ def resolve_window(sequence, *, fill_test_scope=None):
 
 
 def create_runtime(*, geometry=None, size=None, location=None, folder, warning,
-                   fill_test_scope=None, job=None, fill_only=False, capture_failures=True):
+                   fill_test_scope=None, job=None, fill_only=False, capture_failures=True, window_layouts=None):
     # Must precede Session creation, browser imports and OS/browser operations.
     if fill_test_scope is None:
         require_ready()
@@ -85,6 +85,15 @@ def create_runtime(*, geometry=None, size=None, location=None, folder, warning,
         if not isinstance(fill_test_scope,FillTestScope):
             raise ValueError('无效填写测试范围')
         fill_test_scope.validate(job,fill_only)
+    arrange_window = True
+    if window_layouts is not None:
+        from .desktop_layout import WindowLayoutPlan
+        if not isinstance(window_layouts, WindowLayoutPlan) or job.sequence not in window_layouts.sequences:
+            raise ValueError('窗口不属于本批排列范围')
+        arrange_window = window_layouts.mode == 'tile'
+        layout = window_layouts.get(job.sequence)
+        if layout is not None:
+            geometry, size, location = layout.geometry, layout.size, layout.location
     import random
     import time
     import numpy as np
@@ -95,7 +104,8 @@ def create_runtime(*, geometry=None, size=None, location=None, folder, warning,
     from .assembly import assemble
     from .diagnostics import FailureDiagnostics
     from .resources import RuntimeResources
-    if geometry is None:
+    from .foreground import ForegroundController
+    if geometry is None and arrange_window:
         from .desktop_layout import measure_layout
         layout=measure_layout()
         geometry,size,location=layout.geometry,layout.size,layout.location
@@ -105,7 +115,8 @@ def create_runtime(*, geometry=None, size=None, location=None, folder, warning,
     try:
         core = assemble(post=post, options_factory=existing_options,
             page_factory=resources.construct_page, actions_factory=ManualActions, keys=Keys,
-            geometry=geometry, size=size, location=location,
+            geometry=geometry, size=size, location=location, arrange_window=arrange_window,
+            foreground=ForegroundController(),
             sleep=time.sleep, randint=random.randint, uniform=np.random.uniform,
             choice=np.random.choice, warning=warning, simulated=False,
             diagnostics=FailureDiagnostics(folder) if capture_failures else None)

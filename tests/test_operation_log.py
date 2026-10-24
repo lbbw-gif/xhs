@@ -57,7 +57,7 @@ def test_v8_migration_and_interrupted_job_are_traceable(scene):
             c.execute('DROP TRIGGER '+name)
         c.execute('DROP TABLE track_browser_bindings')
         for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
-        c.execute('DROP TABLE operation_events');c.execute('PRAGMA user_version=8')
+        c.execute('DROP TABLE operation_events');(c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=8'))
     r=Runtime(root)
     try:
         rows=OperationLog(r.db).read(attempt['snapshot']['draft_id'],source='浏览器填写').result()

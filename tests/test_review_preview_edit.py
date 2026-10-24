@@ -1,3 +1,4 @@
+from image_menu_helpers import menu_action
 from pathlib import Path
 
 from PySide6.QtWidgets import QDialog, QPlainTextEdit, QPushButton, QLabel
@@ -54,19 +55,19 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         assert ui.tasks.count() == 1 and ui.copy.key == key
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '成稿已确认'
         preview.gallery.setCurrentRow(1)
-        preview.image_actions[2].click(); settle(h)
-        assert [s['id'] for s in ui.active_slots()] == ids[::-1], (flow.message.text(),preview.gallery.currentRow(),preview.image_actions[2].isEnabled(),ui.copy.fill_locked,ui.processing.running)
+        menu_action(preview.image_menu,'cover').trigger(); settle(h)
+        assert [s['id'] for s in ui.active_slots()] == ids[::-1], (flow.message.text(),preview.gallery.currentRow(),menu_action(preview.image_menu,'cover').isEnabled(),ui.copy.fill_locked,ui.processing.running)
         assert preview.gallery.currentRow() == 0 and not flow.state['review']
         assert ui.task_filter.currentData() == '制作中' and ui.copy.key == key
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '待核对成稿'
-        assert not preview.image_actions[0].isEnabled()
-        preview.image_actions[1].click(); settle(h)
+        assert not menu_action(preview.image_menu,'previous').isEnabled()
+        menu_action(preview.image_menu,'next').trigger(); settle(h)
         assert [s['id'] for s in ui.active_slots()] == ids
         assert preview.gallery.currentRow() == 1
-        preview.image_actions[0].click(); settle(h)
+        menu_action(preview.image_menu,'previous').trigger(); settle(h)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1]
         paths = [Path(s['path']) for s in ui.active_slots()]
-        preview.image_actions[3].click(); settle(h)
+        menu_action(preview.image_menu,'delete').trigger(); settle(h)
         assert len(ui.active_slots()) == 1 and all(p.is_file() for p in paths)
         assert not next(s for s in ui.detail['slots'] if s['id'] == ids[1])['active']
         assert flow.index == 3

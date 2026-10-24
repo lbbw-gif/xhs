@@ -44,7 +44,7 @@ class OfflineHarness:
         self._socket_connect, self._resolve, self._webpage = connect, resolve, webpage
 
     @contextmanager
-    def owned_drission(self, directory):
+    def owned_drission(self, directory, *, headed=False):
         """Attach only to the newly created profile's live DevTools endpoint.
 
         Network gate remains closed for every other address, including Bit API.
@@ -52,7 +52,7 @@ class OfflineHarness:
         """
         import pytest
         from xhs_assistant.caopanshou_core.existing_instance import existing_options
-        with self.owned_cdp(directory) as owned:
+        with self.owned_cdp(directory,headed=headed) as owned:
             endpoint = urlsplit(owned.endpoint)
             address = ('127.0.0.1', endpoint.port)
             prior_connect, prior_resolve = socket.socket.connect, socket.getaddrinfo
@@ -89,7 +89,7 @@ class OfflineHarness:
         return self._launch(*args, **kwargs)
 
     @contextmanager
-    def owned_cdp(self, directory):
+    def owned_cdp(self, directory, *, headed=False):
         from playwright.sync_api import sync_playwright
         # Never accept an existing profile or caller-supplied CDP address.
         profile = Path(directory).resolve() / 'owned-cdp-profile'
@@ -98,7 +98,8 @@ class OfflineHarness:
         with socket.socket() as proxy_guard, sync_playwright() as pw:
             proxy_guard.bind(('127.0.0.1', 0))
             owner = self._persistent(pw.chromium, str(profile), executable_path=str(executable),
-                headless=True, offline=True, service_workers='block', accept_downloads=False,
+                headless=not headed, viewport=None if headed else {'width':1280,'height':720},
+                offline=True, service_workers='block', accept_downloads=False,
                 proxy={'server': f'http://127.0.0.1:{proxy_guard.getsockname()[1]}'},
                 args=offline_args() + ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', '--force-device-scale-factor=1'])
             active = [True]

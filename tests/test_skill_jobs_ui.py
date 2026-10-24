@@ -54,7 +54,8 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         assert panel.adopt_button.isHidden()
         assert ui.content_flow.primary.isVisible()
         assert ui.resample_button.isHidden()
-        assert ui.image_file_tools.isVisible() == ui.content_flow.image_manager.isChecked()
+        assert ui.image_file_tools.isVisible() and ui.image_order_tools.isVisible()
+        assert ui.image_scroll.isHidden() and not hasattr(ui.content_flow,'image_manager')
         assert all(ui.tasks.item(i).data(Qt.UserRole).get('skill_status') for i in range(ui.tasks.count()))
         def preview_dialog(dialog):
             from xhs_assistant.production_ui import ImagePreview
@@ -144,13 +145,13 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         from xhs_assistant.review import Review
         assert Review(host.service).preview(track,key)['errors']
         assert cards.rows[0]['status'].text()=='此版本尚未去暗水印'
-        assert all(r['status'].text()=='此版本已去暗水印' for r in cards.rows[1:])
+        assert all(r['status'].text()=='本地处理完成' for r in cards.rows[1:])
         current=service.production.detail(track,key);processor=ImageProcessing(host.service)
         jobs=processor.submit_adopted(track,key,current['draft']['revision'],[target],settings)['jobs']
         processor.run(jobs,settings,runner=success_runner)
         ui.update_media_record(service.production.detail(track,key));ui.content_flow.refresh()
         assert cards.notice.isHidden()
-        assert all(r['status'].text()=='此版本已去暗水印' for r in cards.rows)
+        assert all(r['status'].text()=='本地处理完成' for r in cards.rows)
         ui.content_flow.switch(3);assert ui.content_flow.index==3
 
     finally:settle(host);window.close();host.close_service()

@@ -254,7 +254,7 @@ def test_browser_binding_schema_upgrade_and_backup_restore(tmp_path):
     lib.db.submit(lambda c:c.execute('DROP TABLE track_browser_bindings')).result()
     for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'):
         lib.db.submit(lambda c,t=table:c.execute('DROP TABLE '+t)).result()
-    lib.db.submit(lambda c:c.execute('PRAGMA user_version=9')).result()
+    lib.db.submit(lambda c:(c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=9'))).result()
     runtime.close()
     runtime=Runtime(tmp_path/'old');lib=Library(runtime)
     try:

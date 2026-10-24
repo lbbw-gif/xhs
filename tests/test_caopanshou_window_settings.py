@@ -12,7 +12,7 @@ def test_existing_settings_keep_window_and_new_selection_survives_binding_save(t
     assert load_config(tmp_path)['after_publish_window'] == 'keep'
     save_config(tmp_path, {'bind_product': True, 'after_publish_window': 'minimize'})
     save_config(tmp_path, {'bind_product': False})
-    assert load_config(tmp_path) == {'bind_product': False, 'after_publish_window': 'minimize'}
+    assert load_config(tmp_path) == {'bind_product': False, 'after_publish_window': 'minimize', 'browser_layout': 'tile'}
     # Window preference does not invalidate already frozen content/product snapshots.
     assert freeze_options(tmp_path, {}) == {'bind_product': False}
     with pytest.raises(ValueError):

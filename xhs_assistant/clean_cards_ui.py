@@ -44,30 +44,36 @@ class CleanCards(QWidget):
                         asset,version=ui.processing.service.original_input(s)
                         original=ui.host.service.paths([asset])[0]
                         cleaned=version!=s['adopted_version_id']
-                        status.setText('此版本已去暗水印' if cleaned else '此版本尚未去暗水印')
+                        status.setText('本地处理完成' if cleaned else '此版本尚未去暗水印')
                         if version!=s['adopted_version_id']:picture.set_comparison(original,s['path'])
                         else:picture.display(s['path'])
                     except Exception as exc:status.setText(str(exc));check.setEnabled(False);check.setChecked(False)
                 else:picture.display();picture.setText('先在图片制作中采用成品')
                 actions=QHBoxLayout();layout.addLayout(actions)
+                detection=QLabel();detection.setWordWrap(True);detection.setTextFormat(Qt.PlainText);layout.insertWidget(2,detection)
+                verify=QPushButton('检测此图');actions.addWidget(verify)
+                verify.clicked.connect(lambda _,n=i:self.verify(n))
                 redo=QPushButton('单张重做');actions.addWidget(redo);redo.setEnabled(original is not None)
                 history=QPushButton('版本');actions.addWidget(history);history.clicked.connect(lambda _,n=i:self.history(n))
-                row={'slot':s,'check':check,'card':card,'picture':picture,'original':original,'redo':redo,'status':status,'cleaned':cleaned,'base_status':status.text()}
+                row={'slot':s,'check':check,'card':card,'picture':picture,'original':original,'redo':redo,'status':status,'cleaned':cleaned,'base_status':status.text(),'detection':detection}
                 redo.clicked.connect(lambda _,n=i:self.redo(n));check.toggled.connect(self.changed);self.rows.append(row)
             self.columns=0;self.reflow();self.changed()
         if ui.detail:
             from .image_processing_ui import LABELS
             d=ui.detail['draft'];jobs=ui.processing.service.jobs(d['track_id'],d['id'])
+            ui.processing.media.refresh_records()
             pending=[]
             for number,r in enumerate(self.rows,1):
                 slot=r['slot'];r['status'].setText(r['base_status'])
+                r['detection'].setText(ui.processing.media.text_for(slot))
+                r['detection'].setToolTip(ui.processing.media.details_for(slot))
                 needs_clean=r['original'] is not None and not r['cleaned']
                 r['status'].setStyleSheet('color:#8a5100; font-weight:600;' if needs_clean else '')
                 r['card'].setStyleSheet('QFrame#flowCard {border:2px solid #d8a64b; background:white; border-radius:10px;}' if needs_clean else '')
                 if needs_clean:pending.append(str(number))
                 job=next((j for j in jobs if j['slot_id']==slot['id'] and (j['input_version']==slot['adopted_version_id'] or j['output_version']==slot['adopted_version_id'])),None)
                 if job and job['state']!='succeeded':
-                    r['status'].setText(('此版本尚未去暗水印 · ' if needs_clean else '此版本已去暗水印 · 重做')+LABELS[job['state']])
+                    r['status'].setText(('此版本尚未去暗水印 · ' if needs_clean else '本地处理完成 · 重做')+LABELS[job['state']])
                     r['status'].setToolTip(job['message'])
             self.notice.setText('图 '+ '、'.join(pending)+'：当前版本尚未去暗水印。重新生成后需再次处理，请勾选并点击“处理选中图片”。' if pending else '')
             self.notice.setVisible(bool(pending))
@@ -90,3 +96,6 @@ class CleanCards(QWidget):
         ui=self.flow.ui;ui.gallery.setCurrentRow(index);ui.processing.sync_selection();ui.version_dialog.exec()
     def redo(self,index):
         ui=self.flow.ui;ui.gallery.setCurrentRow(index);ui.processing.sync_selection();ui.processing.settings_dialog(redo=True)
+    def verify(self,index):
+        ui=self.flow.ui;ui.gallery.setCurrentRow(index)
+        ui.processing.media.detect()

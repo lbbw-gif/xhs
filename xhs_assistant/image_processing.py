@@ -278,6 +278,13 @@ class ImageProcessing:
                     (version, message+('；'+'；'.join(warnings) if warnings else ''), now(), key))
             self.db.submit(save).result()
 
+        # A verification error must never turn a saved processing success into a failure.
+        try:
+            from .provenance import Provenance
+            Provenance(self.library).automatic(key)
+        except Exception as exc:
+            self.library.runtime.logger.error('处理结果已保存；自动检测未排队（%s），请手动补检测。',type(exc).__name__)
+
     def adopt(self, track, draft, revision, job_id):
         # Compatibility for an explicit repeat on a result already in use: no new revision.
         detail = self.production.detail(track, draft)

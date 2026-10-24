@@ -11,18 +11,38 @@ SCALE_PATTERN = r'--force-device-scale-factor=(\d+.?\d*) '
 
 
 class WindowLifecycle:
-    def __init__(self, *, lookup, connect, geometry, size, location, warning):
+    def __init__(self, *, lookup, connect, geometry, size, location, warning, arrange_window=True, foreground=None):
         self.lookup, self.connect = lookup, connect
         self.geometry, self.size, self.location = geometry, size, location
         self.warning = warning
+        self.arrange_window = arrange_window
+        self.foreground=foreground;self._page=None
+
+    def ensure_visible(self):
+        if self.foreground is not None and self._page is not None:
+            from .foreground import WindowForegroundError
+            try:
+                self._page.set.activate()
+                self.foreground(self._page)
+            except WindowForegroundError:
+                raise
+            except Exception as exc:
+                raise WindowForegroundError('指定窗口未能恢复到前台') from exc
 
     def acquire(self, job):
         # Host selection adaptation: revalidate both parts of the frozen target
         # for EVERY article, including same-window reuse. No implicit selection.
         if self.lookup(job.sequence) != job.profile_id:
             raise ValueError('窗口编号对应的环境 ID 已变化')
-        page = self.connect(job.profile_id,
-                            [f'--force-device-scale-factor={self.geometry.target_ratio}'])
+        arguments = [f'--force-device-scale-factor={self.geometry.target_ratio}'] if self.arrange_window else []
+        page = self.connect(job.profile_id, arguments)
+        self._page=page
+        self.ensure_visible()
+        if not self.arrange_window:
+            # No scaling calculation is needed when leaving window geometry
+            # alone. Avoid opening even a temporary version tab in this mode.
+            page.set.activate()
+            return page.tab
         try:
             ratio = self._ratio(page)
             page.ratio = ratio
@@ -36,6 +56,7 @@ class WindowLifecycle:
             # setup_browser [94,740) catches Exception, then activates outside.
             self.warning('window_geometry_warning')
         page.set.activate()
+        self.ensure_visible()
         return page.tab
 
     def _ratio(self, page):

@@ -68,7 +68,7 @@ def test_plan_preview_import_single_replace_versions_and_switch(tmp_path, monkey
     try:
         track, other, product, photos = seed(w, tmp_path)
         window.show(); w.tabs.setCurrentWidget(ui)
-        form=w.plan_form;form.sync();form.mode.setCurrentIndex(1);form.quantity.setValue(2)
+        form=w.plan_form;form.sync();form.quantity.setValue(2)
         form.preview();settle(w)
         assert ui.tasks.count() == 2 and ui.gallery.count() == 2
         assert '未知' in ui.summary.text() and '商品 ID：00001' in ui.info.text()

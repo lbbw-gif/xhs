@@ -1,6 +1,7 @@
 """Text revisions, immutable request inputs and explicit adoption of AI candidates."""
 import json
 import random
+import time
 from uuid import uuid4
 
 from .library import encode, now, rows
@@ -18,9 +19,12 @@ def seed_copy(c, key):
     if c.execute('SELECT 1 FROM copy_drafts WHERE draft_id=?', (key,)).fetchone(): return
     source = rows(c, '''SELECT v.* FROM drafts d JOIN note_versions v ON v.id=d.source_version_id WHERE d.id=?''', (key,))
     source = source[0] if source else {}
+    from .field_sampling import state
+    eligibility=state(c,source['note_id']) if source else {}
+    values={f:source.get(f,'') if eligibility.get(f,{}).get('enabled',True) else '' for f in FIELDS}
+    sources={f:source.get('id') if eligibility.get(f,{}).get('enabled',True) else None for f in FIELDS}
     c.execute('INSERT INTO copy_drafts VALUES (?,?,?,?,?,?,?)',
-              (key, 1, source.get('title', ''), source.get('body', ''), source.get('topics', ''),
-               encode({f: source.get('id') for f in FIELDS}), now()))
+              (key, 1, *(values[f] for f in FIELDS), encode(sources), now()))
     snapshot(c, key, '初始参考文案')
 
 
@@ -34,6 +38,7 @@ class Copywriting:
     def __init__(self, library):
         self.library = library
         self.db = library.db
+        self.job_progress = {}
 
     @staticmethod
     def require(c, track, key):
@@ -91,12 +96,16 @@ class Copywriting:
     def random_preview(self, track, fields, previous=None):
         if not fields or len(set(fields)) != len(fields) or any(f not in FIELDS for f in fields):
             raise ValueError('请先勾选要随机的标题、正文或话题。')
-        versions = [self.library.note_versions(n['id'])[0] for n in self.library.list_notes(track)]
-        eligible = [v for v in versions if all(v[f].strip() for f in fields)]
+        from .field_sampling import allowed, tokens
+        versions = self.library.sampling_references(track)
+        eligible = [v for v in versions if all((allowed(v,f) and v[f].strip()) if len(fields)==1
+                    else (not allowed(v,f) or v[f].strip()) for f in fields)]
         if not eligible: raise ValueError('当前赛道没有包含所选内容的参考笔记，现有文案保持不变。')
         alternatives = [v for v in eligible if v['id'] != previous]
         chosen = random.choice(alternatives or eligible)
-        return {'values': {f: chosen[f] for f in fields}, 'sources': {f: chosen['id'] for f in fields},
+        return {'values': {f: chosen[f] if allowed(chosen,f) else '' for f in fields},
+                'sources': {f: chosen['id'] if allowed(chosen,f) else None for f in fields},
+                'same_source_version':chosen['id'], 'sampling_tokens':tokens({f:chosen for f in fields}),
                 'only_one': len(eligible) == 1}
 
     def adopt_reference(self, track, key, revision, preview):
@@ -107,11 +116,17 @@ class Copywriting:
             row = self.require(c, track, key)
             if row['revision'] != revision: raise ValueError('预览期间草稿已变化，请重新预览。')
             merged_sources = json.loads(row['sources'])
+            from .field_sampling import validate_tokens,validate_field,validate_blank
+            validate_tokens(c,track,preview.get('sampling_tokens',{}))
             for f in values:
                 if f == 'topics' and isinstance(sources[f], dict):
                     from .topics import Topics
                     if Topics.validate(c,track,sources[f]) != values[f]: raise ValueError('话题候选内容不匹配。')
                     merged_sources[f] = sources[f]
+                    continue
+                if sources[f] is None and not preview.get('independent'):
+                    validate_blank(c,track,preview.get('same_source_version'),f,values[f])
+                    merged_sources[f]=None
                     continue
                 source = rows(c, '''SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id
                     WHERE v.id=? AND n.track_id=?''', (sources[f], track))
@@ -119,6 +134,10 @@ class Copywriting:
                 expected = clean_body(source[0][f]) if source and f=='body' and preview.get('independent') else source[0][f] if source else None
                 if not source or expected != values[f] or not values[f].strip():
                     raise ValueError('参考文案来源不匹配或内容为空。')
+                validate_field(c,source[0],f)
+                if c.execute('SELECT id FROM note_versions WHERE note_id=? ORDER BY rowid DESC LIMIT 1',
+                             (source[0]['note_id'],)).fetchone()[0]!=sources[f]:
+                    raise ValueError('参考来源已变化，请重新取材。')
                 c.execute('INSERT OR IGNORE INTO draft_sources VALUES (?,?)', (key,sources[f]))
                 merged_sources[f] = sources[f]
             adopted_values = values
@@ -133,14 +152,15 @@ class Copywriting:
         from .topics import Topics, clean_body, parse_topics
         if not fields or len(set(fields))!=len(fields) or any(f not in FIELDS for f in fields):
             raise ValueError('请先勾选要随机的标题、正文或话题。')
-        versions=[self.library.note_versions(n['id'])[0] for n in self.library.list_notes(track)]
+        versions=self.library.sampling_references(track)
         chosen=choose_sources(versions,[f for f in fields if f!='topics'],previous)
         values={f:clean_body(r[f]) if f=='body' else r[f] for f,r in chosen.items()}
         sources={f:r['id'] for f,r in chosen.items()}
         if 'topics' in fields:
             sample=Topics(self.library).sample(track,quantity,parse_topics(old_topics))
             values['topics']=', '.join(t['name'] for t in sample['items']); sources['topics']=sample
-        return dict(values=values,sources=sources,only_one=len(versions)==1,independent=True)
+        from .field_sampling import tokens
+        return dict(values=values,sources=sources,only_one=len(versions)==1,independent=True,sampling_tokens=tokens(chosen))
 
     def start_job(self, track, key, fields, prompts, config):
         if not fields or len(set(fields)) != len(fields) or any(f not in FIELDS for f in fields):
@@ -163,22 +183,46 @@ class Copywriting:
         return self.db.submit(write).result()
 
     def run_job(self, job, payload, config, client=None):
-        from .ai_client import ChatClient
-        client = client or ChatClient(config)
+        from .ai_worker import ProcessChatClient, describe_error
         result = {}
         state, error = 'succeeded', ''
+        started = time.monotonic()
+        total = len(payload['fields'])
+        stage = '接口初始化失败'
         try:
-            for f in payload['fields']:
+            client = client or ProcessChatClient(config, deadline=started+config['timeout']*total)
+            for index, f in enumerate(payload['fields'], 1):
+                self.job_progress[job] = dict(field=f, index=index, total=total,
+                    started=started, field_started=time.monotonic(), timeout=config['timeout'])
+                stage = LABELS[f]+'改写失败'
                 result[f] = client.rewrite(f, payload['values'][f], payload['prompts'][f], payload['product'])
-                self.db.submit(lambda c: c.execute('UPDATE copy_jobs SET result=?,updated=? WHERE id=?', (encode(result), now(), job))).result()
+                stage = '候选保存失败'
+                self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET result=?,updated=? WHERE id=? AND state='running'", (encode(result), now(), job))).result()
         except Exception as exc:
             state = 'failed'
-            # Never persist response bodies, network URLs or credentials in errors.
-            error = str(exc) if isinstance(exc, ValueError) else '请求未完成，结果可能不确定；不会自动重试。'
-            if config.get('api_key'): error = error.replace(config['api_key'], '[已隐藏]')
-        self.db.submit(lambda c: c.execute('UPDATE copy_jobs SET result=?,state=?,error=?,updated=? WHERE id=?',
-                                         (encode(result), state, error, now(), job))).result()
+            error = describe_error(exc, stage, config.get('api_key', ''))
+        finally:
+            self.job_progress.pop(job, None)
+        # A failed commit propagates to the UI, which keeps the request locked
+        # until a status-only reconciliation has committed successfully.
+        try:
+            self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET result=?,state=?,error=?,updated=? WHERE id=? AND state='running'",
+                                             (encode(result), state, error, now(), job))).result()
+        except Exception as exc:
+            raise ValueError((error+' ' if error else '')+describe_error(exc, '请求状态保存失败', config.get('api_key', ''))) from None
         return job
+
+    def reconcile_job(self, job, message):
+        """Repair only a completed local execution, without issuing another request."""
+        from .operation_log import safe_text
+        def write(c):
+            c.execute("UPDATE copy_jobs SET state='failed',error=?,updated=? WHERE id=? AND state='running'",
+                      (safe_text(message), now(), job))
+            found = rows(c, 'SELECT * FROM copy_jobs WHERE id=?', (job,))
+            if not found:
+                raise ValueError('请求记录已不存在，无法确认保存状态。')
+            return found[0]
+        return self.db.submit(write).result()
 
     def candidate_values(self, track, key, job_id):
         self.library.require_track(track)

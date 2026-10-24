@@ -197,7 +197,7 @@ def test_m1_backup_restore_and_upgrade_preserve_original(setup, tmp_path):
     c.execute('DROP TABLE track_browser_bindings');c.execute('DROP TABLE operation_events')
     for table in ['browser_fill_attempts','publication_queue','publication_records','reviews','image_jobs','copy_jobs','copy_history','copy_drafts','copy_preferences','draft_revisions','image_versions','image_slots','drafts','plan_items','production_plans','publication_baselines']:
         c.execute('DROP TABLE '+table)
-    for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources'): c.execute('DROP TABLE '+table)
+    for table in ('skill_attempts','skill_batches','skill_preferences','topic_aliases','topic_sources','topics','topic_preferences','draft_sources','note_field_sampling'): c.execute('DROP TABLE '+table)
     c.execute('PRAGMA user_version=2'); c.commit(); c.close()
     content['xhs.sqlite3'] = dbpath.read_bytes()
     manifest = json.loads(content['manifest.json']); manifest['schema'] = 2; manifest['files']['xhs.sqlite3'] = sha(dbpath)

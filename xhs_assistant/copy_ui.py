@@ -1,14 +1,16 @@
 """Unified text workbench; network requests never block editing or switch the current task."""
 from .status_hint import StatusHint
 import json
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, Future
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
     QPushButton, QLineEdit, QPlainTextEdit, QComboBox, QCheckBox, QTabWidget,
-    QDialogButtonBox, QMessageBox, QFileDialog, QSplitter, QWidget, QGridLayout)
+    QDialogButtonBox, QMessageBox, QFileDialog, QSplitter, QWidget, QGridLayout, QSpinBox)
 
-from .ai_client import ChatClient, DEFAULT_CONFIG
+from .ai_client import DEFAULT_CONFIG, validate_config
+from .ai_worker import ProcessChatClient, describe_error
 from .ai_settings import AISettings
 from .copywriting import Copywriting, FIELDS, LABELS
 from .library_ui import Gallery, button
@@ -65,13 +67,17 @@ class SettingsDialog(QDialog):
         form = QFormLayout(); connection_layout.addLayout(form)
         self.url = QLineEdit(); self.model = QLineEdit(); self.key = QLineEdit(); self.key.setEchoMode(QLineEdit.Password)
         form.addRow('API 地址', self.url); form.addRow('模型名称', self.model); form.addRow('API Key', self.key)
+        self.timeout = QSpinBox(); self.timeout.setRange(10, 300); self.timeout.setSuffix(' 秒')
+        self.timeout.setAccessibleName('单字段超时秒数')
+        self.timeout.setToolTip('每个字段包含接口初始化的等待上限。标题、正文、话题依次请求；超时停止，不自动重试。')
+        form.addRow('单字段超时', self.timeout)
         tabs = QTabWidget(); layout.addWidget(tabs, 1); self.prompts = {}
         for f in FIELDS:
             editor = QPlainTextEdit(preferences['prompts'][f]); tabs.addTab(editor, LABELS[f]+'改写要求'); self.prompts[f] = editor
         actions = QHBoxLayout(); connection_layout.addLayout(actions)
         button('从编排台辅助导入配置', self.import_config, actions)
         self.test_button = button('测试连接（会请求模型）', self.test, actions)
-        hint = QLabel('密钥在本机加密保存，不包含在完整资料备份中。每个勾选字段单独请求；失败或超时不自动重试。')
+        hint = QLabel('密钥在本机加密保存，不包含在完整资料备份中。勾选字段依次请求；每项按设置限时，失败或超时停止后续字段，不自动重试。')
         hint.setWordWrap(True); layout.addWidget(hint)
         self.status = QLabel(warning); self.status.setWordWrap(True); layout.addWidget(self.status)
         box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -94,10 +100,11 @@ class SettingsDialog(QDialog):
     def fill(self, config):
         self.config = dict(config)
         self.url.setText(config['base_url']); self.model.setText(config['model']); self.key.setText(config['api_key'])
+        self.timeout.setValue(config['timeout'])
 
     def values(self):
         return {**self.config, 'base_url': self.url.text().strip(), 'model': self.model.text().strip(),
-                'api_key': self.key.text().strip()}
+                'api_key': self.key.text().strip(), 'timeout': self.timeout.value()}
 
     def import_config(self):
         path, _ = QFileDialog.getOpenFileName(self, '选择编排台辅助 / 助手数据 / settings.json', '', 'JSON (*.json)')
@@ -110,14 +117,20 @@ class SettingsDialog(QDialog):
 
     def test(self):
         if self.future: return
-        try: client = ChatClient(self.values())
+        try:
+            config = self.values(); validate_config(config)
         except ValueError as exc: self.status.setText(str(exc)); return
+        client = ProcessChatClient(config)
+        self.test_started = time.monotonic(); self.test_limit = config['timeout']
         self.status.setText('正在测试所填配置…'); self.test_button.setEnabled(False)
         self.future = self.pool.submit(client.rewrite, 'title', 'test', '连接测试，仅返回 JSON 对象，title 字段内容为 test。', {})
         self.timer.start()
 
     def poll(self):
-        if self.future is None or not self.future.done(): return
+        if self.future is None: return
+        if not self.future.done():
+            self.status.setText(f'正在测试连接 · 已等待 {int(time.monotonic()-self.test_started)} 秒 · 上限 {self.test_limit} 秒')
+            return
         try: self.future.result(); self.status.setText('测试通过（仅代表刚才提交的配置可以返回有效文案）。')
         except Exception as exc: self.status.setText(str(exc))
         self.future = None; self.timer.stop(); self.test_button.setEnabled(True)
@@ -153,6 +166,9 @@ class CopyWorkbench(QDialog):
         self.previous_reference = None
         self.key = None; self.current = None; self.state = None; self.dirty = False; self.loading = False
         self.future = None; self.running_key = None; self.job_id = None
+        self.recovery_error = None; self.recovery_retry_at = None
+        self.request_started = None; self.request_timeout = None; self.request_fields = []
+        self.request_secret = ''
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='copy-ai')
         self.autosave = QTimer(self); self.autosave.setSingleShot(True); self.autosave.setInterval(500); self.autosave.timeout.connect(self.flush)
         self.poller = QTimer(self); self.poller.setInterval(80); self.poller.timeout.connect(self.poll)
@@ -407,26 +423,59 @@ class CopyWorkbench(QDialog):
             self.prefs(); config = self.store.load()
             job, payload = self.service.start_job(self.track, self.key, self.preferences['fields'], self.preferences['prompts'], config)
             self.job_id = job; self.running_key = self.key
-            self.future = self.pool.submit(self.service.run_job, job, payload, config)
+            self.recovery_error = None; self.recovery_retry_at = None
+            self.request_started = time.monotonic(); self.request_timeout = config['timeout']
+            self.request_fields = list(payload['fields'])
+            self.request_secret = config.get('api_key', '')
+            try:
+                self.future = self.pool.submit(self.service.run_job, job, payload, config)
+            except Exception as exc:
+                self.future = Future(); self.future.set_exception(exc)
             self.generate_button.setEnabled(False); self.ai_status.setText('正在改写任务 '+self.key[:8]+'，可以继续编辑或切换任务。')
-            self.refresh_jobs(); self.poller.start()
+            self.poller.start(); self.refresh_jobs()
         except Exception as exc: self.ai_status.setText('未发起改写：'+str(exc))
 
     def poll(self):
-        if self.future is None or not self.future.done(): return
+        if self.future is None: return
+        if self.recovery_retry_at is not None:
+            if time.monotonic() < self.recovery_retry_at: return
+            self.recovery_retry_at = None
+            self.future = self.pool.submit(self.service.reconcile_job, self.job_id, self.recovery_error)
+            return
+        if not self.future.done():
+            if not self.recovery_error:
+                progress = self.service.job_progress.get(self.job_id)
+                elapsed = int(time.monotonic() - self.request_started)
+                detail = '正在准备接口'
+                if progress:
+                    detail = f'{LABELS[progress["field"]]} {progress["index"]}/{progress["total"]} · 当前字段 {int(time.monotonic()-progress["field_started"])} 秒'
+                self.ai_status.setText(f'任务 {self.running_key[:8]} · {detail} · 已等待 {elapsed} 秒 · 每字段上限 {self.request_timeout} 秒')
+            return
         try:
-            self.future.result()
-            row = self.library.query('SELECT * FROM copy_jobs WHERE id=?', (self.job_id,))[0]
+            result = self.future.result()
+            row = result if self.recovery_error else self.library.query('SELECT * FROM copy_jobs WHERE id=?', (self.job_id,))[0]
+            if row['state'] == 'running':
+                raise RuntimeError('后台已结束但请求状态未收尾')
             if row['state']=='succeeded':
                 self.ai_status.success('候选已生成，请查看后采用。')
             else:
                 self.ai_status.setText('任务 '+self.running_key[:8]+'：'+row['error']+' 本次未改变草稿。')
             if self.running_key == self.key:
                 self.refresh_jobs(); self.jobs.setCurrentIndex(self.jobs.findData(self.job_id))
-        except Exception:
-            self.ai_status.setText('结果保存未完成；未自动重试，当前草稿保留。')
-        finally:
-            self.future = None; self.poller.stop(); self.refresh_editability()
+        except Exception as exc:
+            if self.recovery_error is None:
+                self.recovery_error = describe_error(exc, '后台执行或状态保存失败', self.request_secret)
+                self.future = self.pool.submit(self.service.reconcile_job, self.job_id, self.recovery_error)
+                self.ai_status.setText('后台已停止，正在保存失败状态；当前草稿保留，不会重新请求 AI。')
+            else:
+                self.recovery_retry_at = time.monotonic()+2
+                self.ai_status.setText('后台已停止，但请求状态尚未保存；正在等待存储恢复，暂不可重试。当前草稿保留，不会重新请求 AI。')
+            return
+        self.future = None; self.recovery_error = None; self.recovery_retry_at = None
+        self.request_secret = ''
+        self.poller.stop(); self.refresh_editability()
+        flow = getattr(self.owner, 'content_flow', None)
+        if flow is not None: flow.refresh()
 
     def selected_job(self): return next((j for j in self.state['jobs'] if j['id'] == self.jobs.currentData()), None) if self.state else None
 

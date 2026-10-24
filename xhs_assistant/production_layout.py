@@ -82,9 +82,7 @@ def build_workspace(ui):
     ui.info.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred);rv.addWidget(ui.info)
     ui.large_preview=ImagePreview();ui.large_preview.setMinimumHeight(180);rv.addWidget(ui.large_preview,1)
     ui.image_order_tools=QWidget();edits=QHBoxLayout(ui.image_order_tools);edits.setContentsMargins(0,0,0,0);edits.setSpacing(12);rv.addWidget(ui.image_order_tools)
-    edits.addWidget(QLabel('图片顺序'));edits.addStretch()
-    button('前移',lambda:ui.move(-1),edits);button('后移',lambda:ui.move(1),edits)
-    button('设为首图',lambda:ui.move(first=True),edits)
+    edits.addWidget(QLabel('图片顺序'))
     ui.gallery=Gallery();ui.gallery.setIconSize(QSize(64,64));ui.gallery.setSpacing(4)
     ui.gallery.setGridSize(QSize(120,104));ui.gallery.setWordWrap(False)
     ui.gallery.setTextElideMode(Qt.ElideRight)
@@ -94,11 +92,10 @@ def build_workspace(ui):
     ui.image_file_tools=QWidget();actions=QHBoxLayout(ui.image_file_tools);actions.setContentsMargins(0,0,0,0);actions.setSpacing(12);rv.addWidget(ui.image_file_tools)
     file_label=QLabel('图片文件');file_label.setMinimumWidth(56);actions.addWidget(file_label)
     button('导入成品',ui.import_images,actions);button('替换单张',ui.replace_one,actions)
-    more=QPushButton('更多操作');menu=QMenu(more)
-    menu.addAction('移除当前图片',ui.remove)
+    more=QPushButton('图片管理');menu=QMenu(more)
     menu.addAction('恢复移除图片',lambda:ui.restore_dialog.exec())
     menu.addAction('图片版本与处理历史',lambda:ui.version_dialog.exec())
-    more.setMenu(menu);actions.addWidget(more);actions.addStretch()
+    more.setMenu(menu);edits.addWidget(more)
     ui.version_dialog=QDialog(ui);ui.version_dialog.setWindowTitle('图片版本与恢复');ui.version_dialog.resize(650,240)
     vv=QVBoxLayout(ui.version_dialog);version_row=QHBoxLayout();vv.addLayout(version_row)
     ui.versions=QComboBox();version_row.addWidget(ui.versions,1)
@@ -152,9 +149,6 @@ class ProductionPlanWidget(QDialog):
         box=QVBoxLayout(card);box.setContentsMargins(24,24,24,24);box.setSpacing(16)
         title=QLabel('新建笔记');title.setObjectName('sectionHeading');box.addWidget(title)
         form=QFormLayout();form.setSpacing(16);box.addLayout(form)
-        self.mode=QComboBox();self.mode.addItem('铺品：设置累计发布目标','spread');self.mode.addItem('怼款：本轮追加制作','boost')
-        form.addRow('制作方式',self.mode)
-        self.target=QSpinBox();self.target.setRange(1,1000000);self.target.setValue(5);form.addRow('累计发布目标',self.target)
         self.quantity=QSpinBox();self.quantity.setRange(1,1000000);form.addRow('本次制作篇数',self.quantity)
         self.material_mode=QComboBox();self.material_mode.addItem('同篇参考','same');self.material_mode.addItem('独立混合','mixed');form.addRow('初始取材方式',self.material_mode)
         from .topic_ui import TopicRange
@@ -169,9 +163,8 @@ class ProductionPlanWidget(QDialog):
         outer.addWidget(card)
         self.resize(740,self.sizeHint().height())
         self.quantity.valueChanged.connect(lambda n:self.preview_button.setText(f'创建 {n} 篇笔记'))
-        self.mode.currentIndexChanged.connect(self.suggestion);self.target.valueChanged.connect(self.suggestion)
-        for control in (self.mode,self.material_mode):control.currentIndexChanged.connect(self.save_settings)
-        for control in (self.target,self.quantity):control.valueChanged.connect(self.save_settings)
+        self.material_mode.currentIndexChanged.connect(self.save_settings)
+        self.quantity.valueChanged.connect(self.save_settings)
         self.topic_quantity.valueChanged.connect(self.save_settings)
 
     def sync(self):
@@ -182,8 +175,7 @@ class ProductionPlanWidget(QDialog):
         prefs=self.ui.service.creation_preferences(self.ui.host.current_track())
         self.loading_preferences=True
         try:
-            self.mode.setCurrentIndex(self.mode.findData(prefs.get('mode','spread')))
-            self.target.setValue(prefs.get('target',5));self.quantity.setValue(prefs.get('quantity',1))
+            self.quantity.setValue(prefs.get('quantity',1))
             self.material_mode.setCurrentIndex(self.material_mode.findData(prefs.get('material_mode','same')))
             self.topic_quantity.setValue(prefs.get('topic_quantity',Topics(self.ui.host.service).quantity_range(self.ui.host.current_track())))
         finally:self.loading_preferences=False
@@ -193,8 +185,10 @@ class ProductionPlanWidget(QDialog):
     def save_settings(self,*_):
         if self.loading_preferences or not self.product_id or self.product_id!=self.ui.products.currentData():return True
         try:
-            self.ui.service.save_creation_preferences(self.ui.host.current_track(),
-                dict(mode=self.mode.currentData(),target=self.target.value(),quantity=self.quantity.value(),
+            track=self.ui.host.current_track()
+            legacy=self.ui.service.creation_preferences(track)
+            self.ui.service.save_creation_preferences(track,
+                dict(mode=legacy.get('mode','boost'),target=legacy.get('target',5),quantity=self.quantity.value(),
                      material_mode=self.material_mode.currentData(),topic_quantity=self.topic_quantity.value()))
         except Exception as exc:
             self.preference_status.setText('设置未保存：'+str(exc));return False
@@ -213,18 +207,13 @@ class ProductionPlanWidget(QDialog):
     def suggestion(self,*_):
         stats=self.ui.stats.get(self.product_id)
         self.preview_button.setEnabled(bool(stats))
-        spread=self.mode.currentData()=='spread';self.target.setEnabled(spread)
         if not stats:self.message.setText('当前赛道暂无商品，请先到商品库添加。');return
-        if not spread:self.message.setText('按本轮追加数制作，不受当天发布容量限制。');return
-        if stats['published'] is None:
-            self.message.setText(f"历史已发布数未知；已有制作中 {stats['making']} 篇。请手动指定本次制作数。");return
-        gap=max(0,self.target.value()-stats['published']);existing=stats['making']+stats.get('pending',0)+stats['available']
-        self.message.setText(f'距离发布目标差 {gap} 篇；扣除制作中、待审核及可用成稿共 {existing} 篇，建议再制作 {max(0,gap-existing)} 篇。可手动调整。')
+        self.message.setText('按本次制作篇数创建笔记。')
 
     def preview(self):
         host=self.ui.host;track=host.current_track();key=self.product_id
         if not key or host.future is not None:return
-        mode,target,quantity=self.mode.currentData(),self.target.value(),self.quantity.value()
+        mode,target,quantity='boost',None,self.quantity.value()
         self.setEnabled(False)
         material_mode=self.material_mode.currentData();number=self.topic_quantity.value()
         from .material_sampling import MaterialSampling

@@ -244,7 +244,7 @@ def test_schema14_upgrade_adds_confirmation_table_and_preserves_content(tmp_path
     lib.import_items(track,[Candidate('note','n','旧标题','旧正文',source_key='n',fingerprint='v1')])
     key=Production(lib).create_plan(Production(lib).preview(track,product,'boost',None,1))[0]
     lib.db.submit(lambda c:c.execute('DROP TABLE content_confirmations')).result()
-    lib.db.submit(lambda c:c.execute('PRAGMA user_version=14')).result()
+    lib.db.submit(lambda c:(c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=14'))).result()
     runtime.close()
     again=Runtime(root)
     try:
