@@ -99,7 +99,7 @@ class ReviewPreview(QWidget):
         title = escape(values.get('title') or '尚未填写标题')
         body = escape(values.get('body') or '尚未填写正文').replace('\n', '<br>')
         topics = '  '.join('#'+escape(t) for t in parse_topics(values.get('topics', '')))
-        html = f'<h2 style="font-size:22px;color:#253d35">{title}</h2><p style="line-height:155%;font-size:15px">{body}</p><p style="color:#357869;font-size:14px">{topics}</p>'
+        html = f'<h2 style="font-size:22px;color:#222">{title}</h2><p style="line-height:155%;font-size:15px">{body}</p><p style="color:#555;font-size:14px">{topics}</p>'
         if getattr(self, '_html', None) != html:
             self.text.setHtml(html if detail else '选择一篇笔记查看成稿'); self._html = html
         self.metrics.setText(title_hint(values.get('title', ''))+f'  ·  {len(slots)} 张图片')

@@ -125,14 +125,13 @@ def test_compact_toolbar_at_small_and_large_sizes(workspace):
     window,_,ui,*_=workspace;panel=ui.content_flow.panel
     for width in (1180,1920):
         window.showNormal();window.resize(width,860);APP.processEvents()
+        panel.set_view(1);APP.processEvents()
         tools=panel.image_more.parentWidget()
         buttons={b.text():b for b in tools.findChildren(QPushButton)}
-        ordered=[buttons[t] for t in ('放大对比','随机图片','图片管理')]
-        positions=[b.mapTo(tools,QPoint(0,0)) for b in ordered]
-        assert all(tools.rect().contains(b.mapTo(tools,b.rect().bottomRight())) for b in ordered)
-        assert positions==sorted(positions,key=lambda p:p.x())
-        assert len({p.y() for p in positions})==1
-        assert all(0<=positions[i+1].x()-positions[i].x()-ordered[i].width() for i in range(len(ordered)-1))
+        for b in (buttons['放大对比'],panel.image_more,panel.show_original):
+            assert b.isVisible() and tools.rect().contains(b.mapTo(tools,b.rect().bottomRight()))
+        assert any(a.text()=='仅换图片（保留文案）' for a in panel.image_more.menu().actions())
+        assert panel.gallery.vertical and panel.gallery.width()<panel.gallery.height()
 
 
 def test_edge_scroll_indicator_and_stale_drop():

@@ -37,7 +37,7 @@ class CleanCards(QWidget):
                 head=QHBoxLayout();layout.addLayout(head);head.addWidget(QLabel(f'图 {i+1}'+(' · 封面' if i==0 else '')),1)
                 check=QCheckBox('选择');check.setEnabled(bool(s['adopted_version_id']));check.setChecked(prior.get(s['id'],True) if check.isEnabled() else False);head.addWidget(check)
                 status=QLabel('未采用成品');layout.addWidget(status)
-                picture=ImagePreview();picture.setMinimumHeight(240);picture.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding);picture.setStyleSheet('background:#f2f5f3; border-radius:6px;');layout.addWidget(picture,1)
+                picture=ImagePreview();picture.setMinimumHeight(240);picture.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding);picture.setStyleSheet('background:#f7f7f7; border-radius:6px;');layout.addWidget(picture,1)
                 original=None;cleaned=False
                 if s['adopted_version_id']:
                     try:
@@ -68,8 +68,8 @@ class CleanCards(QWidget):
                 r['detection'].setText(ui.processing.media.text_for(slot))
                 r['detection'].setToolTip(ui.processing.media.details_for(slot))
                 needs_clean=r['original'] is not None and not r['cleaned']
-                r['status'].setStyleSheet('color:#8a5100; font-weight:600;' if needs_clean else '')
-                r['card'].setStyleSheet('QFrame#flowCard {border:2px solid #d8a64b; background:white; border-radius:10px;}' if needs_clean else '')
+                r['status'].setStyleSheet('color:#444; font-weight:600;' if needs_clean else '')
+                r['card'].setStyleSheet('QFrame#flowCard {border:1px solid #bbb; background:white; border-radius:6px;}' if needs_clean else '')
                 if needs_clean:pending.append(str(number))
                 job=next((j for j in jobs if j['slot_id']==slot['id'] and (j['input_version']==slot['adopted_version_id'] or j['output_version']==slot['adopted_version_id'])),None)
                 if job and job['state']!='succeeded':

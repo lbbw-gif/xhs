@@ -135,3 +135,15 @@ def test_image_recovery_button_restores_candidate_and_keeps_double_review_gate(w
     assert len(p.jobs.images(p.batch['id']))==1
     assert p.recover_image.isHidden() and '已有图片已恢复' in p.flow.message.text()
     assert len(p.jobs.rounds(p.batch['id']))==2 and not p.flow.primary.isEnabled()
+
+
+def test_failed_round_does_not_claim_a_later_successful_file_in_legacy_time_window(sample,tmp_path):
+    _,_,_,jobs,batch,runner,slot=setup(sample,tmp_path)
+    runner.start(batch['id'],'image',slot=slot);wait(runner)
+    runner.override,_=fake(tmp_path,'exit');runner.start(batch['id'],'image',slot=slot);wait(runner)
+    assert jobs.rounds(batch['id'])[-1]['state']=='failed'
+    runner.override,_=fake(tmp_path);runner.start(batch['id'],'image',slot=slot);wait(runner)
+    assert jobs.rounds(batch['id'])[-1]['state']=='succeeded'
+    assert runner.pending_handoff(batch['id']) is None
+    runner.start(batch['id'],'image',slot=slot);wait(runner)
+    assert jobs.rounds(batch['id'])[-1]['state']=='succeeded'

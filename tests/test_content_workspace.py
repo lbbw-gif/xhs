@@ -131,7 +131,8 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert '才能进入下一步' in flow.message.text()
         assert not preview.isVisible()
         ui.check_tasks(True);APP.processEvents()
-        assert ui.workspaces.currentIndex()==flow.index and flow.primary.isVisible()
+        from content_fixtures import visible_content_actions
+        assert ui.workspaces.currentIndex()==flow.index and len(visible_content_actions(flow.panel))==1
         assert ui.workspaces.count()==4 and not hasattr(ui, 'skill_prepare_checked')
         flow.switch(0); APP.processEvents()
         current=ui.copy.key; others=[r['id'] for r in ui.checked_tasks() if r['id']!=current]
@@ -146,7 +147,8 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
             w.resize(width,850);APP.processEvents()
             for step in range(4):
                 flow.switch(step);APP.processEvents()
-                assert flow.primary.isVisible()
+                from content_fixtures import visible_content_actions
+                assert len(visible_content_actions(flow.panel))==1
                 assert ui.width() <= w.width()
                 w.grab().save(str(tmp_path/f'{width}-step-{step}.png'))
         monkeypatch.setattr(ui,'flush_copy',lambda:False)

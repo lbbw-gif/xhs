@@ -61,7 +61,8 @@ def test_swap_cover_keeps_current_package_and_continue_enabled(workspace,method)
     assert panel.batch_current(service.batch(batch['id']))
     assert '已过期' not in panel.status.text()
     assert panel.copy_button.isEnabled() and panel.redo_button.isEnabled()
-    assert not panel.adoption_plan()[1] and not ui.content_flow.primary.isEnabled()
+    assert not panel.adoption_plan()[1] and not ui.content_flow.state['images']
+    ui.content_flow.switch(2);assert ui.content_flow.index==0  # Navigation still cannot bypass group review.
     assert [r['slot'] for r in panel.rows]==list(reversed(old))
     ui.content_flow.confirm_images(dict(ui.detail['draft']));settle(host)
     assert ui.content_flow.index==2

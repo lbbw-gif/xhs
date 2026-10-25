@@ -72,15 +72,16 @@ def test_legacy_target_does_not_limit_new_creation(workspace):
 def test_visible_image_actions_follow_slot_through_reorder_remove_restore(workspace,monkeypatch):
     _,host,ui,track,keys,photos=workspace;panel=ui.skill_workspace
     flow=ui.content_flow
-    assert flow.panel.random_images.isVisible() and ui.image_scroll.isHidden()
+    flow.panel.set_view(1);APP.processEvents()
+    assert flow.panel.image_more.isVisible() and ui.image_scroll.isHidden()
     assert not hasattr(flow,'image_manager') and not hasattr(panel,'reference_toggle')
-    buttons={b.text():b for b in flow.image_tools.findChildren(QPushButton)}
-    assert {'导入成品','替换单张','图片管理'}<=buttons.keys()
+    actions={a.text():a for a in flow.panel.image_more.menu().actions()}
+    assert {'导入成品','替换单张','恢复移除图片','仅换图片（保留文案）'}<=actions.keys()
     first,second=[s['id'] for s in ui.active_slots()]
-    panel.card_grid.gallery.setCurrentRow(1)
+    flow.panel.gallery.setCurrentRow(1)
     assert ui.selected_slot()['id']==second
     monkeypatch.setattr(QFileDialog,'getOpenFileName',lambda *a,**k:(photos[2],''))
-    buttons['替换单张'].click();settle(host)
+    actions['替换单张'].trigger();settle(host)
     assert len(ui.active_slots()[1]['versions'])==1 and not ui.active_slots()[0]['versions']
     menu_action(panel.image_menu,'cover').trigger();settle(host)
     assert [s['id'] for s in ui.active_slots()]==[second,first]

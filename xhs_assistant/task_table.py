@@ -74,11 +74,11 @@ class TaskCardDelegate(QStyledItemDelegate):
         record=index.siblingAtColumn(0).data(Qt.UserRole) or {}
         painter.save();painter.setClipRect(option.rect)
         area=option.rect.adjusted(6,8,-8,-4)
-        painter.setPen(QColor('#245DC1' if option.state & QStyle.State_Selected else '#243247'))
+        painter.setPen(QColor('#222' if opt.widget.property('monochrome') else '#245DC1' if option.state & QStyle.State_Selected else '#243247'))
         title=record.get('copy_title') or '未填写标题'
         painter.drawText(QRect(area.x(),area.y(),area.width(),23),Qt.AlignVCenter,
                          option.fontMetrics.elidedText(title.replace('\n',' '),Qt.ElideRight,area.width()))
-        painter.setPen(QColor('#58677A'))
+        painter.setPen(QColor('#666' if opt.widget.property('monochrome') else '#58677A'))
         mode='铺品' if record.get('mode')=='spread' else '怼款'
         status=record.get('task_category',record.get('publication_status','未发布'))
         lines=[f"{mode} · {status} · 成品 {record.get('result_count',0)}/{record.get('image_count',0)}",

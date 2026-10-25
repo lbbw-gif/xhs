@@ -35,24 +35,25 @@ def changed_ranges(left, right):
     return removed, added
 
 
-def highlight(editor, spans, color):
+def highlight(editor, spans, color,removed=False):
     selections = []
     for start, end in spans:
         item = QTextEdit.ExtraSelection()
         item.cursor = QTextCursor(editor.document())
         item.cursor.setPosition(start); item.cursor.setPosition(end, QTextCursor.KeepAnchor)
         item.format.setBackground(QColor(color)); item.format.setForeground(QColor('#253332'))
-        item.format.setFontStrikeOut(color == REMOVED)
+        item.format.setFontStrikeOut(removed or color == REMOVED)
         selections.append(item)
     editor.setExtraSelections(selections)
 
 
-def paint_pair(left, right, enabled=True):
+def paint_pair(left, right, enabled=True,monochrome=False):
+    removed,added=('#e4e4e4','#f0f0f0') if monochrome else (REMOVED,ADDED)
     if hasattr(left, 'set_diff_topics'):
         from .topics import parse_topics
         a = set(parse_topics(left.toPlainText())); b = set(parse_topics(right.toPlainText()))
-        left.set_diff_topics(a-b if enabled else set(), REMOVED)
-        right.set_diff_topics(b-a if enabled else set(), ADDED)
+        left.set_diff_topics(a-b if enabled else set(), removed)
+        right.set_diff_topics(b-a if enabled else set(), added)
     else:
         a, b = changed_ranges(left.toPlainText(), right.toPlainText()) if enabled else ([], [])
-        highlight(left, a, REMOVED); highlight(right, b, ADDED)
+        highlight(left, a, removed,removed=True); highlight(right, b, added)

@@ -38,8 +38,10 @@ def test_initial_generation_review_image_approval_and_invalidated_copy(workspace
     p.generate.click();wait(p.runtime)
     assert p.candidate and not p.confirm_generate.isHidden()
     assert p.adopt_images_button.isHidden() and not p.copy_versions_button.isHidden()
-    # Version controls share the copy action row instead of occupying a centered row.
-    assert abs(p.generate.geometry().center().y()-p.copy_versions_button.geometry().center().y())<4
+    # Version controls belong to copy; the only main action stays in the fixed dock.
+    from content_fixtures import visible_content_actions
+    assert visible_content_actions(p)==[p.confirm_generate]
+    assert p.copy_versions_button.parentWidget() is not p.confirm_generate.parentWidget()
     topics=ui.copy.editors['topics'];APP.processEvents()
     assert topics.chips.geometry().bottom()<topics.hint.geometry().top()
     request=json.loads(p.jobs.rounds(p.batch['id'])[0]['request'])
@@ -64,7 +66,7 @@ def test_explicit_use_current_copy_is_the_only_skip_path(workspace):
     assert p.confirm_generate.isHidden()
     p.confirm_current_copy();APP.processEvents()
     assert p.workflow_state()['copy'] and not p.confirm_generate.isHidden()
-    assert p.confirm_generate.text()=='生成图片' and p.batch is None
+    assert p.confirm_generate.text().startswith('继续生成') and p.batch is None
     p.confirm_generate.click();finish_images(p)
     rounds=p.jobs.rounds(p.batch['id'])
     assert len(rounds)==2 and all(r['kind']=='image' for r in rounds)

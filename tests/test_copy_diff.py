@@ -45,13 +45,14 @@ def test_inline_diff_does_not_change_saved_text(tmp_path):
         jobs=CodexJobs(h.service);batch=jobs.prepare(track,keys[0],settings(h.service));turn=jobs.start_round(batch['id'],'copy')
         jobs.finish_round(turn['id'],result(jobs,turn,title='金色耳饰✨',body='今天戴金色耳饰。\n很轻巧。\n搭配白衬衫。',topics='耳饰, 通勤'))
         ui.content_flow.refresh();p=ui.content_flow.panel
+        p.compare_toggle.setChecked(True);p.paint()
         assert not c.dirty and c.current['revision']==revision and c.values()==original
         assert c.editors['title'].extraSelections()[0].cursor.selectedText()=='银'
         assert p.candidates['title'].extraSelections()[0].cursor.selectedText()=='金'
         assert c.editors['topics'].diff_topics == {'白衬衫'}
         assert p.candidates['topics'].diff_topics == {'通勤'}
         c.editors['topics'].resize(300,140);APP.processEvents()
-        assert any('#ffd7d7' in b.styleSheet() for b in c.editors['topics'].buttons)
+        assert any('#e4e4e4' in b.styleSheet() for b in c.editors['topics'].buttons)
         w.resize(1440,980);w.show();APP.processEvents();w.grab().save(str(tmp_path/'diff.png'))
         c.editors['title'].setPlainText('金色耳饰✨')
         assert not c.editors['title'].extraSelections()

@@ -20,3 +20,9 @@ def reviewed(library,track,key,*,materialize=True):
     progress.confirm(track,key,'copy',current['revision'])
     detail=Production(library).detail(track,key)
     progress.confirm(track,key,'image',detail['draft']['revision'])
+
+
+def visible_content_actions(panel):
+    """The fixed native dock exposes exactly one main action for its current state."""
+    return [b for b in (panel.generate,panel.confirm_generate,panel.adopt_images_button,
+                       panel.recover_image,panel.flow.primary) if not b.isHidden()]

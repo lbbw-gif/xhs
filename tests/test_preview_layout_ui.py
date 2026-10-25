@@ -27,9 +27,10 @@ def test_comparison_gallery_topics_and_preserved_actions(tmp_path,monkeypatch):
             # Initial copy has not been reviewed and no request is running.
             assert p.confirm_generate.isHidden() and p.stop_button.isHidden()
             assert p.generate.isVisible()
-            for control in (p.generate,flow.primary):
+            from content_fixtures import visible_content_actions
+            for control in visible_content_actions(p):
                 assert w.rect().contains(control.mapTo(w,control.rect().bottomRight()))
-            assert p.splitter.count()==2 and p.gallery.count()==2
+            assert p.pages.count()==2 and p.gallery.count()==2
             w.grab().save(str(tmp_path/f'combined-{width}.png'))
         flow.switch(2);assert flow.index==0 and '审核' in flow.message.text()
         service=SkillJobs(h.service);batch=service.prepare(track,key,{});result(service,batch)

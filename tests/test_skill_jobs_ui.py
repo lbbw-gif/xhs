@@ -53,8 +53,9 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         window.resize(1180,800);window.show();APP.processEvents()
         window.grab().save(str(tmp_path/'skill-workspace.png'))
         assert panel.adopt_button.isHidden()
-        assert ui.content_flow.primary.isVisible()
-        assert ui.resample_button.isVisible()
+        from content_fixtures import visible_content_actions
+        assert len(visible_content_actions(ui.content_flow.panel))==1
+        assert ui.content_flow.panel.resample_menu.actions()
         assert ui.image_file_tools.isHidden() and ui.image_order_tools.isHidden()
         assert ui.image_scroll.isHidden() and not hasattr(ui.content_flow,'image_manager')
         assert all(ui.tasks.item(i).data(Qt.UserRole).get('skill_status') for i in range(ui.tasks.count()))

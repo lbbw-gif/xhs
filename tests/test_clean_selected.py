@@ -60,7 +60,7 @@ def test_cards_default_selection_layout_zoom_and_submission(tmp_path,monkeypatch
         cards=flow.clean_cards
         assert len(cards.selected())==4 and cards.columns==4
         assert all(r['picture'].height()>=300 for r in cards.rows), (cards.notice.size(), [r['picture'].size() for r in cards.rows])
-        assert flow.primary.text()=='处理选中图片（4 张）'
+        assert flow.primary.text().startswith('处理选中图片（4 张）')
         w.grab().save(str(tmp_path/'clean-four-cards.png'))
         w.resize(1180,800)
         for _ in range(5):APP.processEvents()

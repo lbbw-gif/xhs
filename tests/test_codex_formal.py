@@ -324,6 +324,6 @@ def test_main_image_action_errors_remain_visible(tmp_path,monkeypatch):
         def fail(*args):raise OSError('synthetic image save failure')
         monkeypatch.setattr(Production,'reorder',fail)
         flow.panel.gallery.setCurrentRow(1);flow.panel.media_action('cover');settle(h)
-        assert 'synthetic image save failure' in ui.saved.text() and ui.saved.isVisible()
-        assert ui.saved.parentWidget() is flow.footer
+        assert 'synthetic image save failure' in flow.panel.save_label.text() and flow.panel.save_label.isVisible()
+        assert not ui.saved.isVisible()  # One visible save/error location in the native header.
     finally:w.close();h.close_service()
