@@ -9,6 +9,7 @@ from xhs_assistant.importers import Candidate, ImageInput
 from xhs_assistant.library import Library
 from xhs_assistant.production import Production
 from xhs_assistant.storage import Runtime
+from content_fixtures import reviewed
 
 
 @pytest.fixture
@@ -25,7 +26,9 @@ def scene(tmp_path):
 
 
 def submit(scene):
-    _,_,p,s,t,d,v = scene
+    _,lib,p,s,t,d,v = scene
+    from content_fixtures import reviewed
+    reviewed(lib,t,d)
     detail = p.detail(t,d)
     return s.submit(t,d,detail['draft']['revision'],[detail['slots'][0]['id']],v)
 
@@ -88,7 +91,7 @@ def test_invalid_output_is_not_registered(scene,tmp_path,status,path_kind):
         event({'event':'complete','task_id':req['task_id'],'result':{'task_status':status,'mode':'ctrlregen','output_path':str(path)}})
     s.run(jobs,v,runner=runner)
     assert s.jobs(t,d)[0]['state']=='failed'
-    assert p.detail(t,d)['slots'][0]['versions']==[]
+    assert len(p.detail(t,d)['slots'][0]['versions'])==1  # Only the explicitly imported test product remains.
 
 
 def test_pending_blocks_duplicate_and_restart_marks_interrupted(scene):
@@ -108,6 +111,7 @@ def test_processing_ui_keeps_copy_and_task_editing_available(tmp_path,monkeypatc
     try:
         t,_,product,_=seed(host,tmp_path)
         ui.service.create_plan(ui.service.preview(t,product,'boost',None,2)); ui.reload(); settle(host)
+        reviewed(host.service,t,ui.detail['draft']['id']);ui.render_detail(ui.service.detail(t,ui.detail['draft']['id']))
         exe=tmp_path/'fake.exe'; exe.write_bytes(b'fixture')
         ui.processing.service.save_settings({**default_settings(),'executable':str(exe)})
         original=ImageProcessing.run
@@ -146,6 +150,7 @@ def test_preview_and_adoption_follow_thumbnail_instead_of_last_job(tmp_path):
         exe=tmp_path/'fake.exe'; exe.write_bytes(b'fixture')
         settings={**default_settings(),'executable':str(exe)}
         service=ui.processing.service
+        reviewed(host.service,track,draft)
         jobs=service.submit(track,draft,2,ids[:2],settings)
         def distinct_runner(exe,requests,directory,event,**kw):
             for index,request in enumerate(requests):
@@ -304,6 +309,7 @@ def test_checked_queue_atomic_scope_and_reuse(scene, tmp_path):
         s.submit_checked(t, product, [d, second], settings)
     assert not s.jobs(t, d) and not s.jobs(t, second)
     path.write_bytes(data)
+    reviewed(lib,t,d);reviewed(lib,t,second)
     submitted = s.submit_checked(t, product, [d, second], settings)
     assert {j['draft_id'] for j in submitted['jobs']} == {d, second}
     calls = []
@@ -332,8 +338,9 @@ def test_checked_queue_does_not_reuse_damaged_output(scene):
     job=s.jobs(t,d)[0]
     asset=lib.query('SELECT asset_id FROM image_versions WHERE id=?',(job['output_version'],))[0]['asset_id']
     lib.paths([asset])[0].write_bytes(b'broken')
-    result=s.submit_checked(t,p.detail(t,d)['draft']['product_id'],[d],settings)
-    assert len(result['jobs'])==1 and result['skipped']==0
+    with pytest.raises(ValueError,match='图片文件'):
+        s.submit_checked(t,p.detail(t,d)['draft']['product_id'],[d],settings)
+    assert len(s.jobs(t,d))==1  # Damaged approved image must be reviewed/replaced before retrying.
 
 
 def test_checked_ui_scope_selection_and_background_queue(tmp_path, monkeypatch):
@@ -351,6 +358,7 @@ def test_checked_ui_scope_selection_and_background_queue(tmp_path, monkeypatch):
     try:
         t,other,product,_=seed(host,tmp_path)
         ui.service.create_plan(ui.service.preview(t,product,'boost',None,3)); ui.reload(); settle(host)
+        for record in ui.records:reviewed(host.service,t,record['id'])
         exe=tmp_path/'fake.exe';exe.write_bytes(b'fixture')
         ui.processing.service.save_settings({**default_settings(),'executable':str(exe)})
         assert not ui.processing.start.isEnabled()
@@ -384,6 +392,7 @@ def test_stopped_queue_preserves_success_and_manual_resume(scene):
     _,lib,p,s,t,d,settings=scene
     product=p.detail(t,d)['draft']['product_id']
     other=p.create_plan(p.preview(t,product,'boost',None,1))[0]
+    reviewed(lib,t,d);reviewed(lib,t,other)
     jobs=s.submit_checked(t,product,[d,other],settings)['jobs']
     def runner(exe,requests,directory,event,**kw):
         success_runner(exe,requests[:1],directory,event)
@@ -391,7 +400,7 @@ def test_stopped_queue_preserves_success_and_manual_resume(scene):
     s.run(jobs,settings,runner=runner)
     assert s.jobs(t,d)[0]['state']=='succeeded'
     assert s.jobs(t,other)[0]['state']=='cancelled'
-    assert p.detail(t,other)['slots'][0]['adopted_version_id'] is None
+    assert p.detail(t,other)['slots'][0]['versions'][0]['origin']=='测试导入成品'
     resumed=s.submit_checked(t,product,[d,other],settings)
     assert resumed['skipped']==1 and len(resumed['jobs'])==1
     assert resumed['jobs'][0]['draft_id']==other
@@ -414,6 +423,7 @@ def test_single_redo_progress_survives_task_switch(tmp_path,monkeypatch):
         ui.service.create_plan(ui.service.preview(track,product,'boost',None,2));ui.reload();settle(host)
         window.showMaximized();host.tabs.setCurrentWidget(ui);APP.processEvents()
         draft=ui.detail['draft']['id']
+        reviewed(host.service,track,draft);ui.render_detail(ui.service.detail(track,draft))
         exe=tmp_path/'fake.exe';exe.write_bytes(b'fixture')
         ui.processing.service.save_settings({**default_settings(),'executable':str(exe)})
         ui.processing.submit(True);settle(host);assert entered.wait(3)
@@ -462,6 +472,7 @@ def test_task_table_separates_statuses_and_preserves_checks(tmp_path,monkeypatch
         settings={**default_settings(),'executable':str(tmp_path/'fake.exe')}
         Path(settings['executable']).write_bytes(b'fixture')
         service=ui.processing.service
+        reviewed(host.service,t,draft)
         result=service.submit_checked(t,product,[draft],settings)
         service._state(result['jobs'][0]['id'],'running','测试运行')
         ui.processing.update_task_states()

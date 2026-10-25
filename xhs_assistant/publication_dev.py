@@ -82,8 +82,19 @@ def seed(runtime):
     for index in range(12):
         key=production.create_plan(production.preview(track,product,'boost',None,1))[0];keys.append(key)
         detail=production.detail(track,key)
+        production.import_images(track,key,detail['draft']['revision'],[ImageInput(str(image))],[detail['slots'][0]['id']])
+        detail=production.detail(track,key)
+        from .content_progress import ContentProgress
+        progress=ContentProgress(lib)
+        progress.confirm(track,key,'copy',lib.query('SELECT revision FROM copy_drafts WHERE draft_id=?',(key,))[0]['revision'])
+        progress.confirm(track,key,'image',detail['draft']['revision'])
         jobs=processor.submit(track,key,detail['draft']['revision'],[detail['slots'][0]['id']],settings)
         processor.run(jobs,settings,runner=runner)
+        from .content_progress import ContentProgress
+        progress=ContentProgress(lib)
+        current=lib.query('SELECT revision FROM copy_drafts WHERE draft_id=?',(key,))[0]
+        progress.confirm(track,key,'copy',current['revision'])
+        progress.confirm(track,key,'image',production.detail(track,key)['draft']['revision'])
         review=Review(lib);review.approve(track,key,review.preview(track,key)['snapshot'])
     PublicationPlan(lib).add(track,keys)
     return track,keys

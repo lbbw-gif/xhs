@@ -27,10 +27,12 @@ class ContentProgress:
             clean = sum(bool(s['processed']) for s in slots)
             total = len(slots)
             edited = copy_was_edited(c, key)
-            return dict(copy=copy_ok and edited and (confirmation.get('copy_revision') == copy['revision'] or reviewed),
+            from .content_audits import status
+            audits = status(c, key)
+            return dict(copy=audits['copy'],
                 copy_edited=edited,
-                images=bool(total and (made == total or confirmation.get('image_revision') == draft[0]['revision'])),
-                clean=bool(total and clean == total), review=reviewed and copy_ok,
+                images=audits['images'],
+                clean=bool(total and clean == total), review=reviewed and copy_ok and audits['copy'] and audits['images'],
                 copy_valid=copy_ok, total=total, made=made, processed=clean, queued=queued,
                 unprocessed=[i for i,s in enumerate(slots,1) if not s['processed']],
                 running=any(j['state'] in ('running','queued') for j in jobs),
@@ -38,6 +40,7 @@ class ContentProgress:
         return self.library.db.submit(read).result()
 
     def require_clean(self, track, key):
+        self.require_reviewed(track, key, clean=True)
         state = self.state(track, key)
         if not state['total']: raise ValueError('请先采用图片并完成去暗水印，才能进入成稿预览。')
         if state['unprocessed']:
@@ -46,6 +49,15 @@ class ContentProgress:
         if state['running']: raise ValueError('图片仍在处理，请等待处理结束后再进入下一步。')
         return state
 
+    def require_reviewed(self, track, key, clean=False):
+        from .content_audits import require
+        def check(c):
+            if not c.execute('SELECT 1 FROM drafts WHERE id=? AND track_id=?',(key,track)).fetchone():
+                raise ValueError('任务不属于当前赛道。')
+            return require(c,key,self.library.root,clean=clean)
+        with self.library.lock:
+            return self.library.db.submit(check).result()
+
     def confirm(self, track, key, kind, revision):
         if kind not in ('copy', 'image'):
             raise ValueError('未知确认类型')
@@ -53,15 +65,19 @@ class ContentProgress:
             c.execute('BEGIN IMMEDIATE')
             draft = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (key, track))
             if not draft: raise ValueError('任务不属于当前赛道。')
+            if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
+                raise ValueError('Codex 正在处理，请等待或停止后审核。')
             value = rows(c, 'SELECT * FROM copy_drafts WHERE draft_id=?', (key,))[0] if kind == 'copy' else draft[0]
             if value['revision'] != revision: raise ValueError('内容已变化，请刷新后重新确认。')
-            if kind == 'copy' and not copy_was_edited(c, key):
-                raise ValueError('请先手动编辑文案，或采用 AI 改写结果，再继续。')
             if kind == 'copy' and (not value['title'].strip() or not value['body'].strip() or count_title(value['title']) > 20):
                 raise ValueError('请填写正文以及 20 字以内的标题。')
             if kind == 'image' and not c.execute('SELECT 1 FROM image_slots WHERE draft_id=? AND active=1', (key,)).fetchone():
                 raise ValueError('请至少保留一张图片。')
             c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
             c.execute(f'UPDATE content_confirmations SET {kind}_revision=? WHERE draft_id=?', (revision, key))
+            from .content_audits import confirm, require
+            confirm(c,key,kind)
+            if kind == 'image':
+                require(c,key,self.library.root)
         with self.library.lock:
             self.library.db.submit(save).result()

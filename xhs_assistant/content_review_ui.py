@@ -187,7 +187,7 @@ class ReviewPreview(QWidget):
             editor.setAccessibleName(label); text.setBuddy(editor)
             if field != 'body': editor.setMaximumHeight(85)
             layout.addWidget(editor, 1 if field == 'body' else 0); editors[field] = editor
-        message = QLabel('保存后请在当前预览核对，点击“确认成稿并加入清单”完成确认。'); message.setWordWrap(True); layout.addWidget(message)
+        message = QLabel('保存后返回图文制作，重新审核确认当前文案；文案和全部图片均审核后，才能进入成稿预览。'); message.setWordWrap(True); layout.addWidget(message)
         actions = QHBoxLayout(); layout.addLayout(actions)
         save = QPushButton('保存修改'); cancel = QPushButton('取消')
         actions.addStretch(); actions.addWidget(save); actions.addWidget(cancel); cancel.clicked.connect(dialog.reject)

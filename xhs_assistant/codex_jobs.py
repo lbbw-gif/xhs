@@ -1,0 +1,454 @@
+"""Formal persistent Codex packages, candidates and adoption. No process launching."""
+import json
+import shutil
+from pathlib import Path
+from uuid import uuid4
+
+from .library import rows, encode, now, sha
+from .production import Production
+from .copywriting import Copywriting, FIELDS
+from .importers import ImageInput
+
+
+def install(c):
+    c.execute('''CREATE TABLE IF NOT EXISTS codex_batches (id TEXT PRIMARY KEY,draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+        track_id TEXT NOT NULL,product_id TEXT NOT NULL,request TEXT NOT NULL,request_sha TEXT NOT NULL,
+        copy_revision INTEGER NOT NULL,media TEXT NOT NULL,session_id TEXT,state TEXT NOT NULL,message TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,created TEXT NOT NULL,updated TEXT NOT NULL)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS codex_rounds (id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES codex_batches(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,kind TEXT NOT NULL,slot_id TEXT,request TEXT NOT NULL,request_sha TEXT NOT NULL,
+        state TEXT NOT NULL,result TEXT NOT NULL,error TEXT NOT NULL,created TEXT NOT NULL,updated TEXT NOT NULL,
+        UNIQUE(batch_id,ordinal))''')
+    c.execute('''CREATE TABLE IF NOT EXISTS codex_copy_candidates (id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES codex_batches(id) ON DELETE CASCADE,
+        round_id TEXT NOT NULL,values_json TEXT NOT NULL,revision INTEGER NOT NULL,adopted_revision INTEGER,created TEXT NOT NULL)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS codex_image_candidates (id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES codex_batches(id) ON DELETE CASCADE,
+        round_id TEXT NOT NULL,slot_id TEXT NOT NULL,asset_id TEXT NOT NULL REFERENCES assets(id),adopted_version TEXT,created TEXT NOT NULL)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS codex_image_choices (batch_id TEXT NOT NULL REFERENCES codex_batches(id) ON DELETE CASCADE,
+        slot_id TEXT NOT NULL,selected_id TEXT,redo INTEGER NOT NULL DEFAULT 0,feedback TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(batch_id,slot_id))''')
+
+
+def media_identity(detail):
+    return sorted([dict(slot=s['id'], source=s['source_asset_id'], version=s['adopted_version_id'])
+                   for s in detail['slots'] if s['active']], key=lambda x: x['slot'])
+
+
+class CodexJobs:
+    def __init__(self, library):
+        self.library = library
+        self.db = library.db
+        self.production = Production(library)
+
+    def directory(self, key):
+        if not isinstance(key, str) or len(key) != 32 or any(c not in '0123456789abcdef' for c in key):
+            raise ValueError('无效任务包编号。')
+        return self.library.root / 'codex-jobs' / key
+
+    def batch(self, key):
+        found = self.library.query('SELECT * FROM codex_batches WHERE id=?', (key,))
+        if not found:
+            raise ValueError('Codex 任务包不存在。')
+        return found[0]
+
+    def latest(self, draft):
+        found = self.library.query('SELECT * FROM codex_batches WHERE draft_id=? AND active=1 ORDER BY rowid DESC LIMIT 1', (draft,))
+        return found[0] if found else None
+
+    def rounds(self, key):
+        return self.library.query('SELECT * FROM codex_rounds WHERE batch_id=? ORDER BY ordinal', (key,))
+
+    def choices(self, key):
+        return self.library.query('SELECT * FROM codex_image_choices WHERE batch_id=?', (key,))
+
+    def copies(self, key):
+        return self.library.query('SELECT * FROM codex_copy_candidates WHERE batch_id=? ORDER BY rowid DESC', (key,))
+
+    def images(self, key):
+        values=self.library.query('''SELECT v.*,a.path,a.sha256,COALESCE(m.value,r.result) AS result_json FROM codex_image_candidates v JOIN assets a ON a.id=v.asset_id
+            LEFT JOIN codex_rounds r ON r.id=v.round_id LEFT JOIN app_meta m ON m.key='codex_recovered_image:'||r.id
+            WHERE v.batch_id=? ORDER BY v.rowid DESC''', (key,))
+        for value in values:
+            value['image_review']=json.loads(value.pop('result_json') or '{}').get('image_review')
+        return values
+
+    @staticmethod
+    def guard(c,batch,idle=False):
+        """Repeat the package checkpoint inside the transaction that mutates it."""
+        from .content_audits import product,media,derived
+        live=rows(c,'SELECT * FROM codex_batches WHERE id=?',(batch['id'],))
+        if not live or not live[0]['active'] or any(live[0][k]!=batch[k] for k in ('request_sha','copy_revision','media')):
+            raise ValueError('Codex 任务包已变化，请重新查看。')
+        if product(c,batch['draft_id'])!=json.loads(batch['request'])['product']:
+            raise ValueError('商品资料已变化，请重新准备任务包。')
+        current=sorted(media(c,batch['draft_id']),key=lambda s:s['id'])
+        expected=json.loads(batch['media'])
+        if len(current)!=len(expected) or any(a['slot']!=b['id'] or a['source']!=b['source_asset_id'] or
+            (a['version']!=b['adopted_version_id'] and not derived(c,b['id'],b['adopted_version_id'],a['version'])) for a,b in zip(expected,current)):
+            raise ValueError('当前图片版本已变化，请重新准备任务包。')
+        copy=c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(batch['draft_id'],)).fetchone()
+        if not copy or copy[0]!=batch['copy_revision']:raise ValueError('当前文案已变化，请重新准备任务包。')
+        if idle and c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND state IN ('queued','running')",(batch['id'],)).fetchone():
+            raise ValueError('Codex 仍在运行，请等待或停止后审核。')
+
+    def compatible(self, batch, *, copy=True):
+        if not batch['active']:
+            raise ValueError('这是已归档的任务包，请使用当前任务包。')
+        detail = self.production.detail(batch['track_id'], batch['draft_id'])
+        request = json.loads(batch['request'])
+        if {k:v for k,v in detail['product'].items() if k != 'updated'} != request['product']:
+            raise ValueError('商品资料已变化，请重新准备 Codex 任务包。')
+        current = media_identity(detail)
+        expected = json.loads(batch['media'])
+        if len(current) != len(expected):
+            raise ValueError('用图已增删，请重新准备 Codex 任务包。')
+        from .content_audits import derived
+        def validate(c):
+            for before, after in zip(expected, current):
+                if before['slot'] != after['slot'] or before['source'] != after['source']:
+                    return False
+                if before['version'] != after['version'] and not derived(c, after['slot'], after['version'], before['version']):
+                    return False
+            return True
+        if not self.db.submit(validate).result():
+            raise ValueError('当前图片版本已变化，请重新准备 Codex 任务包。')
+        current_copy = Copywriting(self.library).get(batch['track_id'], batch['draft_id'])['current']
+        if copy and current_copy['revision'] != batch['copy_revision']:
+            raise ValueError('当前文案已变化，请重新准备 Codex 任务包。')
+        return detail, current_copy
+
+    def original_target(self,slot,root,position,existing=None):
+        from .skill_jobs import verify_image
+        source,origin=self.production.original_image(slot)
+        if existing and existing['sha256']==origin['sha256']:
+            return {**existing,**origin,'edit_base':'initial_original'}
+        destination=root/'input'/('original-'+slot['id']+source.suffix.lower())
+        if destination.exists():verify_image(destination,origin['sha256'])
+        else:
+            shutil.copyfile(source,destination);verify_image(destination,origin['sha256'])
+        return dict(slot_id=slot['id'],position=position,path=destination.relative_to(root).as_posix(),
+                    edit_base='initial_original',**origin)
+
+    def prepare(self, track, draft, settings):
+        from .skill_jobs import SkillJobs
+        from .storage import write_json
+        with self.library.lock:
+            if self.library.query("SELECT r.id FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')", (draft,)):
+                raise ValueError('本篇 Codex 仍在运行，不能重新准备。')
+            detail = self.production.detail(track, draft)
+            current = Copywriting(self.library).get(track, draft)['current']
+            config = SkillJobs(self.library).preferences(detail['product']['id'])
+            slots = [s for s in detail['slots'] if s['active']]
+            if not slots:
+                raise ValueError('请至少保留一张目标图片。')
+            from . import manual_notes
+            if not manual_notes.ENABLED and not config.get('product_paths'):
+                raise ValueError('请先补充商品参考图。')
+            key = uuid4().hex
+            root = self.directory(key)
+            (root/'input').mkdir(parents=True)
+            (root/'output').mkdir()
+            def copy(path, label):
+                from .skill_jobs import verify_image
+                path = Path(path)
+                verify_image(path)
+                destination = root/'input'/(label+path.suffix.lower())
+                shutil.copyfile(path, destination)
+                if sha(path) != sha(destination):
+                    raise ValueError('素材复制核验失败。')
+                return dict(path=destination.relative_to(root).as_posix(), sha256=sha(destination))
+            references = [dict(role=role, **copy(p,f'{role}-{i}')) for role in ('product','wearing') for i,p in enumerate(config.get(role+'_paths', []))]
+            targets = [self.original_target(s,root,i+1) for i,s in enumerate(slots)]
+            request = dict(protocol_version=2, batch_id=key, draft_id=draft,
+                product={k:v for k,v in detail['product'].items() if k!='updated'},
+                original={f:current[f] for f in FIELDS}, references=references, targets=targets,
+                instructions=config.get('instructions',''), product_size=config.get('product_size',''),
+                prompts=Copywriting(self.library).preferences(track)['prompts'], settings=settings,
+                manual=manual_notes.ENABLED)
+            write_json(root/'request.json', request)
+            def save(c):
+                c.execute('UPDATE codex_batches SET active=0 WHERE draft_id=?', (draft,))
+                c.execute('INSERT INTO codex_batches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (key,draft,track,detail['product']['id'],encode(request),sha(root/'request.json'),current['revision'],
+                     encode(media_identity(detail)),None,'prepared','任务包已准备',1,now(),now()))
+            self.db.submit(save).result()
+            return self.batch(key)
+
+    def start_round(self, key, kind, fields=None, feedback='', candidate=None, slot=None,session_config=None):
+        from .storage import write_json
+        with self.library.lock:
+            batch = self.batch(key)
+            detail, current = self.compatible(batch)
+            if sha(self.directory(key)/'request.json') != batch['request_sha']:
+                raise ValueError('任务包输入清单已变化。')
+            if kind not in ('copy','image'):
+                raise ValueError('未知 Codex 阶段。')
+            if kind == 'image':
+                from .content_audits import status
+                if not self.db.submit(lambda c: status(c,batch['draft_id'])['copy']).result():
+                    raise ValueError('请先审核确认当前文案，再开始图片。')
+            request = json.loads(batch['request'])
+            paths = request['references'] + request['targets']
+            for item in paths:
+                from .skill_jobs import safe_path, verify_image
+                verify_image(safe_path(self.directory(key),item['path']), item['sha256'])
+            fields = list(FIELDS) if fields is None else fields
+            if kind == 'copy' and (not fields or any(f not in FIELDS for f in fields)):
+                raise ValueError('请选择要改写的字段。')
+            target = next((t for t in request['targets'] if t['slot_id']==slot), None)
+            if kind=='copy':target=request['targets'][0]
+            if kind == 'image' and not target:
+                raise ValueError('目标图片不属于此包。')
+            active={s['id']:s for s in detail['slots'] if s['active']}
+            if target and target['slot_id'] in active:
+                target=self.original_target(active[target['slot_id']],self.directory(key),target['position'],target)
+            ordinal = len(self.rounds(key))+1
+            identity = uuid4().hex
+            payload = dict(batch_id=key, round_id=identity, round_no=ordinal, kind=kind, slot_id=slot,
+                fields=fields, feedback=feedback, values={f:current[f] for f in FIELDS}, candidate=candidate,
+                product=request['product'], references=request['references'], target=target,
+                instructions=request['instructions'], prompts=request['prompts'], manual=request['manual'])
+            payload['product_size'] = request['product_size']
+            if kind=='image' and not request['manual']:
+                payload['image_review_required']=True;payload['wearing_layout_policy']='reference_priority'
+            if kind=='image':payload['image_handoff_required']=True
+            payload_sha = __import__('hashlib').sha256(encode(payload).encode('utf-8')).hexdigest()
+            payload['request_sha256'] = payload_sha
+            def save(c):
+                c.execute('BEGIN IMMEDIATE')
+                self.guard(c,batch)
+                if kind=='image' and not status(c,batch['draft_id'])['copy']:
+                    raise ValueError('当前文案尚未审核，请重新确认。')
+                if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():
+                    raise ValueError('已有 Codex 请求在处理，请等待或停止后再开始。')
+                from .codex_sessions import reserve
+                reserve(c,batch,payload,session_config or request['settings'])
+                c.execute('INSERT INTO codex_rounds VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (identity,key,ordinal,kind,slot,encode(payload),payload_sha,'queued','', '',now(),now()))
+                if kind == 'image':
+                    c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?", (batch['draft_id'],))
+                c.execute("UPDATE codex_batches SET state='running',message='正在处理',updated=? WHERE id=?", (now(),key))
+            self.db.submit(save).result()
+            return self.round(identity)
+
+    def round(self, identity):
+        return self.library.query('SELECT * FROM codex_rounds WHERE id=?', (identity,))[0]
+
+    def set_session(self, round_id, session):
+        from uuid import UUID
+        UUID(session)
+        record = self.round(round_id)
+        def save(c):
+            current = c.execute('SELECT session_id FROM codex_batches WHERE id=?',(record['batch_id'],)).fetchone()[0]
+            if current and current != session:
+                raise ValueError('会话身份不匹配，已停止。')
+            from .codex_sessions import record_session
+            record_session(c,record['batch_id'],session)
+            c.execute('UPDATE codex_batches SET session_id=? WHERE id=?',(session,record['batch_id']))
+        self.db.submit(save).result()
+
+    def shared_session(self,key):
+        from .codex_sessions import info
+        return self.db.submit(lambda c:info(c,key)).result()
+
+    def mark_running(self, identity):
+        self.db.submit(lambda c:c.execute("UPDATE codex_rounds SET state='running',updated=? WHERE id=? AND state='queued'",(now(),identity))).result()
+
+    def pending_handoff(self,key):
+        for record in self.rounds(key):
+            if record['kind']=='image' and not self.library.query('SELECT id FROM codex_image_candidates WHERE round_id=?',(record['id'],)):
+                path=self.directory(key)/'rounds'/f"{record['ordinal']:04d}-image"/'image-receipt.json'
+                if path.is_file():return record
+
+    def recover_handoff(self,identity,result):
+        from .codex_image_handoff import receive
+        from .content_audits import status
+        record=self.round(identity);batch=self.batch(record['batch_id'])
+        if record['kind']!='image' or record['state'] in ('queued','running'):raise ValueError('本轮尚未结束，不能恢复图片交接。')
+        self.compatible(batch);receive(self,record,result)
+        request=json.loads(record['request'])
+        for field in ('batch_id','round_id','request_sha256','kind','slot_id'):
+            if result.get(field)!=request[field]:raise ValueError('恢复结果身份不匹配。')
+        if any(result.get(f)!=request['values'][f] for f in FIELDS):raise ValueError('恢复结果改变了已确认文案。')
+        asset=self.library.stage_asset(ImageInput(result['saved_image']))
+        if asset['sha256']!=result['image_sha256']:raise ValueError('交接期间图片哈希变化。')
+        def save(c):
+            c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True)
+            if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():raise ValueError('请先等待当前请求结束。')
+            if not status(c,batch['draft_id'])['copy']:raise ValueError('文案审核已失效，不能接收旧图片。')
+            existing=c.execute('SELECT id FROM codex_image_candidates WHERE round_id=?',(identity,)).fetchone()
+            if existing:return existing[0]
+            self.library.register(c,[asset]);candidate=uuid4().hex
+            c.execute('INSERT INTO codex_image_candidates VALUES (?,?,?,?,?,?,?)',(candidate,batch['id'],identity,record['slot_id'],asset['id'],None,now()))
+            c.execute('INSERT OR REPLACE INTO codex_image_choices VALUES (?,?,?,0,?)',(batch['id'],record['slot_id'],candidate,''))
+            c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)',('codex_recovered_image:'+identity,encode(result)))
+            c.execute("UPDATE codex_batches SET state='awaiting_review',message='已有图片已完成交接，请审核',updated=? WHERE id=?",(now(),batch['id']))
+            return candidate
+        with self.library.lock:return self.db.submit(save).result()
+
+    def finish_round(self, identity, result=None, error='', state='failed'):
+        record = self.round(identity)
+        batch = self.batch(record['batch_id'])
+        if record['state'] not in ('queued','running'):
+            raise ValueError('本轮已收尾，拒绝迟到结果。')
+        asset = None
+        if not error:
+            self.compatible(batch)
+            request = json.loads(record['request'])
+            for field, expected in (('batch_id',batch['id']),('round_id',identity),('request_sha256',record['request_sha']),('kind',record['kind']),('slot_id',record['slot_id'])):
+                if result.get(field) != expected:
+                    raise ValueError('返回身份不匹配：'+field)
+            if record['kind'] == 'image':
+                if any(result.get(f)!=request['values'][f] for f in FIELDS):
+                    raise ValueError('图片阶段改变了已确认文案。')
+                if result.get('image_status')!='generated' or not result.get('saved_image'):
+                    raise ValueError(result.get('image_error') or '没有有效图片结果。')
+                if request.get('image_handoff_required'):
+                    from .codex_image_handoff import receive
+                    receive(self,record,result)
+                from .skill_jobs import safe_path, verify_image
+                saved = Path(result['saved_image']).resolve()
+                if not saved.is_relative_to((self.directory(batch['id'])/'output').resolve()):
+                    raise ValueError('图片结果超出当前任务包。')
+                verify_image(saved,result['image_sha256'])
+                asset = self.library.stage_asset(ImageInput(str(saved)))
+                if asset['sha256'] != result['image_sha256']:
+                    raise ValueError('图片结果哈希变化。')
+            else:
+                if result.get('image_status')!='not_requested':
+                    raise ValueError('文案阶段不能生成图片。')
+                values = {f:result[f] for f in FIELDS}
+                if any(not isinstance(value,str) for value in values.values()):
+                    raise ValueError('文案格式无效。')
+                if any(values[f]!=request['values'][f] for f in FIELDS if f not in request['fields']):
+                    raise ValueError('Codex 改动了未勾选字段。')
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            if c.execute('SELECT state FROM codex_rounds WHERE id=?',(identity,)).fetchone()[0] not in ('queued','running'):
+                raise ValueError('本轮已结束。')
+            if not error:
+                self.guard(c,batch)
+                from .codex_sessions import mark_seeded
+                mark_seeded(c,batch['id'])
+                if record['kind']=='image':
+                    from .content_audits import status
+                    if not status(c,batch['draft_id'])['copy']:raise ValueError('文案审核已失效，图片仅保留日志。')
+                if asset:
+                    self.library.register(c,[asset])
+                    candidate = uuid4().hex
+                    c.execute('INSERT INTO codex_image_candidates VALUES (?,?,?,?,?,?,?)', (candidate,batch['id'],identity,record['slot_id'],asset['id'],None,now()))
+                    c.execute('INSERT OR REPLACE INTO codex_image_choices VALUES (?,?,?,0,?)',(batch['id'],record['slot_id'],candidate,''))
+                else:
+                    c.execute('INSERT INTO codex_copy_candidates VALUES (?,?,?,?,?,?,?)', (uuid4().hex,batch['id'],identity,encode(values),1,None,now()))
+            c.execute('UPDATE codex_rounds SET state=?,result=?,error=?,updated=? WHERE id=?',('succeeded' if not error else state,encode(result or {}),error,now(),identity))
+            c.execute('UPDATE codex_batches SET state=?,message=?,updated=? WHERE id=?',('awaiting_review' if not error else state,'候选已返回，请审核' if not error else error,now(),batch['id']))
+        with self.library.lock:
+            self.db.submit(save).result()
+
+    def save_copy(self, candidate_id, revision, values):
+        if set(values)!=set(FIELDS) or any(not isinstance(v,str) for v in values.values()):
+            raise ValueError('候选文案格式无效。')
+        def save(c):
+            found=c.execute('SELECT revision,adopted_revision,batch_id FROM codex_copy_candidates WHERE id=?',(candidate_id,)).fetchone()
+            if not found or found[0] != revision:
+                raise ValueError('候选已变化，请重新查看。')
+            if found[1] is not None:
+                c.execute('''UPDATE content_audits SET copy_revision=NULL WHERE copy_revision=?
+                    AND draft_id=(SELECT draft_id FROM codex_batches WHERE id=?)''',(found[1],found[2]))
+            c.execute('UPDATE codex_copy_candidates SET values_json=?,revision=revision+1,adopted_revision=NULL WHERE id=?',(encode(values),candidate_id))
+        self.db.submit(save).result()
+        return revision+1
+
+    def adopt_copy(self, key, candidate_id=None):
+        from . import content_audits
+        from .title_policy import count_title
+        with self.library.lock:
+            batch = self.batch(key)
+            _, current = self.compatible(batch)
+            candidates = self.copies(key)
+            selected = next((x for x in candidates if x['id']==candidate_id),None) if candidate_id else None
+            if candidate_id and selected is None:
+                raise ValueError('文案候选不属于此任务包。')
+            values = json.loads(selected['values_json']) if selected else {f:current[f] for f in FIELDS}
+            if not values['title'].strip() or not values['body'].strip() or count_title(values['title']) > 20:
+                raise ValueError('请填写正文与20字以内标题，再审核文案。')
+            def save(c):
+                c.execute('BEGIN IMMEDIATE')
+                self.guard(c,batch,idle=True)
+                actual = Copywriting.require(c,batch['track_id'],batch['draft_id'])
+                if actual['revision'] != batch['copy_revision']:
+                    raise ValueError('当前文案已变化。')
+                if selected:
+                    live = rows(c,'SELECT * FROM codex_copy_candidates WHERE id=?',(candidate_id,))[0]
+                    if live['revision'] != selected['revision']:
+                        raise ValueError('候选已变化。')
+                    revision = Copywriting.update(c,batch['draft_id'],actual,values,'采用 Codex 结果 '+candidate_id)
+                    c.execute('UPDATE codex_copy_candidates SET adopted_revision=? WHERE id=?',(revision,candidate_id))
+                else:
+                    revision = actual['revision']
+                content_audits.confirm(c,batch['draft_id'],'copy')
+                c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)',(batch['draft_id'],))
+                c.execute('UPDATE content_confirmations SET copy_revision=? WHERE draft_id=?',(revision,batch['draft_id']))
+                c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?',(revision,key))
+            self.db.submit(save).result()
+
+    def select_image(self, key, slot, candidate_id=None, redo=None, feedback=None, clear=False):
+        def save(c):
+            batch=rows(c,'SELECT * FROM codex_batches WHERE id=? AND active=1',(key,))
+            if not batch or not c.execute('SELECT 1 FROM image_slots WHERE id=? AND draft_id=? AND active=1',(slot,batch[0]['draft_id'])).fetchone():
+                raise ValueError('图片或任务包已变化。')
+            if c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND state IN ('queued','running')",(key,)).fetchone():
+                raise ValueError('Codex 处理中不能更改图片选择。')
+            c.execute('INSERT OR IGNORE INTO codex_image_choices(batch_id,slot_id) VALUES (?,?)',(key,slot))
+            current=rows(c,'SELECT * FROM codex_image_choices WHERE batch_id=? AND slot_id=?',(key,slot))[0]
+            changed=(candidate_id is not None and candidate_id!=current['selected_id']) or (clear and current['selected_id'] is not None) or (redo is not None and bool(redo)!=bool(current['redo'])) or (feedback is not None and feedback!=current['feedback'])
+            if not changed:return
+            if clear:c.execute('UPDATE codex_image_choices SET selected_id=NULL WHERE batch_id=? AND slot_id=?',(key,slot))
+            if candidate_id is not None:
+                if not c.execute('SELECT 1 FROM codex_image_candidates WHERE id=? AND batch_id=? AND slot_id=?',(candidate_id,key,slot)).fetchone():
+                    raise ValueError('图片候选不匹配。')
+                c.execute('UPDATE codex_image_choices SET selected_id=? WHERE batch_id=? AND slot_id=?',(candidate_id,key,slot))
+            if redo is not None:
+                c.execute('UPDATE codex_image_choices SET redo=? WHERE batch_id=? AND slot_id=?',(int(redo),key,slot))
+            if feedback is not None:
+                c.execute('UPDATE codex_image_choices SET feedback=? WHERE batch_id=? AND slot_id=?',(feedback,key,slot))
+            draft = c.execute('SELECT draft_id FROM codex_batches WHERE id=?',(key,)).fetchone()[0]
+            c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?",(draft,))
+        self.db.submit(save).result()
+
+    def adopt_images(self, key):
+        from . import content_audits
+        with self.library.lock:
+            batch = self.batch(key)
+            detail, _ = self.compatible(batch)
+            choices = {x['slot_id']:x for x in self.choices(key)}
+            candidates = {x['id']:x for x in self.images(key)}
+            active = [s for s in detail['slots'] if s['active']]
+            selected = []
+            for slot in active:
+                choice = choices.get(slot['id'],{})
+                candidate = candidates.get(choice.get('selected_id'))
+                if not candidate or choice.get('redo'):
+                    raise ValueError('请先完成并审核全部图片，仍有未生成或需重做的图片。')
+                path = self.library.paths([candidate['asset_id']])[0]
+                if sha(path) != candidate['sha256']:
+                    raise ValueError('候选图片文件已变化。')
+                selected.append(candidate)
+            def change(c,draft):
+                self.guard(c,batch,idle=True)
+                live_choices={v['slot_id']:v for v in rows(c,'SELECT * FROM codex_image_choices WHERE batch_id=?',(key,))}
+                if live_choices!=choices:raise ValueError('图片选择已变化，请重新审核。')
+                if not content_audits.status(c,batch['draft_id'])['copy']:
+                    raise ValueError('当前文案还未审核确认。')
+                for value in selected:
+                    version = value['adopted_version']
+                    if not version:
+                        version = uuid4().hex
+                        c.execute('INSERT INTO image_versions VALUES (?,?,?,?,?)',(version,value['slot_id'],value['asset_id'],now(),'Codex AI 成品'))
+                        c.execute('UPDATE codex_image_candidates SET adopted_version=? WHERE id=?',(version,value['id']))
+                    current=c.execute('SELECT adopted_version_id FROM image_slots WHERE id=?',(value['slot_id'],)).fetchone()[0]
+                    if not content_audits.derived(c,value['slot_id'],current,version):
+                        c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?',(version,value['slot_id']))
+                content_audits.confirm(c,batch['draft_id'],'image')
+                checkpoint = sorted([dict(slot=s['id'],source=s['source_asset_id'],version=c.execute('SELECT adopted_version_id FROM image_slots WHERE id=?',(s['id'],)).fetchone()[0]) for s in active],key=lambda x:x['slot'])
+                c.execute('UPDATE codex_batches SET media=? WHERE id=?',(encode(checkpoint),key))
+            self.production._edit(batch['track_id'],batch['draft_id'],detail['draft']['revision'],'审核采用 Codex 全部图片',change)

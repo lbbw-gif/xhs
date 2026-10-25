@@ -58,7 +58,8 @@ def test_each_field_is_separate_latest_draft_and_unselected_unchanged(setup, mas
         assert req.full_url.endswith('/v1/chat/completions')
         assert req.get_header('Authorization') == 'Bearer synthetic-secret'
         assert body['response_format'] == {'type': 'json_object'} and body['temperature'] == .7
-        assert body['messages'][0]['content'] == prompts[f]
+        from xhs_assistant.content_policies import topic_rule
+        assert body['messages'][0]['content'] == (topic_rule(prompts[f]) if f=='topics' else prompts[f])
         assert values[f] in body['messages'][1]['content']
         assert all(values[other] not in body['messages'][1]['content'] for other in FIELDS if other != f)
     assert {f: s.get(track, key)['current'][f] for f in FIELDS} == values

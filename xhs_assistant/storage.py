@@ -161,6 +161,8 @@ class Runtime:
             self.logger.setLevel(logging.INFO)
             self.logger.propagate = False
             self.db = Database(self.root / "xhs.sqlite3")
+            self.db.submit(lambda c: c.execute("UPDATE codex_rounds SET state='interrupted',error='上次请求中断；未自动恢复，请手动继续。' WHERE state IN ('queued','running')")).result()
+            self.db.submit(lambda c: c.execute("UPDATE codex_batches SET state='interrupted',message='上次处理已中断，请手动继续。' WHERE state='running'")).result()
             self.db.submit(lambda c: c.execute("UPDATE provenance_checks SET state='interrupted',message='上次检测中断；未自动重发，请手动补检测。' WHERE state IN ('queued','running')")).result()
             self.db.submit(lambda c: c.execute("UPDATE image_jobs SET state='interrupted',message='上次运行中断，请手动重试。' WHERE state IN ('queued','running')")).result()
             self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET state='interrupted',error='上次运行中断；未自动重试，请核对后手动重新发起。' WHERE state='running'")).result()

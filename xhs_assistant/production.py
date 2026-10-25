@@ -33,6 +33,8 @@ class Production:
             for key in keys:
                 draft = c.execute('SELECT item_id FROM drafts WHERE id=? AND track_id=?', (key,track)).fetchone()
                 if not draft: raise ValueError('任务不存在或不属于当前赛道，请刷新后重试。')
+                if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
+                    raise ValueError('Codex 正在处理，请先停止后再删除任务。')
                 if c.execute('SELECT 1 FROM publication_plan_items WHERE draft_id=?', (key,)).fetchone():
                     raise ValueError('任务被发布计划或历史记录引用，不能删除；整批任务均已保留。')
                 if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state IN ('succeeded','uncertain')", (key,)).fetchone():
@@ -215,6 +217,12 @@ class Production:
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count
             FROM drafts d JOIN products p ON p.id=d.product_id JOIN plan_items pi ON pi.id=d.item_id
             JOIN production_plans pl ON pl.id=pi.plan_id WHERE d.track_id=? ORDER BY d.rowid DESC''', (track,))
+        from .content_audits import status
+        audits=self.db.submit(lambda c:{r['id']:status(c,r['id']) for r in records}).result()
+        for record in records:
+            value=audits[record['id']]
+            record.update(copy_confirmed=value['copy'],images_confirmed=value['images'])
+            if record['review_state']=='可用成稿' and not all(value.values()):record['review_state']='待审核'
         return [decorate(record) for record in records]
 
     def detail(self, track, draft_id):
@@ -235,12 +243,29 @@ class Production:
                 'slots': slots, 'source': source[0] if source else None,
                 'revisions': self.library.query('SELECT * FROM draft_revisions WHERE draft_id=? ORDER BY revision DESC', (draft_id,))}
 
+    def original_image(self,slot):
+        """The immutable source, or earliest user import for a source-less manual slot."""
+        asset=slot['source_asset_id'];version=None;kind='reference_original'
+        if not asset:
+            first=next((v for v in reversed(slot['versions']) if v['origin']=='外部成品导入'),None)
+            if not first:raise ValueError('找不到此图片最初的原图，不能用 AI 成品代替重做底图。')
+            asset=first['asset_id'];version=first['id'];kind='first_user_import'
+        path=self.library.paths([asset])[0]
+        record=self.library.query('SELECT sha256 FROM assets WHERE id=?',(asset,))[0]
+        from .skill_jobs import verify_image
+        verify_image(path,record['sha256'])
+        return path,dict(origin_asset_id=asset,origin_kind=kind,source_version=version,sha256=record['sha256'])
+
     def _edit(self, track, draft_id, expected_revision, reason, change):
         def save(c):
             found = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (draft_id, track))
             if not found or found[0]['revision'] != expected_revision:
                 raise ValueError('任务已变化，请重新选择任务后再操作。')
+            from .content_audits import media
+            before=media(c,draft_id)
             change(c, found[0])
+            if before!=media(c,draft_id) and reason not in ('审核采用 Codex 全部图片','采用 CtrlRegen 处理结果','使用本篇已有处理结果'):
+                c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?",(draft_id,))
             c.execute('UPDATE drafts SET revision=revision+1,updated=? WHERE id=?', (now(), draft_id))
             self._snapshot(c, draft_id, reason)
         with self.library.lock:

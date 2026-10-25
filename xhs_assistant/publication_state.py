@@ -29,6 +29,8 @@ class PublicationState:
         if c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')", (key,)).fetchone():
             raise FillError('本篇图片仍在处理，请等待完成。')
         snapshot = Review._snapshot(c, track, key)
+        from .content_audits import require
+        require(c,key,self.library.root,clean=True)
         approved = c.execute('SELECT snapshot FROM reviews WHERE draft_id=? AND valid=1', (key,)).fetchone()
         if not approved or json.loads(approved[0]) != snapshot:
             raise FillError('请先完成当前图文的成稿确认，再发布。')

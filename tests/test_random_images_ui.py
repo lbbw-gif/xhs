@@ -22,7 +22,7 @@ def test_random_button_updates_both_steps_preserves_copy_and_survives_restart(tm
         old_batch=SkillJobs(host.service).prepare(track,key,{})
         other=ui.service.detail(track,keys[1])
         ui.reload(key);settle(host);ui.content_flow.switch(1);APP.processEvents()
-        assert ui.content_flow.index==1 and ui.content_flow.random_images.isEnabled()
+        assert ui.content_flow.index==0 and ui.content_flow.random_images.isEnabled()
         original=[s['path'] for s in ui.active_slots()]
         calls=[]
         def adopt_dialog(dialog):
@@ -31,7 +31,7 @@ def test_random_button_updates_both_steps_preserves_copy_and_survives_restart(tm
             dialog.adopt()
         monkeypatch.setattr(MaterialDialog,'exec',adopt_dialog)
         ui.content_flow.random_images.click();settle(host);APP.processEvents()
-        assert calls==['images'] and ui.content_flow.index==1
+        assert calls==['images'] and ui.content_flow.index==0
         expected=[s['path'] for s in ui.active_slots()]
         assert expected!=original and len(expected)!=len(original)
         assert [s['path'] for s in ui.content_flow.preview_slots]==expected

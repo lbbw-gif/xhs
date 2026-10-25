@@ -300,6 +300,8 @@ class CopyWorkbench(QDialog):
 
     def flush(self):
         self.autosave.stop()
+        flow=getattr(self.owner,'content_flow',None) if self.embedded else None
+        if flow and hasattr(flow,'panel') and not flow.panel.flush():return False
         if not self.flush_candidate():return False
         if not self.key or not self.dirty: return True
         self.save_status.setText('正在保存…')

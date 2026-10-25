@@ -9,6 +9,7 @@ from xhs_assistant.review import Review
 from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.library import Library
 from xhs_assistant.storage import Runtime
+from content_fixtures import reviewed
 
 
 def ready(scene):
@@ -40,7 +41,7 @@ def test_requires_successful_adoption_and_complete_copy(scene):
     assert not review.preview(track, key)['errors']
     assert p.list_drafts(track)[0]['review_state'] == '待审核'
     copy = Copywriting(lib); copy.save(track, key, 1, {'title': ' ', 'body': ''})
-    assert len(review.preview(track, key)['errors']) == 2
+    assert len(review.preview(track, key)['errors']) == 3  # Content errors plus withdrawn text approval.
     with pytest.raises(ValueError): review.approve(track, key, review.preview(track, key)['snapshot'])
 
 
@@ -95,6 +96,7 @@ def test_restart_backup_restore_retains_current_and_old_snapshots(scene, tmp_pat
     review, track, key = ready(scene); runtime, lib, *_ = scene
     first = review.preview(track, key)['snapshot']; review.approve(track, key, first)
     Copywriting(lib).save(track, key, first['copy_revision'], {'body': '新的正文'})
+    reviewed(lib,track,key,materialize=False)
     second = review.preview(track, key)['snapshot']; review.approve(track, key, second)
     archive = tmp_path/'review.zip'; lib.backup(archive); restored = tmp_path/'restored'; Library.restore(archive, restored)
     root = lib.root; runtime.close()

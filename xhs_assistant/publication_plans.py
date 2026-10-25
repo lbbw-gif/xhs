@@ -163,6 +163,8 @@ class PublicationPlans:
         if c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')", (key,)).fetchone():
             raise ValueError('成稿图片仍在处理。')
         snapshot = Review._snapshot(c,track,key)
+        from .content_audits import require
+        require(c,key,self.library.root,clean=True)
         approved = c.execute('SELECT snapshot FROM reviews WHERE draft_id=? AND valid=1', (key,)).fetchone()
         if not approved or json.loads(approved[0]) != snapshot:
             raise ValueError('当前成稿尚未确认或已变化。')

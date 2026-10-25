@@ -29,16 +29,13 @@ try {
     $releasePath = Join-Path $projectRoot ('dist\' + $releaseName)
     New-Item -ItemType Directory -Path $releasePath -ErrorAction Stop | Out-Null
     Get-ChildItem -LiteralPath $stageDirectory | Copy-Item -Destination $releasePath -Recurse
-    $zipPath = $releasePath + '.zip'
-    Compress-Archive -LiteralPath $releasePath -DestinationPath $zipPath
     $manifest = @{
-        version=$report.version; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$zipPath;
-        archive_sha256=(Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash;
+        version=$report.version; executable=(Join-Path $releasePath '小红书助手.exe'); archive=$null;
+        delivery='program_directory';
         packaged_self_test=(Join-Path $checkPath 'self-test.json')
     }
     $manifest | ConvertTo-Json | Set-Content -LiteralPath 'artifacts\latest-build.json' -Encoding UTF8
     Write-Output $manifest.executable
-    Write-Output $zipPath
 } finally {
     $env:PATH = $oldPath
     Pop-Location

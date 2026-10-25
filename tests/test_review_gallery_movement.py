@@ -7,6 +7,7 @@ from PySide6.QtTest import QTest
 
 from test_production_ui import APP, settle
 from test_six_feedback_ui import workspace
+from content_fixtures import reviewed
 
 
 @pytest.fixture
@@ -16,12 +17,20 @@ def preview_workspace(workspace, monkeypatch):
     QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc')
     APP.setFont(QFont('Microsoft YaHei', 10))
     original_state = type(ui.content_flow.service).state
+    reviewed(ui.host.service,workspace[3],ui.copy.key)
+    original_require=type(ui.content_flow.service).require_reviewed
+    monkeypatch.setattr(type(ui.content_flow.service),'require_reviewed',lambda self,t,k,clean=False:original_require(self,t,k,clean=False))
     monkeypatch.setattr(type(ui.content_flow.service), 'state',
                         lambda self, *args: {**original_state(self, *args), 'clean': True})
     monkeypatch.setattr(type(ui.content_flow.service), 'require_clean', lambda *args: None)
     ui.content_flow.switch(3); APP.processEvents()
     assert ui.content_flow.index == 3
     return workspace
+
+
+def reenter(ui,track,key):
+    reviewed(ui.host.service,track,key,materialize=False)
+    ui.content_flow.switch(3);APP.processEvents()
 
 
 @pytest.mark.parametrize('offset', [QPoint(110, 0), QPoint(0, 28)])
@@ -54,6 +63,7 @@ def test_preview_buttons_save_order_and_keep_selected_image(preview_workspace, t
     original = [s['id'] for s in preview.slots]
     preview.gallery.setCurrentRow(1)
     menu_action(preview.image_menu,'cover').trigger(); settle(host)
+    reenter(ui,track,keys[0])
     expected = [original[1], original[0]]
     assert [s['id'] for s in preview.slots] == expected
     assert preview.gallery.currentRow() == 0
@@ -65,6 +75,7 @@ def test_preview_buttons_save_order_and_keep_selected_image(preview_workspace, t
     assert [s['id'] for s in preview.slots] == expected
     preview.gallery.setCurrentRow(0)
     menu_action(preview.image_menu,'next').trigger(); settle(host)
+    reenter(ui,track,keys[0])
     assert [s['id'] for s in preview.slots] == original
     assert preview.gallery.currentRow() == 1
     for width in (1180, 1920):

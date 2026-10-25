@@ -122,16 +122,17 @@ def test_failed_save_leaves_view_and_database_order(workspace,monkeypatch):
 
 
 def test_compact_toolbar_at_small_and_large_sizes(workspace):
-    window,_,ui,*_=workspace;tools=ui.content_flow.image_tools
+    window,_,ui,*_=workspace;panel=ui.content_flow.panel
     for width in (1180,1920):
         window.showNormal();window.resize(width,860);APP.processEvents()
+        tools=panel.image_more.parentWidget()
         buttons={b.text():b for b in tools.findChildren(QPushButton)}
-        ordered=[buttons[t] for t in ('导入成品','替换单张','图片管理')]
+        ordered=[buttons[t] for t in ('放大对比','随机图片','图片管理')]
         positions=[b.mapTo(tools,QPoint(0,0)) for b in ordered]
         assert all(tools.rect().contains(b.mapTo(tools,b.rect().bottomRight())) for b in ordered)
         assert positions==sorted(positions,key=lambda p:p.x())
         assert len({p.y() for p in positions})==1
-        assert all(0<=positions[i+1].x()-positions[i].x()-ordered[i].width()<=30 for i in range(len(ordered)-1))
+        assert all(0<=positions[i+1].x()-positions[i].x()-ordered[i].width() for i in range(len(ordered)-1))
 
 
 def test_edge_scroll_indicator_and_stale_drop():

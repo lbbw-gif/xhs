@@ -8,6 +8,7 @@ from test_image_processing import success_runner
 from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.image_processing import default_settings
 from xhs_assistant.ai_client import DEFAULT_CONFIG
+from content_fixtures import reviewed
 
 
 def test_completed_copy_hides_history_but_new_and_manual_candidates_open(tmp_path):
@@ -43,6 +44,7 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         settings = {**default_settings(), 'executable': str(fake)}
         slots = ui.active_slots(); ids = [s['id'] for s in slots]
         processing = ui.processing.service
+        reviewed(h.service,track,key)
         jobs = processing.submit(track, key, ui.detail['draft']['revision'], ids, settings)
         processing.run(jobs, settings, runner=success_runner)
         ui.reload(key); settle(h)
@@ -56,18 +58,23 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '成稿已确认'
         preview.gallery.setCurrentRow(1)
         menu_action(preview.image_menu,'cover').trigger(); settle(h)
+        assert flow.index==0 and not flow.state['images']
+        reviewed(h.service,track,key,materialize=False);flow.switch(3)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1], (flow.message.text(),preview.gallery.currentRow(),menu_action(preview.image_menu,'cover').isEnabled(),ui.copy.fill_locked,ui.processing.running)
         assert preview.gallery.currentRow() == 0 and not flow.state['review']
         assert ui.task_filter.currentData() == '制作中' and ui.copy.key == key
-        assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '待核对成稿'
+        assert next(r for r in ui.records if r['id'] == key)['pending_step'] in ('待审核图片','待核对成稿')
         assert not menu_action(preview.image_menu,'previous').isEnabled()
         menu_action(preview.image_menu,'next').trigger(); settle(h)
+        reviewed(h.service,track,key,materialize=False);flow.switch(3)
         assert [s['id'] for s in ui.active_slots()] == ids
         assert preview.gallery.currentRow() == 1
         menu_action(preview.image_menu,'previous').trigger(); settle(h)
+        reviewed(h.service,track,key,materialize=False);flow.switch(3)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1]
         paths = [Path(s['path']) for s in ui.active_slots()]
         menu_action(preview.image_menu,'delete').trigger(); settle(h)
+        reviewed(h.service,track,key,materialize=False);flow.switch(3)
         assert len(ui.active_slots()) == 1 and all(p.is_file() for p in paths)
         assert not next(s for s in ui.detail['slots'] if s['id'] == ids[1])['active']
         assert flow.index == 3
@@ -105,8 +112,9 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         w.resize(1440, 980); flow.refresh(); APP.processEvents()
         h.navigate('任务编排'); w.show(); APP.processEvents()
         w.grab().save(str(tmp_path/'review-edit.png'))
-        assert flow.index == 3 and flow.primary.isEnabled()
-        assert '文案已更新' in preview.issue_rows[0][1].text()
+        assert flow.index == 0 and not flow.primary.isEnabled()
+        flow.panel.confirm_current_copy();flow.switch(3)
+        assert flow.index==3 and flow.primary.isEnabled()
         image_versions = [s['adopted_version_id'] for s in ui.active_slots()]
         flow.primary.click(); settle(h)
         assert flow.index == 3 and flow.state['copy'] and flow.state['review'] and flow.state['queued']

@@ -122,6 +122,8 @@ class ImageProcessing:
             if c.execute("SELECT 1 FROM image_jobs WHERE state IN ('queued','running')").fetchone():
                 raise ValueError('已有图片批次正在处理，请等待完成')
             for job in jobs:
+                from .content_audits import require
+                require(c,job['draft_id'],self.library.root)
                 job['parameters']['auto_guard'] = self.guard(c, job['draft_id'])
                 job['parameters']['replace_current'] = True
                 c.execute('INSERT INTO image_jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)',

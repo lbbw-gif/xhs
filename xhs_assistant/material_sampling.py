@@ -146,6 +146,7 @@ class MaterialSampling:
             if 'images' in values:
                 self.production._reference(c, track, sources['images'], values['images'])
                 c.execute('UPDATE image_slots SET active=0 WHERE draft_id=?', (key,))
+                c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?",(key,))
                 c.execute('UPDATE drafts SET source_version_id=?,revision=revision+1,updated=? WHERE id=?', (sources['images'], now(), key))
                 for pos, asset in enumerate(values['images']):
                     c.execute('INSERT INTO image_slots VALUES (?,?,?,?,?,?)', (uuid4().hex,key,asset,pos,1,None))

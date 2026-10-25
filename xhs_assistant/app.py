@@ -12,10 +12,23 @@ from PySide6.QtWidgets import (QApplication, QFrame, QLabel, QMainWindow,
 from . import __version__
 from .storage import Runtime, data_root, write_json
 
+_fonts_ready=False
+
+
+def prepare_fonts():
+    global _fonts_ready
+    if _fonts_ready:return
+    from PySide6.QtGui import QFontDatabase
+    for name in ('msyh.ttc','msyhbd.ttc'):
+        path=Path('C:/Windows/Fonts')/name
+        if path.is_file():QFontDatabase.addApplicationFont(str(path))
+    _fonts_ready=True
+
 
 class MainWindow(QMainWindow):
     def __init__(self, runtime):
         super().__init__()
+        prepare_fonts()
         from .library_ui import LibraryWidget
         from . import manual_notes
         self.setWindowTitle(f"小红书助手{' · 手动笔记版（不挂商品）' if manual_notes.ENABLED else ''} {__version__}")
@@ -30,6 +43,9 @@ class MainWindow(QMainWindow):
         self.last_health = runtime.db.health().result()
 
     def closeEvent(self, event):
+        flow=self.library.production.content_flow
+        if flow.panel.runtime.running or flow.panel.queue:
+            flow.panel.shutdown()
         if self.library.production.browser.running:
             self.library.status.setText('浏览器正在操作，请先停止并等待结束后关闭。')
             event.ignore(); return

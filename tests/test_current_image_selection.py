@@ -19,7 +19,7 @@ def test_selected_images_keep_old_batches_read_only_without_extra_selection(tmp_
         ui.service.import_images(track,key,detail['draft']['revision'],[ImageInput(photos[i%3]) for i in range(8)])
         ui.reload(key);settle(h)
         ui.copy.editors['title'].setPlainText('已核对标题');assert ui.copy.flush()
-        ui.content_flow.switch(1);assert ui.content_flow.index==1
+        ui.content_flow.switch(1);assert ui.content_flow.index==0
         s=SkillJobs(h.service);old=s.prepare(track,key,{})
         drain(panel);drain(panel)
         assert len(panel.rows)==10 and panel.copy_button.isEnabled()

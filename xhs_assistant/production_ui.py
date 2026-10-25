@@ -315,13 +315,13 @@ class ProductionWidget(QWidget):
         self.copy.setMinimumHeight(520 if narrow else 0)
         self.upper.setMinimumHeight(image_height+528 if narrow else image_height)
         if changed:self.upper.setSizes([image_height, 520] if narrow else [520, 760])
-        self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self,QPoint(0,0)),self.editor_scroll.viewport().size()))
+        self.loading_cover.setGeometry(QRect(self.workspaces.mapTo(self,QPoint(0,0)),self.workspaces.size()))
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Resize:
             if watched is self.editor_scroll.viewport(): self.adapt_workspace()
             elif watched is self.upper:
-                self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self,QPoint(0,0)),self.editor_scroll.viewport().size()))
+                self.loading_cover.setGeometry(QRect(self.workspaces.mapTo(self,QPoint(0,0)),self.workspaces.size()))
         return super().eventFilter(watched, event)
 
     def add_to_queue(self):
@@ -651,7 +651,7 @@ class ProductionWidget(QWidget):
         self.resample_button.setEnabled(False)
         key = item.data(Qt.UserRole)['id']; track = self.host.current_track()
         self.info.setText('正在读取所选任务…')
-        self.loading_cover.setGeometry(QRect(self.editor_scroll.viewport().mapTo(self, QPoint(0, 0)), self.editor_scroll.viewport().size())); self.loading_cover.show(); self.loading_cover.raise_(); self.loading_cover.setFocus()
+        self.loading_cover.setGeometry(QRect(self.workspaces.mapTo(self, QPoint(0, 0)), self.workspaces.size())); self.loading_cover.show(); self.loading_cover.raise_(); self.loading_cover.setFocus()
         def finish(value):
             item = self.tasks.currentItem()
             if generation != self.generation or track != self.host.current_track() or not item or item.data(Qt.UserRole)['id'] != key:

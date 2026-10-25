@@ -6,12 +6,14 @@ from PIL import Image
 from test_image_processing import scene, submit, success_runner
 from xhs_assistant.importers import ImageInput
 from xhs_assistant.review import Review
+from content_fixtures import reviewed
 
 
 def test_five_images_need_no_adoption_and_finish_once(scene):
     _, lib, production, processing, track, key, settings = scene
     source = production.detail(track, key)['slots'][0]['path']
     production.import_images(track, key, 1, [ImageInput(str(source))]*4)
+    reviewed(lib,track,key)
     jobs = processing.submit_checked(track, production.detail(track, key)['product']['id'], [key], settings)['jobs']
     processing.run(jobs, settings, runner=success_runner)
     detail = production.detail(track, key)
@@ -54,10 +56,11 @@ def test_old_jobs_are_not_auto_applied_but_one_note_can_use_existing_results(sce
     parameters = {k:v for k,v in jobs[0]['parameters'].items() if k != 'auto_guard'}
     lib.db.submit(lambda c:c.execute('UPDATE image_jobs SET parameters=? WHERE id=?', (json.dumps(parameters), jobs[0]['id']))).result()
     s.run(jobs, settings, runner=success_runner)
-    assert p.detail(t,d)['slots'][0]['adopted_version_id'] is None
+    assert p.detail(t,d)['slots'][0]['adopted_version_id']==jobs[0]['input_version']
     review = Review(lib)
     with pytest.raises(ValueError, match='当前用图'): review.finish(t,d,1,1)
     s.use_ready(t,d,1)
+    reviewed(lib,t,d,materialize=False)
     assert not review.preview(t,d)['errors']
     assert p.detail(t,d)['slots'][0]['adopted_version_id'] == s.jobs(t,d)[0]['output_version']
 
@@ -82,6 +85,7 @@ def test_only_current_notes_pending_jobs_block_finish(scene):
     with pytest.raises(ValueError, match='仍在处理'): review.approve(t,d,before)
     s.run(jobs, settings, runner=lambda *args,**kw:None)
     other = p.create_plan(p.preview(t,before['product']['id'],'boost',None,1))[0]
+    reviewed(lib,t,other)
     detail = p.detail(t,other); s.submit(t,other,1,[detail['slots'][0]['id']],settings)
     assert review.approve(t,d,before)
 
@@ -91,7 +95,7 @@ def test_picture_remove_restore_during_processing_preserves_manual_selection(sce
     jobs = submit(scene); slot = p.detail(t,d)['slots'][0]
     p.set_active(t,d,1,slot['id'],False); p.set_active(t,d,2,slot['id'],True)
     s.run(jobs,settings,runner=success_runner)
-    assert p.detail(t,d)['slots'][0]['adopted_version_id'] is None
+    assert p.detail(t,d)['slots'][0]['adopted_version_id']==jobs[0]['input_version']
 
 
 def test_auto_applied_image_can_be_replaced_and_redone_from_new_original(scene,tmp_path):

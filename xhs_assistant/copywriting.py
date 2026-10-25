@@ -12,7 +12,7 @@ DEFAULT_PROMPT = '只修改与目标商品不同的特征，其余措辞、标�
 
 
 def copy_was_edited(c, key):
-    return bool(c.execute("SELECT 1 FROM copy_history WHERE draft_id=? AND (reason='手动编辑' OR reason LIKE '采用 AI 结果 %') LIMIT 1", (key,)).fetchone())
+    return bool(c.execute("SELECT 1 FROM copy_history WHERE draft_id=? AND (reason='手动编辑' OR reason LIKE '采用 AI 结果 %' OR reason LIKE '采用 Codex 结果 %') LIMIT 1", (key,)).fetchone())
 
 
 def seed_copy(c, key):
@@ -85,7 +85,8 @@ class Copywriting:
 
     def preferences(self, track):
         found = self.library.query('SELECT value FROM copy_preferences WHERE track_id=?', (track,))
-        defaults = {'mode': 'whole', 'fields': list(FIELDS), 'prompts': {f: DEFAULT_PROMPT for f in FIELDS}}
+        from .content_policies import TOPIC_POLICY
+        defaults = {'mode': 'whole', 'fields': list(FIELDS), 'prompts': {f: TOPIC_POLICY if f=='topics' else DEFAULT_PROMPT for f in FIELDS}}
         return json.loads(found[0]['value']) if found else defaults
 
     def save_preferences(self, track, value):

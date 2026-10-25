@@ -372,6 +372,25 @@ class Library:
             check=self.audit_assets()
             if check['damaged']: raise ValueError('素材缺失或损坏，不能生成完整备份：'+str(len(check['damaged'])))
             files=[(a['path'],self.root/a['path']) for a in self.query('SELECT path FROM assets')]
+            if self.query("SELECT id FROM codex_rounds WHERE state IN ('queued','running')"):
+                raise ValueError('Codex 正在处理，请先停止或等待完成后备份。')
+            from .codex_jobs import CodexJobs
+            codex=CodexJobs(self)
+            codex_directories=[]
+            def codex_files(directory):
+                if (directory/'execution.lock').exists():raise ValueError('Codex 任务仍有执行锁，请停止并核对后备份。')
+                selected=[]
+                for p in directory.rglob('*'):
+                    if not p.is_file():continue
+                    relative=p.relative_to(directory).as_posix()
+                    from .skill_jobs import safe_path
+                    safe_path(directory,relative)
+                    selected.append((p.relative_to(self.root).as_posix(),p))
+                return selected
+            for batch in self.query('SELECT id,request_sha FROM codex_batches'):
+                directory=codex.directory(batch['id'])
+                if sha(directory/'request.json')!=batch['request_sha']:raise ValueError('Codex 输入清单哈希不符。')
+                codex_directories.append(directory);files.extend(codex_files(directory))
             from .skill_jobs import SkillJobs, safe_path
             skill=SkillJobs(self)
             skill_directories=[]
@@ -415,6 +434,9 @@ class Library:
                     raise ValueError('备份期间修图文件发生变化，请暂停后重试。')
                 if any(sha(self.root/name)!=manifest['files'][name] for name in current_skill):
                     raise ValueError('备份期间修图文件内容发生变化，请暂停后重试。')
+                current_codex={name for directory in codex_directories for name,_ in codex_files(directory)}
+                if current_codex!={name for name,_ in files if name.startswith('codex-jobs/')} or any(sha(self.root/name)!=manifest['files'][name] for name in current_codex):
+                    raise ValueError('备份期间 Codex 文件变化，请暂停后重试。')
                 # Exclusive destination creation, including race protection.
                 with destination.open('xb') as out, temporary.open('rb') as inp:
                     import shutil
@@ -438,7 +460,7 @@ class Library:
             if actual!=set(files)|{'manifest.json'} or 'xhs.sqlite3' not in files: raise ValueError('备份文件清单不一致。')
             for name in files:
                 from .manual_notes import MARKER
-                if name not in ('xhs.sqlite3',MARKER) and not name.startswith(('assets/','skill-jobs/')): raise ValueError('备份含非素材文件。')
+                if name not in ('xhs.sqlite3',MARKER) and not name.startswith(('assets/','skill-jobs/','codex-jobs/')): raise ValueError('备份含非素材文件。')
                 if hashlib.sha256(z.read(name)).hexdigest()!=files[name]: raise ValueError('备份文件校验失败：'+name)
             target.mkdir(parents=True,exist_ok=False)
             try:
@@ -452,6 +474,10 @@ class Library:
                         raise ValueError('备份数据库身份或版本不符。')
                     if c.execute('PRAGMA quick_check').fetchone()[0]!='ok' or c.execute('PRAGMA foreign_key_check').fetchall(): raise ValueError('备份数据库检查失败。')
                     asset_ids=set()
+                    if manifest['schema']>=21:
+                        for key,request_sha in c.execute('SELECT id,request_sha FROM codex_batches'):
+                            if files.get('codex-jobs/'+key+'/request.json')!=request_sha:
+                                raise ValueError('Codex 任务包缺失或请求哈希不符。')
                     if manifest['schema'] >= 17:
                         from .publication_plans import validate_integrity
                         validate_integrity(c)

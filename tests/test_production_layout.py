@@ -43,18 +43,22 @@ def test_responsive_candidate_and_global_stop(tmp_path):
         track,_,product,_=seed(h,tmp_path)
         p.service.create_plan(p.service.preview(track,product,'boost',None,2));p.reload();settle(h)
         w.resize(2100,1000);w.show();h.navigate('任务编排');APP.processEvents()
-        assert p.upper.orientation()==Qt.Horizontal
-        p.copy.show_candidate({'title':'候选文本'},'候选',True)
-        candidate=p.copy.candidate_editors['title']
+        assert p.content_flow.panel.splitter.orientation()==Qt.Horizontal
+        from test_codex_formal import fake,wait
+        panel=p.content_flow.panel
+        assert panel.candidates['title'].isHidden()  # No empty comparison before generation.
+        panel.runtime.override,panel.runtime.generated_root=fake(tmp_path)
+        panel.generate.click();wait(panel.runtime)
+        candidate=p.content_flow.panel.candidates['title']
         original=p.copy.editors['title'].toPlainText()
         w.resize(1180,800);APP.processEvents();APP.processEvents()
-        assert p.upper.orientation()==Qt.Vertical and candidate.isVisible()
-        assert p.content_flow.copy_preview.isVisible()
+        assert p.content_flow.panel.splitter.orientation()==Qt.Horizontal and candidate.isVisible()
+        assert p.content_flow.panel.tasks_button.isVisible() and p.task_pane.isHidden()
         assert p.copy.editors['title'].toPlainText()==original
         assert p.copy.save_button.isHidden()
-        p.editor_scroll.ensureWidgetVisible(p.copy.save_status);APP.processEvents()
-        point=p.copy.save_status.mapTo(p.editor_scroll.viewport(),p.copy.save_status.rect().center())
-        assert p.editor_scroll.viewport().rect().contains(point)
+        p.content_flow.panel.stage_scroll.ensureWidgetVisible(p.copy.save_status);APP.processEvents()
+        point=p.content_flow.primary.mapTo(w,p.content_flow.primary.rect().center())
+        assert w.rect().contains(point)
         editor=p.copy.editors['body'];editor.setFocus();APP.processEvents()
         body=editor.toPlainText();QTest.keyClick(editor,Qt.Key_Tab)
         assert editor.toPlainText()==body and not editor.hasFocus()

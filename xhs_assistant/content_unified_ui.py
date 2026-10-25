@@ -1,0 +1,722 @@
+"""Combined production workspace backed by formal revisions and Codex packages."""
+import json
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QSize, QRect, QPoint
+from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QSizePolicy,
+    QSplitter,QPlainTextEdit,QLineEdit,QComboBox,QCheckBox,QMenu,QDialog,QFormLayout,
+    QSpinBox,QDialogButtonBox,QFileDialog,QTabWidget,QScrollArea)
+
+from .content_workspace import ContentWorkspace as LegacyFlow
+from .copywriting import FIELDS, LABELS
+from .copy_diff import paint_pair
+from .topic_ui import TopicEditor
+from .codex_jobs import CodexJobs
+from .codex_runtime import CodexRuntime, settings, validate_settings, DEFAULTS
+
+
+def text(value):
+    item=QLabel(value);item.setTextFormat(Qt.PlainText);item.setWordWrap(True);return item
+
+
+def action(caption, callback, layout):
+    item=QPushButton(caption);item.clicked.connect(callback);layout.addWidget(item);return item
+
+
+class CodexSettings(QDialog):
+    def __init__(self,panel):
+        super().__init__(panel);self.panel=panel;self.setWindowTitle('Codex 与改写要求');self.resize(700,600)
+        box=QVBoxLayout(self);form=QFormLayout();box.addLayout(form)
+        value=settings(panel.ui.host.service)
+        self.cli=QLineEdit(value['codex']);row=QHBoxLayout();row.addWidget(self.cli,1)
+        action('选择 codex.exe',self.pick,row);form.addRow('本机 Codex CLI',row)
+        self.model=QComboBox();self.model.setEditable(True);self.model.addItems([DEFAULTS['model'],'gpt-6-luna'])
+        self.model.setEditText(value['model']);self.model.setAccessibleName('Codex 模型');form.addRow('模型',self.model)
+        form.addRow('',text('可从下拉列表选择或输入名称；实际可用模型以当前 Codex 账号为准。'))
+        self.effort=QComboBox();self.effort.addItems(['low','medium','high','xhigh']);self.effort.setCurrentText(value['effort']);form.addRow('推理强度',self.effort)
+        self.copy_time=QSpinBox();self.copy_time.setRange(30,600);self.copy_time.setValue(value['copy_timeout']);self.copy_time.setSuffix(' 秒');form.addRow('文案限时',self.copy_time)
+        self.image_time=QSpinBox();self.image_time.setRange(60,1800);self.image_time.setValue(value['image_timeout']);self.image_time.setSuffix(' 秒');form.addRow('每张图片限时',self.image_time)
+        box.addWidget(text('使用本机 Codex 已有的 ChatGPT 登录。每轮完成后结束进程，审核期间不持续等待；失败或超时不自动重试。'))
+        self.preferences=panel.ui.copy.service.preferences(panel.ui.copy.track)
+        tabs=QTabWidget();box.addWidget(tabs,1);self.prompts={}
+        for field in FIELDS:
+            edit=QPlainTextEdit(self.preferences['prompts'][field]);tabs.addTab(edit,LABELS[field]+'要求');self.prompts[field]=edit
+        self.error=text('');box.addWidget(self.error)
+        buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);buttons.accepted.connect(self.save);buttons.rejected.connect(self.reject);box.addWidget(buttons)
+
+    def pick(self):
+        path,_=QFileDialog.getOpenFileName(self,'选择 Codex CLI',self.cli.text(),'程序 (*.exe)')
+        if path:self.cli.setText(path)
+
+    def save(self):
+        try:
+            value=dict(codex=self.cli.text().strip(),model=self.model.currentText().strip(),effort=self.effort.currentText(),copy_timeout=self.copy_time.value(),image_timeout=self.image_time.value())
+            validate_settings(value)
+            self.panel.ui.host.service.db.set('codex_settings',json.dumps(value,ensure_ascii=False))
+            self.preferences['prompts']={f:e.toPlainText() for f,e in self.prompts.items()}
+            self.panel.ui.copy.service.save_preferences(self.panel.ui.copy.track,self.preferences)
+            self.panel.ui.copy.preferences=self.preferences
+            self.accept()
+        except Exception as exc:self.error.setText(str(exc))
+
+
+class UnifiedPanel(QWidget):
+    def __init__(self,flow):
+        super().__init__();self.flow=flow;self.ui=flow.ui;self.loading=True;self.batch=None;self.key=None
+        self.candidate=None;self.dirty=False;self.candidate_revision=None;self.slots=[];self.queue=[];self.queue_batch=None;self.image_signature=None;self.image_views={};self.legacy_input_note='';self.legacy_input_signature=None
+        self.action_error='';self.pending_image=None;self.recovery_signature=None
+        self.runtime=CodexRuntime(self.ui.host.service,self)
+        self.runtime.changed.connect(self.status);self.runtime.completed.connect(self.completed)
+        outer=QVBoxLayout(self);outer.setContentsMargins(12,8,12,8);outer.setSpacing(8)
+        tools=QHBoxLayout();outer.addLayout(tools)
+        self.tasks_button=action('任务清单',self.toggle_tasks,tools)
+        self.product_label=text('选择笔记开始');self.product_label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred);tools.addWidget(self.product_label,1)
+        self.references=action('商品参考与修图要求',self.edit_references,tools)
+        self.settings_button=action('Codex 设置',self.configure,tools)
+        more=QPushButton('更多处理方式');menu=QMenu(more);more.setMenu(menu);tools.addWidget(more)
+        menu.addAction('原文字 API 改写',self.api_copy)
+        menu.addAction('旧图片任务包与采用',self.legacy_images)
+        menu.addAction('直接使用当前文案（跳过 AI）',self.confirm_current_copy)
+        menu.addAction('审核确认当前全部图片（导入 / 旧包）',self.confirm_current_images)
+        menu.addAction('重新准备 Codex 任务包',self.new_batch)
+        self.more=more
+        self.splitter=QSplitter(Qt.Horizontal);self.splitter.setChildrenCollapsible(False)
+        self.stage_scroll=QScrollArea();self.stage_scroll.setWidgetResizable(True);self.stage_scroll.setFrameShape(QScrollArea.NoFrame)
+        self.stage_scroll.setWidget(self.splitter);outer.addWidget(self.stage_scroll,1)
+        left=QWidget();left.setMinimumWidth(420);self.splitter.addWidget(left)
+        box=QVBoxLayout(left);box.setContentsMargins(0,0,8,0);box.setSpacing(8)
+        heading=QHBoxLayout();box.addLayout(heading)
+        self.current_heading=text('原文');self.candidate_heading=text('Codex 候选 · 可编辑')
+        heading.addWidget(self.current_heading,1);heading.addWidget(self.candidate_heading,1)
+        self.copy_versions_button=QPushButton('文案版本');self.copy_versions_button.clicked.connect(flow.copy_history)
+        self.history=QComboBox();self.history.setMinimumContentsLength(10);self.history.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.history.setMaximumWidth(260);self.history.setAccessibleName('文案候选版本');self.history.currentIndexChanged.connect(self.choose_copy)
+        grid=QGridLayout();self.copy_grid=grid;grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(10);box.addLayout(grid,1)
+        self.candidates={};self.scopes={}
+        for row,field in enumerate(FIELDS):
+            check=QCheckBox(LABELS[field]);check.setChecked(True);self.scopes[field]=check;grid.addWidget(check,row*2,0,1,2)
+            check.toggled.connect(lambda value,f=field:self.ui.copy.fields[f].setChecked(value))
+            current=self.ui.copy.editors[field]
+            if field=='topics':
+                current.allow_add=True;current.inline_add=True;current.setReadOnly(current.isReadOnly())
+                candidate=TopicEditor(allow_add=True,inline_add=True)
+            else:
+                candidate=QPlainTextEdit();candidate.setTabChangesFocus(True)
+                if field=='title':
+                    for edit in (current,candidate):
+                        edit.setFixedHeight(44);edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff);edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                else:current.setMinimumHeight(110);candidate.setMinimumHeight(110)
+            grid.addWidget(current,row*2+1,0);grid.addWidget(candidate,row*2+1,1)
+            self.candidates[field]=candidate;candidate.textChanged.connect(self.candidate_changed)
+            current.textChanged.connect(self.paint_later)
+            current.textChanged.connect(self.current_changed)
+        grid.setColumnStretch(0,1);grid.setColumnStretch(1,1);grid.setRowStretch(3,1)
+        a=self.ui.copy.editors['body'].verticalScrollBar();b=self.candidates['body'].verticalScrollBar()
+        def sync(source,target):
+            with QSignalBlocker(target):target.setValue(round(source.value()*target.maximum()/max(1,source.maximum())))
+        a.valueChanged.connect(lambda:sync(a,b));b.valueChanged.connect(lambda:sync(b,a))
+        hints=QHBoxLayout();hints.addWidget(self.ui.copy.title_count,1);hints.addWidget(self.ui.copy.save_status);box.addLayout(hints)
+        self.splitter.addWidget(self.image_panel());self.splitter.setStretchFactor(0,7);self.splitter.setStretchFactor(1,3);self.splitter.setSizes([850,365])
+        copy_actions=QHBoxLayout();box.insertLayout(1,copy_actions)
+        self.generate=action('生成文案',self.generate_copy,copy_actions)
+        self.copy_feedback_toggle=action('修改文案…',lambda:None,copy_actions)
+        self.copy_feedback_toggle.setCheckable(True);copy_actions.addStretch()
+        copy_actions.addWidget(self.copy_versions_button);copy_actions.addWidget(self.history)
+        self.copy_feedback_panel=QWidget();feedback=QVBoxLayout(self.copy_feedback_panel);feedback.setContentsMargins(0,0,0,0)
+        label=text('文案修改意见');feedback.addWidget(label)
+        row=QHBoxLayout();feedback.addLayout(row)
+        self.feedback=QLineEdit();self.feedback.setPlaceholderText('例如：更口语，保留原来的开头');label.setBuddy(self.feedback);row.addWidget(self.feedback,1)
+        self.rewrite=action('按反馈重写',self.rewrite_copy,row);box.insertWidget(2,self.copy_feedback_panel)
+        self.copy_feedback_panel.hide();self.copy_feedback_toggle.toggled.connect(self.toggle_copy_feedback)
+        buttons=QHBoxLayout();outer.addLayout(buttons)
+        self.confirm_generate=action('确认文案并生成图片',self.generate_images,buttons)
+        self.adopt_images_button=action('审核采用全部图片',self.adopt_images,buttons)
+        buttons.addStretch();self.status_label=text('');buttons.addWidget(self.status_label,1)
+        self.stop_button=action('停止',self.stop,buttons)
+        self.save_timer=QTimer(self);self.save_timer.setSingleShot(True);self.save_timer.setInterval(500);self.save_timer.timeout.connect(self.flush)
+        self.paint_timer=QTimer(self);self.paint_timer.setSingleShot(True);self.paint_timer.timeout.connect(self.paint)
+        self.loading=False
+
+    @property
+    def jobs(self):return CodexJobs(self.ui.host.service)
+
+    def toggle_tasks(self):
+        self.ui.task_pane.setVisible(not self.ui.task_pane.isVisible())
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if self.flow.ready:self.flow.adapt()
+        if hasattr(self,'image_feedback_toggle') and self.image_feedback_toggle.isChecked():QTimer.singleShot(0,self,self.reveal_image_feedback)
+        elif hasattr(self,'copy_feedback_toggle') and self.copy_feedback_toggle.isChecked():QTimer.singleShot(0,self,self.reveal_copy_feedback)
+
+    def image_panel(self):
+        from .production_ui import ImagePreview
+        from .content_filmstrip import Filmstrip
+        right=QWidget();right.setMinimumWidth(255);box=QVBoxLayout(right);box.setContentsMargins(8,0,0,0);box.setSpacing(6)
+        self.image_heading=text('图片 · 默认成品，按住看原图');box.addWidget(self.image_heading)
+        self.photo=ImagePreview();self.photo.setMinimumHeight(140);box.addWidget(self.photo,1)
+        self.image_quality=text('');self.image_quality.hide();box.addWidget(self.image_quality)
+        self.recover_image=action('恢复已有图片（不重新生成）',self.recover_pending_image,box);self.recover_image.hide()
+        row=QHBoxLayout();box.addLayout(row)
+        action('放大对比',self.enlarge,row)
+        self.random_images=action('随机图片',lambda:self.media_action('random'),row)
+        more=QPushButton('图片管理');menu=QMenu(more);more.setMenu(menu);row.addWidget(more)
+        self.image_more=more
+        for caption,callback in [('导入成品',self.ui.import_images),('替换单张',self.ui.replace_one),('恢复移除图片',lambda:self.ui.restore_dialog.exec()),('图片版本与恢复',lambda:self.ui.version_dialog.exec())]:menu.addAction(caption,callback)
+        self.gallery=Filmstrip();self.gallery.setFixedHeight(146)
+        self.gallery.can_reorder=lambda:bool(self.ui.detail) and self.ui.host.future is None and not self.runtime.running and not self.queue and not self.ui.copy.fill_locked and not self.ui.processing.running
+        self.gallery.orderRequested.connect(self.ui.reorder_images)
+        self.gallery.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff);box.addWidget(self.gallery)
+        self.gallery.currentRowChanged.connect(self.select_slot)
+        self.gallery.itemDoubleClicked.connect(lambda *_:self.enlarge())
+        from .image_context_menu import ImageContextMenu,production_context
+        self.image_menu=ImageContextMenu(self.gallery,lambda:production_context(self.ui,self.gallery,self.slots),self.gallery.can_reorder,
+            self.media_action,lambda value:self.flow.message.setText(value))
+        self.image_feedback_toggle=action('修改 / 重做图片…',lambda:None,box);self.image_feedback_toggle.setCheckable(True)
+        self.image_feedback_panel=QWidget();details=QVBoxLayout(self.image_feedback_panel);details.setContentsMargins(0,0,0,0);details.setSpacing(6)
+        self.versions=QComboBox();self.versions.setAccessibleName('当前图片与生成候选');details.addWidget(self.versions);self.versions.currentIndexChanged.connect(self.choose_image)
+        self.redo=QCheckBox('这一张需要重做');self.redo.toggled.connect(self.mark_redo);details.addWidget(self.redo)
+        label=text('重做意见（始终从最初原图生成）');details.addWidget(label)
+        self.image_feedback=QLineEdit();self.image_feedback.setPlaceholderText('例如：按佩戴参考调整耳垂位置，保留发丝');label.setBuddy(self.image_feedback)
+        self.image_feedback.editingFinished.connect(self.save_image_feedback);details.addWidget(self.image_feedback)
+        self.redo_button=action('只重做已勾选图片',self.redo_images,details)
+        box.addWidget(self.image_feedback_panel);self.image_feedback_panel.hide();self.image_feedback_toggle.toggled.connect(self.toggle_image_feedback)
+        self.ui.image_file_tools.hide();self.ui.image_order_tools.hide()
+        return right
+
+    def paint_later(self):
+        if hasattr(self,'paint_timer'):self.paint_timer.start(0)
+
+    def toggle_copy_feedback(self,expanded):
+        self.copy_feedback_panel.setVisible(expanded)
+        self.copy_feedback_toggle.setText('收起文案修改' if expanded else '修改文案…')
+        if expanded:
+            self.feedback.setFocus();QTimer.singleShot(0,self,self.reveal_copy_feedback)
+        else:self.stage_scroll.verticalScrollBar().setValue(0)
+
+    def reveal_copy_feedback(self):
+        if self.copy_feedback_toggle.isChecked():self.stage_scroll.ensureWidgetVisible(self.feedback)
+
+    def toggle_image_feedback(self,expanded):
+        self.image_feedback_panel.setVisible(expanded)
+        self.image_feedback_toggle.setText('收起图片修改' if expanded else '修改 / 重做图片…')
+        self.status()
+        if expanded:QTimer.singleShot(0,self,self.reveal_image_feedback)
+        else:self.stage_scroll.verticalScrollBar().setValue(0)
+
+    def reveal_image_feedback(self):
+        if self.image_feedback_toggle.isChecked():self.stage_scroll.ensureWidgetVisible(self.redo_button)
+    def paint(self):
+        self.update_copy_mode()
+        for field in FIELDS:paint_pair(self.ui.copy.editors[field],self.candidates[field],self.copy_mode=='compare')
+        self.status()
+
+    def update_copy_mode(self):
+        if not hasattr(self,'candidates'):return
+        from .content_audits import status
+        approved=bool(self.ui.detail and self.ui.host.service.db.submit(lambda c:status(c,self.key)['copy']).result())
+        record=next((v for v in self.jobs.copies(self.batch['id']) if v['id']==self.candidate),None) if self.batch else None
+        reviewing=bool(record and (record['adopted_revision'] is None or self.dirty))
+        self.copy_mode='compare' if reviewing else ('final' if approved else 'original')
+        compare=self.copy_mode=='compare'
+        self.current_heading.setText('当前文案' if compare else ('最终文案 · 已确认' if approved else '原文 / 当前文案'))
+        self.candidate_heading.setVisible(compare)
+        for row,field in enumerate(FIELDS):
+            current=self.ui.copy.editors[field]
+            self.copy_grid.removeWidget(current)
+            self.copy_grid.addWidget(current,row*2+1,0,1,1 if compare else 2)
+            self.candidates[field].setVisible(compare)
+        copies=self.jobs.copies(self.batch['id']) if self.batch else []
+        self.history.setVisible(bool(copies))
+        self.copy_versions_button.setVisible(bool(copies or (self.ui.copy.current and self.ui.copy.current['revision']>1)))
+        if hasattr(self,'confirm_generate'):
+            self.confirm_generate.setText('生成图片' if approved and not compare else '确认文案并生成图片')
+            self.copy_feedback_toggle.setVisible(bool(self.candidate))
+            if not self.candidate:self.copy_feedback_toggle.setChecked(False)
+
+    def candidate_changed(self):
+        if self.loading or not self.candidate:return
+        self.dirty=True;self.save_timer.start();self.paint();self.status()
+
+    def current_changed(self):
+        if self.ui.copy.loading:return
+        record=self.runtime.record
+        if record and record['kind']=='image' and self.ui.detail and self.jobs.batch(record['batch_id'])['draft_id']==self.ui.detail['draft']['id']:
+            self.queue=[];self.runtime.stop('当前文案已修改，图片处理停止；请重新审核文案。')
+
+    def flush(self):
+        self.save_timer.stop()
+        if not self.dirty:return True
+        try:
+            values={f:e.toPlainText() for f,e in self.candidates.items()}
+            self.candidate_revision=self.jobs.save_copy(self.candidate,self.candidate_revision,values)
+            self.dirty=False;self.flow.schedule_refresh();return True
+        except Exception as exc:self.flow.message.setText('候选保存失败，编辑内容仍保留：'+str(exc));return False
+
+    def refresh(self):
+        if self.runtime.jobs.library is not self.ui.host.service:
+            self.runtime.shutdown();self.runtime.jobs=CodexJobs(self.ui.host.service);self.batch=None;self.key=None
+        detail=self.ui.detail;key=detail['draft']['id'] if detail else None
+        batch=self.jobs.latest(key) if key else None
+        batch_id=batch['id'] if batch else None
+        if key!=self.key or batch_id!=(self.batch['id'] if self.batch else None):
+            if not self.flush():return
+            self.key=key;self.batch=batch;self.candidate=None;self.candidate_revision=None;self.image_signature=None
+            self.action_error='';self.pending_image=None;self.recovery_signature=None
+            self.feedback.clear();self.copy_feedback_toggle.setChecked(False);self.image_feedback_toggle.setChecked(False);self.loading=True
+            for f,c in self.scopes.items():
+                with QSignalBlocker(c):c.setChecked(self.ui.copy.fields[f].isChecked())
+            for e in self.candidates.values():e.setPlainText('')
+            self.loading=False
+        else:self.batch=batch
+        self.refresh_pending_image()
+        rounds=self.jobs.rounds(batch_id) if batch and batch['state']=='failed' else []
+        last=rounds[-1] if rounds else None
+        signature=(batch_id,last['id'],last['updated']) if last else None
+        if signature!=self.legacy_input_signature:
+            from .codex_records_ui import legacy_input_note
+            self.legacy_input_note=legacy_input_note(self.jobs.directory(batch_id)/'rounds'/f"{last['ordinal']:04d}-{last['kind']}") if last and last['state']=='failed' else ''
+            self.legacy_input_signature=signature
+        if detail:
+            shared=self.jobs.shared_session(batch_id) if batch else {'legacy':True}
+            suffix=(' · 共用会话第 '+str(shared['position'])+'/5 组') if not shared['legacy'] else ''
+            self.product_label.setText(detail['product']['name']+' · '+('会话 '+batch['session_id'][:8] if batch and batch['session_id'] else '新会话')+suffix)
+            from .topics import Topics
+            self.candidates['topics'].set_suggestions([t['name'] for t in Topics(self.ui.host.service).list(self.ui.copy.track) if t['enabled']])
+        else:self.product_label.setText('选择笔记开始')
+        copies=self.jobs.copies(batch_id) if batch else []
+        signature=tuple((v['id'],v['revision']) for v in copies)
+        if signature!=getattr(self,'copy_signature',None) or self.history.property('draft')!=key:
+            previous=self.candidate
+            with QSignalBlocker(self.history):
+                self.history.clear();self.history.addItem('选择文案候选',None)
+                for i,v in enumerate(copies):self.history.addItem(f"候选 {len(copies)-i} · {v['created'][:19]}",v['id'])
+                self.history.setProperty('draft',key)
+                self.history.setCurrentIndex(max(0,self.history.findData(previous or (copies[0]['id'] if copies else None))))
+            self.copy_signature=signature
+            if self.history.currentData()!=self.candidate:self.choose_copy()
+        slots=[s for s in detail['slots'] if s['active']] if detail else []
+        views=self.resolve_image_views(slots)
+        image_signature=(key,tuple((s['id'],str(s['path']),str(views[s['id']]['after']),views[s['id']]['candidate_id']) for s in slots),
+                         tuple((v['id'],v['adopted_version']) for v in self.jobs.images(batch_id)) if batch else ())
+        if image_signature!=self.image_signature:
+            if self.gallery._drag_snapshot:
+                from PySide6.QtGui import QDrag
+                QDrag.cancel();self.flow.refresh_timer.start(80);return
+            current=self.ui.selected_slot()
+            previous=current['id'] if current else (self.slots[self.gallery.currentRow()]['id'] if 0<=self.gallery.currentRow()<len(self.slots) else None)
+            same_slots=self.gallery.slot_ids()==[s['id'] for s in slots]
+            self.slots=slots;self.image_signature=image_signature;self.image_views=views
+            with QSignalBlocker(self.gallery):
+                if not same_slots:self.gallery.set_images([views[s['id']]['after'] for s in slots])
+                for i,s in enumerate(slots):
+                    self.gallery.update_image(i,views[s['id']]['after'])
+                    self.gallery.item(i).setText('封面' if i==0 else str(i+1));self.gallery.item(i).setData(Qt.UserRole+1,s['id'])
+                self.gallery.setCurrentRow(next((i for i,s in enumerate(slots) if s['id']==previous),0) if slots else -1)
+            self.select_slot()
+        if detail:
+            d=detail['draft'];self.gallery.context=(d['track_id'],d['id'],d['revision'])
+        self.paint();self.status()
+
+    def refresh_pending_image(self):
+        rounds=self.jobs.rounds(self.batch['id']) if self.batch else []
+        images=self.jobs.images(self.batch['id']) if self.batch else []
+        signature=(self.batch['id'] if self.batch else None,str(self.runtime.generated_root),
+                   tuple((r['id'],r['state'],r['updated']) for r in rounds),tuple(v['round_id'] for v in images))
+        if signature!=self.recovery_signature and not self.runtime.running:
+            self.pending_image=self.runtime.pending_handoff(self.batch['id']) if self.batch else None
+            self.recovery_signature=signature
+
+    def choose_copy(self,*_):
+        selected=self.history.currentData()
+        if selected==self.candidate:return
+        previous=self.candidate
+        if not self.flush():
+            with QSignalBlocker(self.history):self.history.setCurrentIndex(self.history.findData(previous))
+            return
+        record=next((x for x in self.jobs.copies(self.batch['id']) if x['id']==selected),None) if self.batch else None
+        self.candidate=selected;self.candidate_revision=record['revision'] if record else None
+        self.loading=True;values=json.loads(record['values_json']) if record else {}
+        for f,e in self.candidates.items():e.setPlainText(values.get(f,''));e.setReadOnly(not record)
+        self.loading=False;self.paint();self.status()
+
+    def selected_slot(self):
+        row=self.gallery.currentRow();return self.slots[row] if 0<=row<len(self.slots) else None
+
+    def resolve_image_views(self,slots):
+        """Use persisted candidate selection for both the large image and every thumbnail."""
+        images={v['id']:v for v in self.jobs.images(self.batch['id'])} if self.batch else {}
+        choices={v['slot_id']:v for v in self.jobs.choices(self.batch['id'])} if self.batch else {}
+        views={}
+        for slot in slots:
+            before=slot['path'];after=slot['path'];candidate=images.get(choices.get(slot['id'],{}).get('selected_id'))
+            if candidate and candidate['slot_id']!=slot['id']:candidate=None
+            try:before,_=self.ui.service.original_image(slot)
+            except (ValueError,OSError):before=None
+            if candidate:after=self.ui.host.service.root/candidate['path']
+            views[slot['id']]=dict(before=before,after=after,candidate_id=candidate['id'] if candidate else None,
+                                  review=candidate.get('image_review') if candidate else None)
+        return views
+
+    def select_slot(self,*_):
+        slot=self.selected_slot();row=self.gallery.currentRow()
+        self.ui.gallery.setCurrentRow(row)
+        with QSignalBlocker(self.versions),QSignalBlocker(self.redo),QSignalBlocker(self.image_feedback):
+            self.versions.clear();self.versions.addItem('当前图片',None)
+            values=[v for v in self.jobs.images(self.batch['id']) if slot and v['slot_id']==slot['id']] if self.batch else []
+            choice=next((v for v in self.jobs.choices(self.batch['id']) if slot and v['slot_id']==slot['id']),{}) if self.batch else {}
+            for i,value in enumerate(values):self.versions.addItem(f"Codex 候选 {len(values)-i} · {value['created'][:19]}",value['id'])
+            self.versions.setCurrentIndex(max(0,self.versions.findData(choice.get('selected_id'))))
+            self.redo.setChecked(bool(choice.get('redo')));self.image_feedback.setText(choice.get('feedback',''))
+        self.show_photo();self.status()
+
+    def show_photo(self):
+        slot=self.selected_slot()
+        self.image_quality.clear();self.image_quality.hide()
+        if not slot:self.photo.display();return
+        view=self.image_views[slot['id']];before=view['before'];after=view['after'];selected=bool(view['candidate_id'])
+        review=view['review']
+        if review and review.get('state')=='needs_review':
+            detail='；'.join(review.get('checks',{}).values())
+            planned='expected_count' in review;before_count=review.get('expected_count') if planned else review.get('target_count');after_count=review.get('result_count')
+            count_note=f"耳饰件数：{'预期' if planned else '原图'} {before_count if before_count is not None else '未知'}，成品 {after_count if after_count is not None else '未知'}。" if before_count!=after_count else ''
+            self.image_quality.setText(count_note+'生成后自检待复核，请对照原图与参考图检查后再审核。');self.image_quality.setToolTip(detail);self.image_quality.show()
+        if before is None or (not selected and not slot['adopted_version_id']) or Path(before).resolve()==Path(after).resolve():self.photo.display(after)
+        else:self.photo.set_comparison(before,after)
+        caption='按住看最初原图' if self.photo.comparison else '最初原图不可用' if before is None else '当前图片' if selected or slot['adopted_version_id'] else '当前原图'
+        self.image_heading.setText(f'图片 {self.gallery.currentRow()+1} / {len(self.slots)} · '+caption)
+
+    def execute(self,work):
+        try:
+            if not self.ui.detail:raise ValueError('请先选择笔记。')
+            if self.runtime.running or self.ui.host.future is not None or self.ui.copy.fill_locked or self.ui.processing.running:raise ValueError('当前任务正在处理，请等待或停止。')
+            if not self.ui.flush_copy():return
+            self.action_error=''
+            work();self.ui.refresh_review_states(follow_current=False);self.flow.refresh()
+            return True
+        except Exception as exc:
+            self.action_error=str(exc);self.flow.refresh();self.flow.message.setText(self.action_error)
+            return False
+
+    def ensure_batch(self):
+        if not self.batch:self.prepare()
+        self.jobs.compatible(self.batch)
+        return self.batch['id']
+
+    def prepare(self):
+        d=self.ui.detail['draft'];self.jobs.prepare(d['track_id'],d['id'],settings(self.ui.host.service));self.batch=None
+        self.copy_signature=None;self.image_signature=None;self.refresh()
+
+    def new_batch(self):self.execute(self.prepare)
+
+    def generate_copy(self):
+        def start():
+            key=self.ensure_batch();fields=[f for f,c in self.scopes.items() if c.isChecked()]
+            self.runtime.start(key,'copy',fields=fields)
+        self.execute(start)
+
+    def rewrite_copy(self):
+        def start():
+            if not self.candidate or not self.feedback.text().strip():raise ValueError('请先选择文案候选并填写反馈。')
+            self.runtime.start(self.ensure_batch(),'copy',fields=[f for f,c in self.scopes.items() if c.isChecked()],
+                candidate={f:e.toPlainText() for f,e in self.candidates.items()},feedback=self.feedback.text().strip())
+        self.execute(start)
+
+    def confirm_current_copy(self):
+        def confirm():
+            d=self.ui.detail['draft'];self.flow.service.confirm(d['track_id'],d['id'],'copy',self.ui.copy.current['revision'])
+            with QSignalBlocker(self.history):self.history.setCurrentIndex(0)
+            self.candidate=None;self.candidate_revision=None
+        self.execute(confirm)
+
+    def workflow_state(self):
+        """Read persisted approvals and current candidate identities for UI and actions."""
+        from .content_audits import status
+        audit=self.ui.host.service.db.submit(lambda c:status(c,self.key)).result() if self.ui.detail else {}
+        copies=self.jobs.copies(self.batch['id']) if self.batch else []
+        candidate=next((v for v in copies if v['id']==self.candidate),None)
+        reviewing=bool(candidate and (candidate['adopted_revision'] is None or self.dirty))
+        choices={v['slot_id']:v for v in self.jobs.choices(self.batch['id'])} if self.batch else {}
+        images={v['id']:v for v in self.jobs.images(self.batch['id'])} if self.batch else {}
+        def ready(slot):
+            choice=choices.get(slot['id'],{});image=images.get(choice.get('selected_id'))
+            return bool(image and image['slot_id']==slot['id'] and not choice.get('redo'))
+        pending=[s['id'] for s in self.slots if not ready(s)]
+        missing=[s['id'] for s in self.slots if choices.get(s['id'],{}).get('selected_id') not in images]
+        return dict(copy=bool(audit.get('copy') and not self.ui.copy.dirty),images=bool(audit.get('images')),
+                    reviewing=reviewing,pending=pending,missing=missing,ready=bool(self.slots) and not pending)
+
+    def generate_images(self):
+        def start():
+            if not self.flush():return
+            stage=self.workflow_state()
+            if not(stage['reviewing'] or stage['copy']):
+                raise ValueError('请先生成并检查文案；如不使用 AI，请从“更多处理方式”选择“直接使用当前文案（跳过 AI）”。')
+            key=self.ensure_batch();self.paint();self.jobs.adopt_copy(key,self.candidate if stage['reviewing'] else None)
+            self.ui.copy.switch_task();self.batch=self.jobs.batch(key)
+            self.queue_batch=key
+            choices={c['slot_id']:c for c in self.jobs.choices(key)}
+            self.queue=[s['id'] for s in self.slots if not choices.get(s['id'],{}).get('selected_id') or choices.get(s['id'],{}).get('redo')]
+            if not self.queue:
+                self.flow.message.setText('文案已确认，请检查当前全部图片后审核。');return
+            self.next_image()
+        self.execute(start)
+
+    def next_image(self):
+        if not self.queue:return
+        slot=self.queue.pop(0)
+        choices={c['slot_id']:c for c in self.jobs.choices(self.queue_batch)}
+        try:self.runtime.start(self.queue_batch,'image',slot=slot,feedback=choices.get(slot,{}).get('feedback',''))
+        except Exception as exc:
+            self.queue=[];self.action_error='图片未启动：'+str(exc);self.flow.refresh()
+
+    def redo_images(self):
+        def start():
+            self.ensure_batch();self.save_image_feedback()
+            self.queue_batch=self.batch['id']
+            marked={c['slot_id'] for c in self.jobs.choices(self.batch['id']) if c['redo']}
+            self.queue=[s['id'] for s in self.slots if s['id'] in marked]
+            if not self.queue:raise ValueError('请先勾选需要重做的图片。')
+            self.next_image()
+        self.execute(start)
+
+    def adopt_images(self):
+        def adopt():
+            self.jobs.adopt_images(self.ensure_batch());detail=self.ui.service.detail(self.ui.detail['draft']['track_id'],self.key)
+            self.ui.update_media_record(detail);self.ui.render_detail(detail);self.ui.refresh_review_states()
+        self.execute(adopt)
+
+    def confirm_current_images(self):
+        def confirm():
+            d=self.ui.detail['draft'];self.flow.service.confirm(d['track_id'],d['id'],'image',d['revision'])
+        self.execute(confirm)
+
+    def choose_image(self,*_):
+        slot=self.selected_slot();candidate=self.versions.currentData()
+        if self.batch and slot:
+            self.execute(lambda:self.jobs.select_image(self.batch['id'],slot['id'],candidate_id=candidate,clear=candidate is None))
+        self.show_photo()
+
+    def mark_redo(self,value):
+        slot=self.selected_slot()
+        if slot:
+            expanded=self.image_feedback_toggle.isChecked();feedback=self.image_feedback.text()
+            self.execute(lambda:self.jobs.select_image(self.ensure_batch(),slot['id'],redo=value,feedback=feedback))
+            self.select_slot()
+            if expanded:self.image_feedback_toggle.setChecked(True)
+
+    def save_image_feedback(self):
+        slot=self.selected_slot()
+        if self.batch and slot and not self.runtime.running:
+            try:self.jobs.select_image(self.batch['id'],slot['id'],feedback=self.image_feedback.text())
+            except Exception as exc:self.flow.message.setText(str(exc))
+
+    def completed(self,result):
+        if result['state']!='succeeded':self.queue=[]
+        if result['state']=='succeeded' and result['kind']=='copy' and self.batch and self.batch['id']==result['batch_id']:
+            self.candidate=None;self.candidate_revision=None;self.copy_signature=None
+        self.flow.refresh()
+        if result['state']!='succeeded':
+            prefix='暂未生成图片，需补充信息：' if result['state']=='needs_input' else '本轮已停止：' if result['state']=='stopped' else '本轮失败：'
+            self.flow.message.setText(prefix+result.get('error','请求失败'));return
+        if self.queue:QTimer.singleShot(0,self.next_image)
+        else:self.flow.message.setText('候选已返回，请在软件中对比并审核。')
+
+    def status(self):
+        if not hasattr(self,'stop_button'):return
+        busy=self.runtime.running or bool(self.queue);available=bool(self.ui.detail) and self.ui.host.future is None and not self.ui.copy.fill_locked and not self.ui.processing.running
+        for control in (self.generate,self.confirm_generate,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button):control.setEnabled(available and not busy)
+        stage=self.workflow_state()
+        self.generate.setVisible(not busy)
+        self.generate.setText('重新生成文案' if self.candidate or stage['copy'] else '生成文案')
+        self.confirm_generate.setVisible(not busy and (stage['reviewing'] or (stage['copy'] and bool(stage['missing']))))
+        self.confirm_generate.setText(('确认文案并生成图片' if stage['pending'] else '确认文案') if stage['reviewing'] else '生成图片')
+        self.adopt_images_button.setVisible(not busy and stage['copy'] and not stage['reviewing'] and stage['ready'] and not stage['images'])
+        self.copy_versions_button.setEnabled(available and not busy)
+        self.history.setEnabled(available and not busy)
+        self.rewrite.setEnabled(available and not busy and bool(self.candidate))
+        self.copy_feedback_toggle.setEnabled(available and not busy and bool(self.candidate))
+        self.feedback.setEnabled(available and not busy and bool(self.candidate))
+        slot=self.selected_slot()
+        values=[v for v in self.jobs.images(self.batch['id']) if slot and v['slot_id']==slot['id']] if self.batch else []
+        choice=next((v for v in self.jobs.choices(self.batch['id']) if slot and v['slot_id']==slot['id']),{}) if self.batch else {}
+        # Missing images remain editable throughout a partially completed batch.
+        can_modify=bool(slot and (stage['copy'] or (self.batch and self.jobs.images(self.batch['id'])) or values or slot['adopted_version_id'] or choice.get('redo') or choice.get('feedback')))
+        self.image_feedback_toggle.setVisible(can_modify)
+        self.image_feedback_toggle.setEnabled(available and not busy)
+        if not can_modify:self.image_feedback_toggle.setChecked(False)
+        marked=sum(bool(v['redo']) for v in self.jobs.choices(self.batch['id'])) if self.batch else 0
+        if not self.image_feedback_toggle.isChecked():
+            self.image_feedback_toggle.setText(f'修改 / 重做图片…（已勾选 {marked} 张）' if marked else '修改 / 重做图片…')
+        self.stop_button.setEnabled(busy)
+        self.stop_button.setVisible(busy)
+        self.recover_image.setVisible(bool(self.pending_image) and not busy)
+        self.recover_image.setEnabled(available and not busy)
+        for edit in self.candidates.values():edit.setReadOnly(busy or not self.candidate)
+        if busy:
+            if self.runtime.record and self.runtime.record['kind']=='copy':
+                self.status_label.setText(f'正在生成文案 · {self.runtime.elapsed} 秒 / {getattr(self.runtime,"limit",0)} 秒（本轮不生成图片）')
+            else:self.status_label.setText(f'正在生成图片 · {self.runtime.elapsed} 秒 / {getattr(self.runtime,"limit",0)} 秒 · 后续 {len(self.queue)} 张')
+        elif self.action_error:self.status_label.setText(self.action_error)
+        elif self.pending_image:self.status_label.setText('已有生成图片待接收，请点击图片区的“恢复已有图片”，再继续生成缺图。')
+        elif self.batch:self.status_label.setText('暂未出图，请查看下方的补充信息提示。' if self.batch['state']=='needs_input' or self.legacy_input_note else self.batch['message'])
+        else:self.status_label.setText('先生成并检查文案，再确认生成图片')
+        self.ui.host.update_processing_footer()
+
+    def stop(self):self.queue=[];self.runtime.stop()
+
+    def configure(self):
+        if self.ui.detail and self.ui.flush_copy():CodexSettings(self).exec()
+
+    def edit_references(self):self.ui.skill_workspace.edit_references()
+
+    def api_copy(self):
+        if not self.ui.detail or not self.ui.flush_copy():return
+        from .copy_ui import CopyWorkbench
+        dialog=CopyWorkbench(self.ui.host,self.ui.host.service,self.ui.copy.track,[self.ui.copy.key],self.ui.copy.key)
+        dialog.exec();dialog.shutdown();self.ui.copy.switch_task();self.flow.refresh()
+
+    def legacy_images(self):
+        if not self.ui.detail or not self.ui.flush_copy():return
+        panel=self.ui.skill_workspace;parent=panel.parentWidget();dialog=QDialog(self);dialog.setWindowTitle('旧图片任务包与采用');dialog.resize(1150,760)
+        box=QVBoxLayout(dialog);box.addWidget(panel);panel.show();panel.adopt_button.show();action('关闭',dialog.accept,box)
+        dialog.exec();panel.adopt_button.hide();panel.setParent(parent);parent.layout().addWidget(panel);panel.show();self.flow.refresh()
+
+    def media_action(self,kind):
+        if self.runtime.running:return
+        if kind=='random':self.ui.resample('images');return
+        row=self.gallery.currentRow();self.ui.gallery.setCurrentRow(row)
+        if kind=='cover':self.ui.move(first=True)
+        elif kind in ('previous','next'):self.ui.move(-1 if kind=='previous' else 1)
+        else:
+            slot=self.selected_slot()
+            if slot:self.ui.save_media(dict(self.ui.detail['draft']),'set_active',(slot['id'],False),lambda:None)
+
+    def enlarge(self):
+        if not self.selected_slot():return
+        dialog=QDialog(self);dialog.setWindowTitle('图片放大对比');dialog.resize(1100,780);box=QVBoxLayout(dialog);row=QHBoxLayout();box.addLayout(row,1)
+        from .production_ui import ImagePreview
+        pair=self.photo.comparison
+        for caption,path in [('原图',pair[0] if pair else self.selected_slot()['path']),('候选 / 当前图片',pair[1] if pair else self.selected_slot()['path'])]:
+            col=QVBoxLayout();row.addLayout(col,1);col.addWidget(text(caption));picture=ImagePreview();picture.display(path);col.addWidget(picture,1)
+        action('关闭',dialog.accept,box);dialog.exec()
+
+    def recover_pending_image(self):
+        def recover():
+            self.recovery_signature=None;self.refresh_pending_image()
+            if not self.pending_image:raise ValueError('当前没有等待接收的图片。')
+            self.runtime.recover_handoff(self.pending_image['id'])
+            self.recovery_signature=None;self.image_signature=None
+        if self.execute(recover):self.flow.message.setText('已有图片已恢复，请检查结果；点击“生成图片”继续生成剩余缺图。')
+
+    def shutdown(self):self.queue=[];self.paint_timer.stop();self.runtime.shutdown();self.flush()
+
+
+class ContentWorkspace(LegacyFlow):
+    def __init__(self,ui,outer,editor,header):
+        self.ready=False
+        super().__init__(ui,outer,editor,header)
+        # Keep legacy controllers alive for history, manual imports and old task packs.
+        old=ui.editor_scroll.takeWidget();old.setParent(ui);old.hide()
+        self.panel=UnifiedPanel(self)
+        ui.saved.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred);ui.saved.setWordWrap(True)
+        self.footer.layout().insertWidget(1,ui.saved,1)
+        self.preview_gallery=self.panel.gallery;self.preview_image=self.panel.photo;self.random_images=self.panel.random_images
+        ui.workspaces.removeWidget(ui.editor_scroll);ui.editor_scroll.setParent(ui);ui.editor_scroll.hide()
+        ui.workspaces.insertWidget(0,self.panel)
+        self.buttons[1].hide();self.history_button.hide();self.copy_preview.hide()
+        ui.layout().setSpacing(6);ui.layout().setContentsMargins(8,8,8,8)
+        ui.products.setFixedHeight(48)
+        self.steps.layout().setContentsMargins(12,6,12,6)
+        for b in self.buttons:b.setMinimumHeight(42)
+        self.footer.layout().setContentsMargins(12,6,12,6)
+        self.narrow=None
+        self.ready=True;self.refresh()
+
+    def switch(self,index):
+        if not self.ready:return super().switch(index)
+        if index not in (0,1,2,3):return
+        if index==1:index=0
+        ui=self.ui
+        if ui.host.future is not None or not ui.flush_copy():
+            with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(self.index)
+            return
+        try:
+            if index in (2,3):
+                if not ui.detail:raise ValueError('请先选择笔记。')
+                d=ui.detail['draft'];self.service.require_reviewed(d['track_id'],d['id'],clean=index==3)
+            self.index=index
+            with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(index)
+            self.refresh()
+        except Exception as exc:
+            with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(self.index)
+            for i,b in enumerate(self.buttons):b.setChecked(i==self.index)
+            self.message.setText(str(exc))
+
+    def refresh(self):
+        if not self.ready:return super().refresh()
+        if self.refreshing:return
+        self.refreshing=True
+        try:
+            ui=self.ui;detail=ui.detail;self.state={}
+            if detail:
+                d=detail['draft'];self.state=self.service.state(d['track_id'],d['id'])
+                if ui.copy.dirty:self.state.update(copy=False,review=False)
+            state=self.state
+            if self.index in (2,3) and not(state.get('copy') and state.get('images')):self.index=0
+            if self.index==3 and (not state.get('clean') or state.get('running')):self.index=2
+            with QSignalBlocker(ui.workspace_switch):ui.workspace_switch.setCurrentIndex(self.index)
+            ui.workspaces.setCurrentIndex(self.index);ui.editor_header.setVisible(self.index!=0)
+            self.history_button.hide();ui.resample_button.setVisible(self.index==0)
+            # Retain the existing random/manual text actions in a compact secondary menu.
+            if ui.resample_button.parentWidget() is not self.panel:
+                self.panel.layout().itemAt(0).layout().insertWidget(1,ui.resample_button)
+            self.heading.setText('去暗水印' if self.index==2 else '成稿预览')
+            combined=bool(state.get('copy') and state.get('images'))
+            stages=[(0,'图文制作',combined),(2,'去暗水印',state.get('clean')),(3,'成稿预览',state.get('review'))]
+            for number,(index,caption,done) in enumerate(stages,1):
+                b=self.buttons[index];b.setText(f'{number}  {caption}\n'+('已完成' if done else '待确认'));b.setChecked(self.index==index);b.setEnabled(bool(detail))
+            self.progress_label.setText(f'笔记制作流程\n已完成 {sum(bool(s[2]) for s in stages)} / 3 步')
+            busy=self.panel.runtime.running or bool(self.panel.queue)
+            self.primary.setText(('进入去暗水印' if combined else '进入去暗水印（需双审核）') if self.index==0 else ('检查整篇成稿' if state.get('clean') else f'处理选中图片（{len(self.clean_cards.selected())} 张）') if self.index==2 else '确认成稿并加入清单')
+            enabled=bool(detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked and not busy
+            if self.index==0:enabled=enabled and combined
+            elif self.index==2:enabled=enabled and (state.get('clean') or bool(self.clean_cards.selected()))
+            else:enabled=enabled and state.get('clean') and not(state.get('review') and state.get('queued'))
+            self.primary.setEnabled(bool(enabled))
+            self.message.setText(('文案：'+('已审核' if state.get('copy') else '待审核')+'　图片：'+('全部已审核' if state.get('images') else '待审核')+'　两项完成后才能继续') if detail and self.index==0 else f"本地处理完成 {state.get('processed',0)} / {state.get('total',0)} 张" if self.index==2 else '核对最终图片与文案后确认，加入清单不会立即发布' if detail else '选择一篇笔记开始')
+            ui.processing.setVisible(self.index==2);ui.single_processing.setVisible(self.index==2)
+            if self.index==2:self.clean_cards.refresh()
+            self.clean_hint.setText(f"已采用 {state.get('made',0)} / {state.get('total',0)} 张；本地处理与官方检测分别记录。原图和历史版本保留。")
+            self.panel.refresh()
+            if self.index==0 and self.panel.legacy_input_note:
+                self.message.setText('暂未生成图片，需补充信息：'+self.panel.legacy_input_note+'（原失败记录保留）')
+            elif self.index==0 and self.panel.batch and self.panel.batch['state']=='needs_input':
+                self.message.setText('暂未生成图片，需补充信息：'+self.panel.batch['message'])
+            if self.index==0 and self.panel.action_error:self.message.setText(self.panel.action_error)
+            self.preview_slots=self.panel.slots
+            if detail:
+                from .topics import parse_topics
+                self.preview_topics.setText('  '.join('#'+t for t in parse_topics(ui.copy.values()['topics'])) or '暂无话题')
+            if self.index==3:self.review_preview.refresh(detail,ui.copy.values(),state,ui.active_slots())
+            self.adapt();self.refresh_clean_sources()
+        finally:self.refreshing=False
+
+    def advance(self):
+        if not self.ready:return super().advance()
+        if self.index==0:self.switch(2)
+        elif self.index==2:
+            if not self.ui.detail or not self.ui.flush_copy():return
+            if self.state.get('clean'):self.switch(3)
+            else:self.process_current(dict(self.ui.detail['draft']))
+        else:super().advance()
+
+    def adapt(self):
+        if not self.ready:return super().adapt()
+        narrow=self.ui.width()<1350
+        if narrow!=self.narrow:
+            self.narrow=narrow;self.ui.task_pane.setVisible(not narrow)
+        self.panel.tasks_button.setVisible(narrow)
+        self.ui.loading_cover.setGeometry(QRect(self.ui.workspaces.mapTo(self.ui,QPoint(0,0)),self.ui.workspaces.size()))
+        self.progress_label.setVisible(self.ui.width()>=1050)
+        self.review_preview.adapt(self.review_page.viewport().width())

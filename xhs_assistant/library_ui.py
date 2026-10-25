@@ -284,7 +284,7 @@ class LibraryWidget(QWidget):
         self.processing_footer_text=QLabel();self.processing_footer_text.setWordWrap(True)
         self.processing_footer_text.setTextFormat(Qt.PlainText);footer.addWidget(self.processing_footer_text,1)
         button('返回图片处理',lambda:self.navigate('任务编排'),footer)
-        self.processing_footer_stop=button('停止后续',self.production.processing.stop_queue,footer)
+        self.processing_footer_stop=button('停止后续',self.stop_processing,footer)
         layout.addWidget(self.processing_footer);self.processing_footer.hide()
         self.browser_footer=QWidget();bf=QHBoxLayout(self.browser_footer);bf.setContentsMargins(24,8,24,8)
         self.browser_footer_text=QLabel();self.browser_footer_text.setWordWrap(True);self.browser_footer_text.setTextFormat(Qt.PlainText)
@@ -312,11 +312,22 @@ class LibraryWidget(QWidget):
 
     def update_processing_footer(self):
         if not hasattr(self,'processing_footer'):return
+        flow=getattr(self.production,'content_flow',None)
+        codex=getattr(flow,'panel',None)
+        if codex and (codex.runtime.running or codex.queue):
+            self.processing_footer.show();self.processing_footer_text.setText(codex.status_label.text())
+            self.processing_footer_stop.setText('停止 Codex');self.processing_footer_stop.setEnabled(not codex.runtime.reason)
+            return
         panel=self.production.processing
         self.processing_footer.setVisible(panel.running)
         self.processing_footer_text.setText(panel.progress.text() or '图片处理中…')
         self.processing_footer_stop.setEnabled(panel.stop_button.isEnabled())
         self.processing_footer_stop.setText(panel.stop_button.text())
+
+    def stop_processing(self):
+        codex=self.production.content_flow.panel
+        if codex.runtime.running or codex.queue:codex.stop()
+        else:self.production.processing.stop_queue()
 
     def navigate(self, name):
         return self.navigation.navigate(name)
@@ -715,6 +726,8 @@ class LibraryWidget(QWidget):
             self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if self.production.processing.running:
             self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
+        if self.production.content_flow.panel.runtime.running or self.production.content_flow.panel.queue:
+            self.status.setText('Codex 正在处理，请先点击停止，等待结束后切换资料目录。');return
         if not self.production.copy.can_leave():
             self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。');return
         if Path(path).resolve()==self.runtime.root:return
@@ -753,6 +766,7 @@ class LibraryWidget(QWidget):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
         self.busy(self.service.audit_assets,finish,operation='素材完整性检查')
     def close_service(self):
+        self.production.content_flow.panel.shutdown()
         self.plan_workspace.shutdown()
         self.production.skill_workspace.shutdown()
         self.operation_log.shutdown()

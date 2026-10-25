@@ -197,8 +197,8 @@ def test_embedded_select_edit_random_conflict_and_restart(tmp_path):
         ui.tasks.setCurrentRow(0); settle(host)
         assert panel.editors['body'].toPlainText() == '本篇手动正文'
         for f, check in panel.fields.items(): check.setChecked(f == 'title')
-        panel.random_reference(); assert panel.random_candidate and panel.candidate_editors['title'].isVisible()
-        panel.reject(); assert panel.isVisible() and panel.random_candidate is None
+        panel.random_reference(); assert panel.random_candidate and not panel.candidate_editors['title'].isHidden()
+        panel.reject(); assert panel.editors['title'].isVisible() and panel.random_candidate is None
         panel.random_reference()
         panel.editors['title'].setPlainText('预览后手改')
         panel.adopt_candidate(); assert '草稿已变化' in panel.ai_status.text()
@@ -304,7 +304,7 @@ def test_media_save_is_local_keeps_candidates_editor_and_list(tmp_path, monkeypa
         release.set(); settle(host)
         assert ui.tasks.currentItem() is task_item and ui.tasks.verticalScrollBar().value() == task_scroll
         assert ui.gallery.item(0) is second_image and ui.gallery.item(0).icon().cacheKey() == old_icon
-        assert panel.random_candidate == candidate and panel.candidate_editors['title'].isVisible()
+        assert panel.random_candidate == candidate and not panel.candidate_editors['title'].isHidden()
         assert panel.editors['body'].toPlainText() == '图片保存期间新输入'
         assert ui.tasks.isEnabled() and host.tracks.isEnabled() and host.tabs.tabBar().isEnabled()
     finally: release.set(); settle(host); window.close(); host.close_service()

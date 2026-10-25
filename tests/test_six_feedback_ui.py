@@ -13,6 +13,8 @@ from xhs_assistant.importers import ImageInput
 from xhs_assistant.library import sha
 from xhs_assistant.skill_jobs import SkillJobs
 from xhs_assistant.storage import Runtime, write_json
+from xhs_assistant.content_progress import ContentProgress
+from content_fixtures import reviewed
 
 
 @pytest.fixture
@@ -23,6 +25,7 @@ def workspace(tmp_path):
         keys=ui.service.create_plan(ui.service.preview(track,product,'boost',None,2))
         ui.reload(keys[0]);settle(host)
         ui.copy.editors['title'].setPlainText('已编辑标题');ui.copy.flush()
+        ContentProgress(host.service).confirm(track,keys[0],'copy',ui.copy.current['revision'])
         host.navigate('任务编排');ui.content_flow.switch(1)
         window.show();APP.processEvents();ui.skill_workspace.suspend()
         yield window,host,ui,track,keys,photos
@@ -69,7 +72,7 @@ def test_legacy_target_does_not_limit_new_creation(workspace):
 def test_visible_image_actions_follow_slot_through_reorder_remove_restore(workspace,monkeypatch):
     _,host,ui,track,keys,photos=workspace;panel=ui.skill_workspace
     flow=ui.content_flow
-    assert flow.image_tools.isVisible() and ui.image_scroll.isHidden()
+    assert flow.panel.random_images.isVisible() and ui.image_scroll.isHidden()
     assert not hasattr(flow,'image_manager') and not hasattr(panel,'reference_toggle')
     buttons={b.text():b for b in flow.image_tools.findChildren(QPushButton)}
     assert {'导入成品','替换单张','图片管理'}<=buttons.keys()
@@ -160,6 +163,7 @@ def test_new_success_while_another_stage_is_open_survives_return(workspace):
     _,host,ui,track,keys,_=workspace;panel=ui.skill_workspace;s=SkillJobs(host.service)
     b=s.prepare(track,keys[0],{});v=result(s,b);receive(panel,s,b,v)
     s.adopt(b['id'],[(a['slot_id'],1) for a in s.attempts(b['id'])])
+    reviewed(host.service,track,keys[0],materialize=False)
     ui.update_media_record(s.production.detail(track,keys[0]))
     panel.snapshot=s.scan();panel.sync_batches();ui.content_flow.switch(2)
     append_attempt(s,b,v,2);receive(panel,s,b,v)

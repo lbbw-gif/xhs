@@ -4,6 +4,7 @@ from xhs_assistant.image_processing import ImageProcessing, default_settings
 from xhs_assistant.importers import ImageInput
 from xhs_assistant.library import sha
 import pytest
+from content_fixtures import reviewed
 
 def test_four_selected_and_single_redo_use_original_ai_assets(env):
     s,t,ds,tmp=env
@@ -14,6 +15,7 @@ def test_four_selected_and_single_redo_use_original_ai_assets(env):
     detail=s.production.detail(t,ds[0]);ids=[slot['id'] for slot in detail['slots']]
     assert len(ids)==4
     roots={slot['id']:slot['adopted_version_id'] for slot in detail['slots']}
+    reviewed(s.library,t,ds[0],materialize=False)
     processor=ImageProcessing(s.library);exe=tmp/'fake.exe';exe.write_bytes(b'fixture');settings={**default_settings(),'executable':str(exe)}
     jobs=processor.submit_adopted(t,ds[0],detail['draft']['revision'],ids,settings)['jobs']
     assert len(jobs)==4
@@ -52,6 +54,7 @@ def test_cards_default_selection_layout_zoom_and_submission(tmp_path,monkeypatch
         s=SkillJobs(h.service);b=s.prepare(t,key,{});result(s,b);s.receive(b['id']);s.adopt(b['id'],[(a['slot_id'],1) for a in s.attempts(b['id'])])
         ui.reload(key);settle(h)
         ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush()
+        reviewed(h.service,t,key,materialize=False)
         h.navigate('任务编排');w.resize(1920,1080);w.show();flow.switch(2)
         for _ in range(8):APP.processEvents()
         cards=flow.clean_cards

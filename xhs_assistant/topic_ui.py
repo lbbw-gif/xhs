@@ -130,6 +130,9 @@ class TopicEditor(QWidget):
         self.hint.setVisible(not self.names)
         self.more.setVisible(bool(hidden) or self.expanded)
         self.more.setText(f'展开全部（另 {hidden} 个）' if not self.expanded else '收起')
+        # Chip rows change after resize/diff updates; reserve their actual height
+        # before the surrounding production grid distributes its remaining space.
+        self.layout().invalidate();self.setMinimumHeight(self.layout().minimumSize().height());self.updateGeometry()
 
 
 class TopicLibrary(QWidget):

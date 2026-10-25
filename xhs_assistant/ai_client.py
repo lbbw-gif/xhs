@@ -41,6 +41,9 @@ class ChatClient:
 
     def rewrite(self, field, original, rule, product):
         label = LABELS[field]
+        if field=='topics':
+            from .content_policies import topic_rule
+            rule=topic_rule(rule)
         context = {k: product.get(k, '') for k in ('name', 'features', 'specs')}
         user = (f'目标商品资料（空白表示未知）：{json.dumps(context, ensure_ascii=False)}\n'
                 f'本次仅改写：{label}\n原{label}：{original}\n\n'

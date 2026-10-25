@@ -16,6 +16,7 @@ from xhs_assistant.publication_simulation import SimulatedPublisher,SIMULATED_AC
 from xhs_assistant.image_processing import ImageProcessing,default_settings
 from test_skill_jobs import result
 from test_image_processing import success_runner
+from content_fixtures import reviewed
 
 
 @pytest.fixture
@@ -41,6 +42,7 @@ def test_reference_generation_clean_approve_publish_without_product(manual):
     s.adopt(batch['id'],[(a['slot_id'],a['attempt']) for a in s.attempts(batch['id'])])
     assert Review(lib).preview(t,d)['errors'] # current adopted image must still be processed
     p=Production(lib);detail=p.detail(t,d);processor=ImageProcessing(lib)
+    reviewed(lib,t,d,materialize=False)
     exe=tmp/'fake.exe';exe.write_bytes(b'fixture')
     settings={**default_settings(),'executable':str(exe)}
     jobs=processor.submit_adopted(t,d,detail['draft']['revision'],[s['id'] for s in detail['slots']],settings)

@@ -28,7 +28,7 @@ def test_manual_undo_gate_gallery_counts_and_restart(tmp_path):
         ui.copy.editors['body'].setPlainText(original['body'])
         assert ui.copy.flush()
         assert ui.copy.values()==original
-        flow.advance();assert flow.index==1
+        flow.panel.confirm_current_copy();assert flow.index==0 and not flow.primary.isEnabled()
         state=flow.service.state(track,key);assert state['copy_edited'] and state['copy']
         ui.reload(next(k for k in keys if k!=key));settle(h)
         assert flow.index==0 and not flow.primary.isEnabled()
@@ -57,7 +57,7 @@ def test_ai_generation_alone_does_not_unlock_but_adoption_does(tmp_path):
             def rewrite(self,*args):return '珍珠耳环搭配'
         service.run_job(job,payload,config,client=Client())
         revision=ui.copy.current['revision']
-        with pytest.raises(ValueError,match='手动编辑'):progress.confirm(track,key,'copy',revision)
+        assert not progress.state(track,key)['copy']  # Generation alone never confirms.
         revision=service.adopt_job(track,key,revision,job)
         progress.confirm(track,key,'copy',revision)
         assert progress.state(track,key)['copy']

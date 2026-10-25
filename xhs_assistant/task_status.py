@@ -21,11 +21,12 @@ def decorate(record):
     if published in ('待核实', '已发布'):
         category = published
     else:
-        category = '待发布' if reviewed and valid_copy and total and record['processed_count'] == total else '制作中'
+        category = '待发布' if reviewed and valid_copy and record['copy_confirmed'] and record['images_confirmed'] and total and record['processed_count'] == total else '制作中'
     if category != '制作中':
         pending = {'待发布':'成稿已确认', '已发布':'发布成功已记录', '待核实':'请核实发布结果'}[category]
-    elif not valid_copy or not (record['copy_confirmed'] or reviewed): pending = '待确认文案'
-    elif not total or not (record['result_count'] == total or record['images_confirmed']): pending = '待制作图片'
+    elif not valid_copy or not record['copy_confirmed']: pending = '待确认文案'
+    elif not total or record['result_count'] != total: pending = '待制作图片'
+    elif not record['images_confirmed']:pending = '待审核图片'
     elif record['processed_count'] != total: pending = '待去暗水印'
     else: pending = '待核对成稿'
     record.update(task_category=category, pending_step=pending)

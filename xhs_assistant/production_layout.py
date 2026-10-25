@@ -134,7 +134,7 @@ def build_workspace(ui):
     ui.tasks.itemChanged.connect(lambda _:ui.processing.update_checked())
     ui.processing.update_checked()
     ui.tasks.currentRowChanged.connect(ui.show_task);ui.gallery.currentRowChanged.connect(ui.show_versions)
-    from .content_workspace import ContentWorkspace
+    from .content_unified_ui import ContentWorkspace
     ui.content_flow=ContentWorkspace(ui,layout,editor_layout,header)
 
 class ProductionPlanWidget(QDialog):

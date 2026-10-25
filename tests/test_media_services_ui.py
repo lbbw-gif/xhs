@@ -12,6 +12,7 @@ from xhs_assistant.provenance import parse_result, matching
 from xhs_assistant.media_network import MediaServiceError
 from test_image_processing import success_runner
 from test_media_services import response
+from content_fixtures import reviewed
 
 
 def ready_ui(tmp_path):
@@ -26,6 +27,7 @@ def ready_ui(tmp_path):
     ui.processing.media.timer.stop()
     ui.processing.media.checks.settings.save({'enabled':True,'api_key':'synthetic-only','timeout':15})
     detail=ui.service.detail(track,key)
+    reviewed(host.service,track,key)
     jobs=ui.processing.service.submit(track,key,detail['draft']['revision'],[s['id'] for s in ui.active_slots()],settings)
     ui.processing.service.run(jobs,settings,runner=success_runner)
     ui.show_task();settle(host)

@@ -42,6 +42,7 @@ def highlight(editor, spans, color):
         item.cursor = QTextCursor(editor.document())
         item.cursor.setPosition(start); item.cursor.setPosition(end, QTextCursor.KeepAnchor)
         item.format.setBackground(QColor(color)); item.format.setForeground(QColor('#253332'))
+        item.format.setFontStrikeOut(color == REMOVED)
         selections.append(item)
     editor.setExtraSelections(selections)
 

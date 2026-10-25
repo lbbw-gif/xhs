@@ -9,6 +9,7 @@ from xhs_assistant.skill_jobs import SkillJobs
 from xhs_assistant.skill_jobs_ui import ReferenceDialog
 from test_production_ui import seed,settle
 from test_skill_jobs import result
+from content_fixtures import reviewed
 
 APP=QApplication.instance() or QApplication([])
 
@@ -45,7 +46,7 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         assert len(panel.rows)==2 and all(not r['check'].isChecked() for r in panel.rows)
         panel.copy_instruction();assert '$xhs-app-image-assistant' in APP.clipboard().text()
         assert all(b['state']=='awaiting_review' for b in service.batches())
-        ui.check_tasks(False);ui.workspace_switch.setCurrentIndex(1);assert ui.workspaces.currentIndex()==1
+        ui.check_tasks(False);ui.workspace_switch.setCurrentIndex(1);assert ui.workspaces.currentIndex()==0
         panel.rows[0]['check'].setChecked(True)
         panel.feedback.setText('耳饰比例偏大');panel.copy_instruction(True);assert '仅重做' in APP.clipboard().text()
         w.navigate('任务编排');settle(w)
@@ -53,8 +54,8 @@ def test_workspace_batch_prepare_receive_no_focus_steal(tmp_path,monkeypatch):
         window.grab().save(str(tmp_path/'skill-workspace.png'))
         assert panel.adopt_button.isHidden()
         assert ui.content_flow.primary.isVisible()
-        assert ui.resample_button.isHidden()
-        assert ui.image_file_tools.isVisible() and ui.image_order_tools.isVisible()
+        assert ui.resample_button.isVisible()
+        assert ui.image_file_tools.isHidden() and ui.image_order_tools.isHidden()
         assert ui.image_scroll.isHidden() and not hasattr(ui.content_flow,'image_manager')
         assert all(ui.tasks.item(i).data(Qt.UserRole).get('skill_status') for i in range(ui.tasks.count()))
         def preview_dialog(dialog):
@@ -110,6 +111,7 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         service.prepare(track,key,{})
         processor=ImageProcessing(host.service);exe=tmp_path/'fake.exe';exe.write_bytes(b'fixture');settings={**default_settings(),'executable':str(exe)}
         detail=service.production.detail(track,key)
+        reviewed(host.service,track,key,materialize=False)
         jobs=processor.submit_adopted(track,key,detail['draft']['revision'],[s['id'] for s in detail['slots']],settings)['jobs']
         processor.run(jobs,settings,runner=success_runner)
     finally:settle(host);window.close();host.close_service()
@@ -128,7 +130,7 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         picture.begin_compare();assert picture.current_path==str(card['original'])
         picture.end_compare();assert picture.current_path==str(card['slot']['path'])
         ui.content_flow.switch(1)
-        assert all(r['combo'].currentData()==1 for r in panel.rows)
+        assert panel.rows[0]['combo'].currentData()==2
         assert all(not r['after'].source.isNull() for r in panel.rows)
         ui.content_flow.switch(2);cards=ui.content_flow.clean_cards
         assert cards.notice.isHidden()
@@ -136,6 +138,7 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         service=SkillJobs(host.service);new=service.prepare(track,key,{})
         result(service,new);service.receive(new['id'])
         target=ui.active_slots()[0]['id'];service.adopt(new['id'],[(target,1)])
+        reviewed(host.service,track,key,materialize=False)
         ui.update_media_record(service.production.detail(track,key));ui.content_flow.refresh()
         assert '图 1：' in cards.notice.text() and not cards.notice.isHidden()
         assert ui.content_flow.index==2
@@ -166,6 +169,7 @@ def test_redo_selection_and_returned_version_block_default_adoption(tmp_path):
         keys=ui.service.create_plan(ui.service.preview(track,product,'spread',5,2))
         ui.reload(keys[0]);settle(host)
         ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush();flow.switch(1)
+        flow.panel.confirm_current_copy()
         service=SkillJobs(host.service);batch=service.prepare(track,keys[0],{})
         value=result(service,batch)
         # A partially returned package must not adopt even its available image.
@@ -174,14 +178,14 @@ def test_redo_selection_and_returned_version_block_default_adoption(tmp_path):
         value['items'][1].update(status='pending',attempts=[])
         write_json(service.directory(batch)/'result.json',value)
         drain(panel);drain(panel);flow.refresh()
-        assert not flow.primary.isEnabled() and '1 张图片未生成' in flow.message.text()
+        assert not flow.primary.isEnabled() and '1 张图片未生成' in panel.adoption_plan()[1]
         flow.advance();settle(host)
         assert not any(s['adopted_version_id'] for s in ui.active_slots())
         value['items']=full_items;write_json(service.directory(batch)/'result.json',value)
         drain(panel);drain(panel);flow.refresh()
-        assert flow.primary.isEnabled() and flow.primary.text()=='采用全部成品并继续'
+        assert not flow.primary.isEnabled() and not panel.adoption_plan()[1]
         panel.rows[0]['check'].setChecked(True);APP.processEvents()
-        assert not flow.primary.isEnabled() and '取消勾选' in flow.message.text()
+        assert not flow.primary.isEnabled() and '取消勾选' in panel.adoption_plan()[1]
         panel.feedback.setText('调整比例');panel.copy_instruction(True)
         assert full_items[0]['slot_id'] in APP.clipboard().text()
         ui.reload(keys[1]);settle(host);ui.reload(keys[0]);settle(host);drain(panel)
@@ -194,10 +198,10 @@ def test_redo_selection_and_returned_version_block_default_adoption(tmp_path):
         drain(panel);drain(panel);APP.processEvents()
         assert panel.rows[0]['combo'].currentData()==2
         assert panel.rows[0]['check'].isChecked() and not flow.primary.isEnabled()
-        flow.advance();settle(host);assert flow.index==1
+        flow.confirm_images(dict(ui.detail['draft']));settle(host);assert flow.index==0
         panel.rows[0]['check'].setChecked(False);APP.processEvents()
-        assert flow.primary.isEnabled()
-        flow.primary.click();settle(host)
+        assert not panel.adoption_plan()[1]
+        flow.confirm_images(dict(ui.detail['draft']));settle(host)
         assert flow.index==2
         attempts=service.attempts(batch['id'])
         assert next(a for a in attempts if a['slot_id']==item['slot_id'] and a['attempt']==2)['adopted_version']

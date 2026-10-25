@@ -6,16 +6,18 @@ from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.library import Library
 from xhs_assistant.storage import Runtime
+from content_fixtures import reviewed
 
 
 def test_confirmation_revisions_restart_backup_and_delete(scene, tmp_path):
     runtime, lib, production, processing, track, key, settings = scene
     progress = ContentProgress(lib)
     assert not progress.state(track,key)['copy']
-    with pytest.raises(ValueError,match='手动编辑'): progress.confirm(track,key,'copy',1)
+    progress.confirm(track,key,'copy',1)  # Explicit approval may keep valid original wording.
+    with pytest.raises(ValueError,match='采用或导入'):progress.confirm(track,key,'image',1)
     Copywriting(lib).save(track,key,1,{'title':'已核对标题'})
     progress.confirm(track,key,'copy',2)
-    progress.confirm(track,key,'image',1)
+    reviewed(lib,track,key)
     assert progress.state(track,key)['copy'] and progress.state(track,key)['images']
     archive=tmp_path/'confirmed.zip'; lib.backup(archive);Library.restore(archive,tmp_path/'restored')
     restored=Runtime(tmp_path/'restored')
@@ -50,19 +52,19 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         track,_,product,photos=seed(h,tmp_path)
         keys=ui.service.create_plan(ui.service.preview(track,product,'boost',None,2))
         ui.reload(keys[0]);settle(h);h.navigate('任务编排');w.resize(1440,980);w.show();APP.processEvents()
-        assert [b.text().splitlines()[0].split('  ')[1] for b in flow.buttons]==['文案','图片制作','去暗水印','成稿预览']
+        assert [flow.buttons[i].text().splitlines()[0].split('  ')[1] for i in (0,2,3)]==['图文制作','去暗水印','成稿预览']
         assert not flow.state['copy']
         ui.copy.editors['title'].setPlainText('日常耳饰搭配');ui.copy.editors['body'].setPlainText('保留修改后的正文与话题。')
-        flow.primary.click();APP.processEvents()
-        assert flow.index==1 and flow.state['copy']
+        flow.panel.confirm_current_copy();APP.processEvents()
+        assert flow.index==0 and flow.state['copy'] and not flow.primary.isEnabled()
         assert ui.copy.service.get(track,keys[0])['current']['title']=='日常耳饰搭配'
         service=SkillJobs(h.service);batch=service.prepare(track,keys[0],{})
         result(service,batch);drain(ui.skill_workspace);drain(ui.skill_workspace)
         ui.skill_workspace.adopt();settle(h)
-        assert flow.state['images'] and not flow.state['clean']
+        assert not flow.state['images'] and not flow.state['clean']
         assert not h.service.query('SELECT * FROM image_jobs')
         APP.processEvents();w.grab().save(str(tmp_path/'images.png'))
-        flow.primary.click();settle(h);APP.processEvents();assert flow.index==2, flow.message.text()
+        flow.confirm_images(dict(ui.detail['draft']));settle(h);APP.processEvents();assert flow.index==2, flow.message.text()
         w.grab().save(str(tmp_path/'clean.png'))
         fake=tmp_path/'fake.exe';fake.write_bytes(b'fixture')
         settings={**default_settings(),'executable':str(fake)}
@@ -126,7 +128,7 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert not flow.state['images'] and not flow.state['clean']
         flow.switch(3);APP.processEvents()
         assert flow.index!=3 and ui.workspaces.currentIndex()==flow.index
-        assert '不能进入下一步' in flow.message.text()
+        assert '才能进入下一步' in flow.message.text()
         assert not preview.isVisible()
         ui.check_tasks(True);APP.processEvents()
         assert ui.workspaces.currentIndex()==flow.index and flow.primary.isVisible()
@@ -134,9 +136,9 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         flow.switch(0); APP.processEvents()
         current=ui.copy.key; others=[r['id'] for r in ui.checked_tasks() if r['id']!=current]
         ui.copy.editors['title'].setPlainText('已核对第二篇')
-        flow.advance();settle(h);assert flow.index==1 and flow.state['copy']
+        flow.panel.confirm_current_copy();settle(h);assert flow.index==0 and flow.state['copy']
         assert all(not flow.service.state(track,key)['copy'] for key in others)
-        assert ui.skill_workspace.prepare_button.isVisible()
+        assert not ui.skill_workspace.prepare_button.isHidden()
         assert ui.processing.start.isHidden()
         w.grab().save(str(tmp_path/'batch.png'))
         ui.check_tasks(False);APP.processEvents()
@@ -163,26 +165,26 @@ def test_confirm_images_adopts_before_navigation_and_blocks_missing_results(tmp_
         track,_,product,_=seed(h,tmp_path)
         key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
         ui.reload(key);settle(h)
-        ui.copy.editors['title'].setPlainText('已核对图片任务');ui.copy.flush();flow.switch(1)
-        flow.advance();assert flow.index==1 and '未生成' in flow.message.text()
+        ui.copy.editors['title'].setPlainText('已核对图片任务');ui.copy.flush();flow.panel.confirm_current_copy()
+        flow.confirm_images(dict(ui.detail['draft']));assert flow.index==0 and '未生成' in flow.message.text()
         service=SkillJobs(h.service);batch=service.prepare(track,key,{})
         drain(ui.skill_workspace);drain(ui.skill_workspace)
-        flow.advance();assert flow.index==1
+        flow.confirm_images(dict(ui.detail['draft']));assert flow.index==0
         result(service,batch);drain(ui.skill_workspace);drain(ui.skill_workspace)
         ui.skill_workspace.rows[0]['check'].setChecked(True)
         APP.processEvents();assert not flow.primary.isEnabled()
-        flow.advance();settle(h);assert flow.index==1 and not any(s['adopted_version_id'] for s in ui.active_slots())
+        flow.confirm_images(dict(ui.detail['draft']));settle(h);assert flow.index==0 and not any(s['adopted_version_id'] for s in ui.active_slots())
         ui.skill_workspace.rows[0]['check'].setChecked(False)
-        APP.processEvents();assert flow.primary.isEnabled()
+        APP.processEvents();assert not ui.skill_workspace.adoption_plan()[1]
         with monkeypatch.context() as patch:
             def fail(*args):raise ValueError('模拟采用失败')
             patch.setattr(SkillJobs,'adopt',fail)
-            flow.advance();settle(h);assert flow.index==1
+            flow.confirm_images(dict(ui.detail['draft']));settle(h);assert flow.index==0
         # A newer empty task must not block explicitly choosing this batch.
         service.prepare(track,key,{})
         drain(ui.skill_workspace);drain(ui.skill_workspace)
         ui.skill_workspace.batches.setCurrentIndex(ui.skill_workspace.batches.findData(batch['id']))
-        flow.advance();settle(h);APP.processEvents()
+        flow.confirm_images(dict(ui.detail['draft']));settle(h);APP.processEvents()
         assert flow.index==2 and all(s['adopted_version_id'] for s in ui.active_slots())
         assert ui.large_preview.current_path==str(ui.selected_slot()['path'])
         assert not h.service.query('SELECT * FROM image_jobs')
@@ -208,15 +210,20 @@ def test_partial_skill_adoption_then_cleaning_keeps_remaining_candidates(tmp_pat
         settings={**default_settings(),'executable':str(fake)}
         processing=ImageProcessing(h.service)
         revision=ui.service.detail(track,key)['draft']['revision']
-        ContentProgress(h.service).confirm(track,key,'image',revision)
+        with pytest.raises(ValueError,match='全部图片成品'):ContentProgress(h.service).confirm(track,key,'image',revision)
         with pytest.raises(ValueError,match='采用 AI 成品'):
             processing.submit_confirmed(track,key,revision,settings)
         assert not h.service.query('SELECT * FROM image_jobs')
         skill.adopt(batch['id'],selected[:1])
         revision=ui.service.detail(track,key)['draft']['revision']
-        ContentProgress(h.service).confirm(track,key,'image',revision)
+        with pytest.raises(ValueError,match='全部图片成品'):ContentProgress(h.service).confirm(track,key,'image',revision)
+        with pytest.raises(ValueError,match='审核确认'):processing.submit_confirmed(track,key,revision,settings)
+        assert not h.service.query('SELECT * FROM image_jobs')
+        skill.adopt(batch['id'],selected[1:])
+        reviewed(h.service,track,key,materialize=False)
+        revision=ui.service.detail(track,key)['draft']['revision']
         jobs=processing.submit_confirmed(track,key,revision,settings)['jobs']
-        assert len(jobs)==1  # Unadopted reference image is excluded.
+        assert len(jobs)==2
         from xhs_assistant.library import sha
         chosen=next(a for a in attempts if a['slot_id']==jobs[0]['slot_id'])
         assert sha(jobs[0]['path'])==chosen['value']['sha256']
@@ -225,12 +232,11 @@ def test_partial_skill_adoption_then_cleaning_keeps_remaining_candidates(tmp_pat
         processing.run(jobs,settings,runner=success_runner)
         assert skill.batch(batch['id'])['expected_revision']==ui.service.detail(track,key)['draft']['revision']
         assert skill.attempts(batch['id'])[0]['processing_job'] or skill.attempts(batch['id'])[1]['processing_job']
-        skill.adopt(batch['id'],selected[1:])
         state=ContentProgress(h.service).state(track,key)
-        assert state['images'] and not state['clean'] and state['processed']==1
+        assert state['images'] and state['clean'] and state['processed']==2
         revision=ui.service.detail(track,key)['draft']['revision']
         pending=processing.submit_confirmed(track,key,revision,settings)
-        assert len(pending['jobs'])==1 and pending['skipped']==1
+        assert len(pending['jobs'])==0 and pending['skipped']==2
         processing.run(pending['jobs'],settings,runner=success_runner)
         assert ContentProgress(h.service).state(track,key)['clean']
     finally:window.close();h.close_service()

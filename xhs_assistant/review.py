@@ -42,6 +42,8 @@ class Review:
                 'copy_revision': copy['revision'], 'product': product,
                 'copy': {f: copy[f] for f in ('title', 'body', 'topics')}, 'images': images}
         from . import manual_notes
+        from .content_audits import status
+        result['content_audits'] = status(c,key)
         if manual_notes.ENABLED:
             if product['id'] != 'manual-notes:' + track:
                 raise ValueError('手动笔记版只处理本版新建的无商品笔记。')
@@ -50,6 +52,8 @@ class Review:
 
     def errors(self, snapshot):
         errors = []
+        if not all(snapshot.get('content_audits',{}).get(field) for field in ('copy','images')):
+            errors.append('请先审核确认当前文案和全部当前图片，两项缺一不可。')
         for field, label in [('title', '标题'), ('body', '正文')]:
             if not snapshot['copy'][field].strip(): errors.append('请填写'+label+'。')
         if count_title(snapshot['copy']['title']) > 20: errors.append('标题不能超过 20 字。')
@@ -80,9 +84,11 @@ class Review:
             if c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')", (key,)).fetchone():
                 raise ValueError('本篇图片仍在处理，请等待完成或停止后续后再入库。')
             current = self._snapshot(c, track, key)
+            from .content_audits import require
             if current != expected: raise ValueError('图文或商品已变化，请查看更新后的内容再完成制作。')
             errors = self.errors(current)
             if errors: raise ValueError('\n'.join(errors))
+            require(c,key,self.library.root,clean=True)
             c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
             c.execute('UPDATE content_confirmations SET copy_revision=? WHERE draft_id=?', (current['copy_revision'], key))
             existing = rows(c, 'SELECT id FROM reviews WHERE draft_id=? AND valid=1', (key,))
@@ -101,6 +107,9 @@ class Review:
     def available(self, track):
         result = self.library.query('''SELECT r.* FROM reviews r JOIN drafts d ON d.id=r.draft_id
             WHERE d.track_id=? AND r.valid=1 ORDER BY r.rowid DESC''', (track,))
+        from .content_audits import status
+        approved=self.db.submit(lambda c:{r['draft_id']:all(status(c,r['draft_id']).values()) for r in result}).result()
+        result=[r for r in result if approved[r['draft_id']]]
         for item in result: item['content'] = json.loads(item['snapshot'])
         return result
 

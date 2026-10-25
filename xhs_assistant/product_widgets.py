@@ -43,13 +43,18 @@ class ProductDelegate(QStyledItemDelegate):
         opt.text = ''; opt.icon = type(opt.icon)()
         style = option.widget.style() if option.widget else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, option.widget)
-        r = option.rect.adjusted(10, 7, -10, -7)
+        padding=7 if option.rect.height()>=70 else 2
+        r = option.rect.adjusted(10, padding, -10, -padding)
         paths = data.get('paths', [])
         if not self.strip:
-            self.draw_image(painter, QRect(r.x(), r.y(), 56, 56), paths[0] if paths else None)
-            r.adjust(68, 0, 0, 0)
+            edge=max(1,min(56,r.height(),r.width()))
+            self.draw_image(painter, QRect(r.x(),r.y()+(r.height()-edge)//2,edge,edge), paths[0] if paths else None)
+            r.adjust(edge+12, 0, 0, 0)
         painter.setPen(QColor('#172b4d'))
         title = painter.fontMetrics().elidedText(data['name'] or '未命名商品', Qt.ElideRight, max(0, r.width()))
+        if not self.strip and r.height()<47:
+            painter.drawText(r,Qt.AlignVCenter,title)
+            painter.restore();return
         painter.drawText(QRect(r.x(), r.y(), r.width(), 25), Qt.AlignVCenter, title)
         painter.setPen(QColor('#52647d'))
         subtitle = 'ID：' + data['external_id']
