@@ -112,7 +112,7 @@ class TopicEditor(QWidget):
             label=self.fontMetrics().elidedText(name,Qt.ElideRight,max(50,w-36))
             chip=QPushButton(label+(' ×' if not self.readonly else ''),self.chips)
             chip.setToolTip(name); chip.setAccessibleName(('移除话题 ' if not self.readonly else '话题 ')+name)
-            chip.setStyleSheet('QPushButton {background:#fafafa;color:#333;border:1px solid #ccc;border-radius:12px;padding:4px 8px;}' if getattr(self,'monochrome',False) else 'QPushButton {background:#eaf1fd;color:#245dc1;border:1px solid #ceddf5;border-radius:12px;padding:4px 8px;}')
+            chip.setStyleSheet('QPushButton {background:#eaf1fd;color:#245dc1;border:1px solid #ceddf5;border-radius:12px;padding:4px 8px;}')
             if name in self.diff_topics:
                 chip.setStyleSheet('QPushButton {background:'+self.diff_color+';color:#253332;border:1px solid #b8c4bb;border-radius:12px;padding:4px 8px;}')
                 chip.setToolTip(name+' · 对比中新增或移除的话题')

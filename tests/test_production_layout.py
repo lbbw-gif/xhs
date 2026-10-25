@@ -56,11 +56,10 @@ def test_responsive_candidate_and_global_stop(tmp_path):
         assert p.content_flow.panel.tasks_button.isVisible() and p.task_pane.isHidden()
         assert p.copy.editors['title'].toPlainText()==original
         assert p.copy.save_button.isHidden()
-        APP.processEvents()
-        from content_fixtures import visible_content_actions
-        main=visible_content_actions(panel)[0];point=main.mapTo(w,main.rect().center())
+        p.content_flow.panel.stage_scroll.ensureWidgetVisible(p.copy.save_status);APP.processEvents()
+        point=p.content_flow.primary.mapTo(w,p.content_flow.primary.rect().center())
         assert w.rect().contains(point)
-        editor=panel.candidates['body'];editor.setFocus();APP.processEvents()
+        editor=p.copy.editors['body'];editor.setFocus();APP.processEvents()
         body=editor.toPlainText();QTest.keyClick(editor,Qt.Key_Tab)
         assert editor.toPlainText()==body and not editor.hasFocus()
         assert p.tasks.viewport().rect().contains(p.tasks.visualRect(p.tasks.model().index(0,3)))

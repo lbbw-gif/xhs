@@ -146,25 +146,8 @@ def pending_orphan(jobs,key,generated_root):
     if not batch['session_id']:return None
     allowed=(generated_root/batch['session_id']).resolve()
     if not allowed.is_relative_to(generated_root.resolve()):raise ValueError('生成会话目录越界。')
-    received={v['round_id'] for v in jobs.library.query('SELECT round_id FROM codex_image_candidates WHERE batch_id=?',(key,))}
-    unresolved=[r for r in jobs.rounds(key) if r['kind']=='image' and r['state'] not in ('queued','running') and r['id'] not in received]
-    if not unresolved:return None
-    # The +/-2s legacy window can overlap a subsequent successful round.
-    # Only validated receipts may establish that a source already belongs elsewhere.
-    claimed=set()
-    accepted=jobs.library.query('''SELECT r.*,COALESCE(m.value,r.result) AS accepted_result
-        FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id
-        JOIN codex_image_candidates v ON v.round_id=r.id
-        LEFT JOIN app_meta m ON m.key='codex_recovered_image:'||r.id
-        WHERE b.session_id=?''',(batch['session_id'],))
-    for record in accepted:
-        try:
-            result=json.loads(record['accepted_result']);receive(jobs,record,result)
-            receipt=json.loads(local(jobs.directory(record['batch_id']),result['image_receipt']).read_text(encoding='utf-8'))
-            source=Path(receipt['source']).resolve()
-            if source.is_relative_to(allowed) and source.is_file() and sha(source)==result['image_sha256']:claimed.add(str(source))
-        except (OSError,KeyError,ValueError,TypeError):continue
-    for record in unresolved:
+    for record in jobs.rounds(key):
+        if record['kind']!='image' or record['state'] in ('queued','running') or jobs.library.query('SELECT id FROM codex_image_candidates WHERE round_id=?',(record['id'],)):continue
         directory=root/'rounds'/f"{record['ordinal']:04d}-image"
         try:
             process=json.loads((directory/'process.json').read_text(encoding='utf-8'))
@@ -176,7 +159,7 @@ def pending_orphan(jobs,key,generated_root):
                 if not file.is_file() or file.suffix.lower() not in EXTENSIONS:continue
                 path=file.resolve()
                 if not path.is_relative_to(allowed):raise ValueError('生成文件路径越界。')
-                if str(path) not in before and str(path) not in claimed and start-2<=path.stat().st_mtime<=end+2:
+                if str(path) not in before and start-2<=path.stat().st_mtime<=end+2:
                     image_info(path);return record
         except (OSError,KeyError,ValueError):continue
     return None

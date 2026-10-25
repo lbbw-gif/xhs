@@ -1,10 +1,9 @@
 """Local feedback: persistent errors, brief successes, no empty reserved row."""
-from PySide6.QtCore import QTimer, Qt,Signal
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import QLabel
 
 
 class StatusHint(QLabel):
-    textChanged=Signal(str)
     def __init__(self, text='', parent=None):
         super().__init__(parent)
         self.expiry=QTimer(self)
@@ -17,7 +16,6 @@ class StatusHint(QLabel):
         self.expiry.stop()
         super().setText(text)
         self.setVisible(bool(text))
-        self.textChanged.emit(text)
 
     def clear(self):
         self.setText('')

@@ -72,7 +72,7 @@ class CodexJobs:
         return values
 
     @staticmethod
-    def guard(c,batch,idle=False,check_copy=True):
+    def guard(c,batch,idle=False):
         """Repeat the package checkpoint inside the transaction that mutates it."""
         from .content_audits import product,media,derived
         live=rows(c,'SELECT * FROM codex_batches WHERE id=?',(batch['id'],))
@@ -86,7 +86,7 @@ class CodexJobs:
             (a['version']!=b['adopted_version_id'] and not derived(c,b['id'],b['adopted_version_id'],a['version'])) for a,b in zip(expected,current)):
             raise ValueError('当前图片版本已变化，请重新准备任务包。')
         copy=c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(batch['draft_id'],)).fetchone()
-        if not copy or (check_copy and copy[0]!=batch['copy_revision']):raise ValueError('当前文案已变化，请重新准备任务包。')
+        if not copy or copy[0]!=batch['copy_revision']:raise ValueError('当前文案已变化，请重新准备任务包。')
         if idle and c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND state IN ('queued','running')",(batch['id'],)).fetchone():
             raise ValueError('Codex 仍在运行，请等待或停止后审核。')
 
@@ -363,7 +363,7 @@ class CodexJobs:
         from .title_policy import count_title
         with self.library.lock:
             batch = self.batch(key)
-            _, current = self.compatible(batch,copy=bool(candidate_id))
+            _, current = self.compatible(batch)
             candidates = self.copies(key)
             selected = next((x for x in candidates if x['id']==candidate_id),None) if candidate_id else None
             if candidate_id and selected is None:
@@ -373,9 +373,9 @@ class CodexJobs:
                 raise ValueError('请填写正文与20字以内标题，再审核文案。')
             def save(c):
                 c.execute('BEGIN IMMEDIATE')
-                self.guard(c,batch,idle=True,check_copy=bool(candidate_id))
+                self.guard(c,batch,idle=True)
                 actual = Copywriting.require(c,batch['track_id'],batch['draft_id'])
-                if actual['revision'] != current['revision']:
+                if actual['revision'] != batch['copy_revision']:
                     raise ValueError('当前文案已变化。')
                 if selected:
                     live = rows(c,'SELECT * FROM codex_copy_candidates WHERE id=?',(candidate_id,))[0]
@@ -427,10 +427,8 @@ class CodexJobs:
             for slot in active:
                 choice = choices.get(slot['id'],{})
                 candidate = candidates.get(choice.get('selected_id'))
-                if choice.get('redo') or (not candidate and not slot['adopted_version_id']):
+                if not candidate or choice.get('redo'):
                     raise ValueError('请先完成并审核全部图片，仍有未生成或需重做的图片。')
-                if not candidate:continue
-                if candidate['slot_id']!=slot['id']:raise ValueError('图片候选与当前图片不匹配。')
                 path = self.library.paths([candidate['asset_id']])[0]
                 if sha(path) != candidate['sha256']:
                     raise ValueError('候选图片文件已变化。')
@@ -451,7 +449,6 @@ class CodexJobs:
                     if not content_audits.derived(c,value['slot_id'],current,version):
                         c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?',(version,value['slot_id']))
                 content_audits.confirm(c,batch['draft_id'],'image')
-                content_audits.require(c,batch['draft_id'],self.library.root)
                 checkpoint = sorted([dict(slot=s['id'],source=s['source_asset_id'],version=c.execute('SELECT adopted_version_id FROM image_slots WHERE id=?',(s['id'],)).fetchone()[0]) for s in active],key=lambda x:x['slot'])
                 c.execute('UPDATE codex_batches SET media=? WHERE id=?',(encode(checkpoint),key))
             self.production._edit(batch['track_id'],batch['draft_id'],detail['draft']['revision'],'审核采用 Codex 全部图片',change)

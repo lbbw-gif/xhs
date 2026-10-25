@@ -14,7 +14,7 @@ def test_feedback_is_optional_and_image_edits_follow_selected_slot(tmp_path):
         keys=ui.service.create_plan(ui.service.preview(t,product,'spread',5,2))
         ui.reload(keys[0]);settle(h);h.navigate('任务编排');w.show();APP.processEvents();p=ui.content_flow.panel
         assert p.copy_feedback_toggle.isHidden() and p.copy_feedback_panel.isHidden()
-        assert not p.image_scroll.isVisible()  # Image edits live on their own tab.
+        assert p.image_feedback_toggle.isHidden() and p.image_feedback_panel.isHidden()
         p.runtime.override,p.runtime.generated_root=fake(tmp_path)
         p.generate.click();wait(p.runtime)
         assert not p.copy_feedback_toggle.isHidden() and p.copy_feedback_panel.isHidden()
@@ -27,19 +27,20 @@ def test_feedback_is_optional_and_image_edits_follow_selected_slot(tmp_path):
         p.confirm_generate.click();deadline=time.monotonic()+10
         while (p.queue or p.runtime.running) and time.monotonic()<deadline:APP.processEvents();time.sleep(.01)
         APP.processEvents();assert not p.queue and not p.runtime.running
-        assert p.pages.currentIndex()==1 and not p.image_feedback_panel.isHidden()
+        assert not p.image_feedback_toggle.isHidden() and p.image_feedback_panel.isHidden()
+        p.image_feedback_toggle.click();assert not p.image_feedback_panel.isHidden()
         first=p.selected_slot()['id'];p.image_feedback.setText('耳饰小一点');p.save_image_feedback();p.redo.click()
         p.gallery.setCurrentRow(1);APP.processEvents()
         assert p.selected_slot()['id']!=first and p.image_feedback.text()=='' and not p.redo.isChecked()
         p.gallery.setCurrentRow(0);APP.processEvents()
         assert p.image_feedback.text()=='耳饰小一点' and p.redo.isChecked()
         p.image_feedback_toggle.click();assert p.image_feedback_panel.isHidden()
-        assert sum(bool(v['redo']) for v in p.jobs.choices(p.batch['id']))==1
+        assert '已勾选 1 张' in p.image_feedback_toggle.text()
         p.image_feedback_toggle.click();p.redo_button.click();wait(p.runtime)
         assert json.loads(p.jobs.rounds(p.batch['id'])[-1]['request'])['feedback']=='耳饰小一点'
         ui.reload(keys[1]);settle(h);p.refresh()
-        assert p.feedback.text()=='' and p.copy_feedback_panel.isHidden()
-        assert p.pages.currentIndex()==0 and not p.image_scroll.isVisible()
+        assert p.feedback.text()=='' and p.copy_feedback_panel.isHidden() and p.image_feedback_panel.isHidden()
+        assert p.image_feedback_toggle.isHidden()
     finally:w.close();h.close_service()
 
 

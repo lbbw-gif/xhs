@@ -251,7 +251,7 @@ class CopyWorkbench(QDialog):
         self.save_button = button('重试保存', self.flush, actions)
         self.save_button.hide()
         actions.addStretch()
-        self.save_status = StatusHint(); self.save_status.setWordWrap(True); layout.addWidget(self.save_status)
+        self.save_status = QLabel(); self.save_status.setWordWrap(True); layout.addWidget(self.save_status)
         self.ai_status = StatusHint(); self.ai_status.setWordWrap(True); layout.addWidget(self.ai_status)
         if not embedded:
             bottom = QHBoxLayout(); layout.addLayout(bottom); bottom.addStretch(); button('保存并关闭', self.reject, bottom)
