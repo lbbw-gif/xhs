@@ -266,6 +266,7 @@ class LibraryWidget(QWidget):
         general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
         self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);gv.addWidget(self.shop_name)
         button('修改店铺名称',self.rename_shop,gv)
+        button('手机分发账号', self.manage_mobile_accounts, gv)
         from .input_timing_ui import InputTimingWidget
         self.input_timing=InputTimingWidget(self);gv.addWidget(self.input_timing)
         gv.addStretch();self.tabs.addTab(general,'通用设置')
@@ -273,8 +274,13 @@ class LibraryWidget(QWidget):
         button('文案改写配置',self.production.copy.settings,ai_v)
         button('图片处理配置',self.production.processing.settings_dialog,ai_v);ai_v.addStretch()
         self.tabs.addTab(ai,'AI 与图片处理配置')
+        from .mobile_distribution import MobileDistribution
+        from .mobile_distribution_ui import MobileAccountsWidget
+        self.mobile_accounts = MobileAccountsWidget(self, MobileDistribution(self.service))
+        self.tabs.addTab(self.mobile_accounts, '账号管理')
         self.navigation=WorkspaceNavigation(self,{
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
+            '账号管理':self.mobile_accounts,
             '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,
             '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
@@ -292,6 +298,16 @@ class LibraryWidget(QWidget):
         button('返回发布工作台',lambda:self.navigate('发布笔记'),bf)
         self.browser_footer_stop=button('停止后续操作',self.production.browser.request_stop,bf)
         layout.addWidget(self.browser_footer);self.browser_footer.hide()
+
+    def manage_mobile_accounts(self):
+        self.navigate('账号管理')
+
+    def refresh_mobile_accounts(self):
+        from .mobile_distribution import MobileDistribution
+        if self.mobile_accounts.service.library is not self.service:
+            self.mobile_accounts.service = MobileDistribution(self.service)
+            self.mobile_accounts.feedback.clear()
+        self.mobile_accounts.refresh()
 
     def refresh_account_panel(self):
         if not hasattr(self,'account_summary'): return
@@ -645,16 +661,24 @@ class LibraryWidget(QWidget):
         prompt.setText('确定删除以下本地商品资料？\n\n'+(record['name'] or '未命名商品')+
                        '\n商品 ID：'+record['external_id']+
                        '\n\n将删除本软件中的商品记录及手动录入的历史发布数量。'
-                       '\n不操作店铺商品，不删除图片文件。'
-                       '\n有关联任务时将阻止删除，无任务的空制作计划会一并清理。删除后无法直接撤销。')
+                       '\n一并删除该商品独占的商品图和佩戴参考图。共用图片及导入前的源文件保留。'
+                       '\n有关联制作任务时将阻止删除。对标笔记保留。删除后无法直接撤销。')
         confirm=prompt.addButton('删除商品',QMessageBox.AcceptRole)
         cancel=prompt.addButton('取消',QMessageBox.RejectRole)
         prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel)
         prompt.exec()
         if prompt.clickedButton()!=confirm:return
-        def success(_):
+        def success(result):
             self.refresh()
-            QMessageBox.information(self,'删除完成','商品已从本地商品库删除，图片文件已保留。')
+            removed, retained, failed = result
+            message = f'商品已从本地商品库删除。已删除 {removed} 张图片。'
+            if retained:
+                message += f'\n保留 {retained} 张图片。'
+            if failed:
+                message += '\n以下图片文件未能删除：\n' + '\n'.join(failed)
+                QMessageBox.warning(self, '商品已删除，图片清理未完成', message)
+            else:
+                QMessageBox.information(self, '删除完成', message)
         self.busy(lambda:self.service.delete_product(track,record['id']),success,
                   operation='删除商品 '+record['external_id'])
 

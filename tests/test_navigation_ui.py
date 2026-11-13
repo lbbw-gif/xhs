@@ -69,6 +69,35 @@ def test_track_manager_persists_identity_and_navigation_guard(tmp_path,monkeypat
     finally:again.close()
 
 
+def test_library_account_page_reads_current_library_on_entry(tmp_path):
+    from xhs_assistant.library import Library
+    from xhs_assistant.mobile_distribution import MobileDistribution
+
+    window = MainWindow(Runtime(tmp_path / 'first'))
+    host = window.library
+    other = Runtime(tmp_path / 'second')
+    try:
+        settle(host)
+        first = MobileDistribution(host.service).save_account('手机一')
+        host.navigation.items.setCurrentRow(GROUPS['资料管理'].index('账号管理'))
+        assert host.navigation.current == '账号管理'
+        assert host.mobile_accounts.selected() == first
+        assert host.navigate('对标笔记')
+        second = MobileDistribution(Library(other)).save_account('手机二')
+        original = host.service
+        try:
+            host.service = Library(other)
+            assert host.navigate('账号管理')
+            assert host.mobile_accounts.accounts.count() == 1
+            assert host.mobile_accounts.selected() == second
+        finally:
+            host.service = original
+    finally:
+        window.close()
+        host.close_service()
+        other.close()
+
+
 def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypatch):
     window=MainWindow(Runtime(tmp_path/'data'));h=window.library
     try:

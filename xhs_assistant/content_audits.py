@@ -67,6 +67,7 @@ def status(c, key):
                 images_ok = False
     # Pending redo is an explicit withdrawal of image approval.
     pending = c.execute('''SELECT 1 FROM codex_image_choices ch JOIN codex_batches b ON b.id=ch.batch_id
+        JOIN image_slots s ON s.id=ch.slot_id AND s.draft_id=b.draft_id AND s.active=1
         WHERE b.draft_id=? AND b.active=1 AND ch.redo=1 LIMIT 1''', (key,)).fetchone()
     if pending:
         images_ok = False

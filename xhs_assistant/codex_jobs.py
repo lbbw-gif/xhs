@@ -33,6 +33,20 @@ def media_identity(detail):
                    for s in detail['slots'] if s['active']], key=lambda x: x['slot'])
 
 
+def matching_media(c, batch, current):
+    from .content_audits import derived
+    expected = {item['slot']: item for item in json.loads(batch['media'])}
+    if not current:
+        raise ValueError('请至少保留一张目标图片。')
+    for slot in current:
+        before = expected.get(slot['id'])
+        if before is None or before['source'] != slot['source_asset_id']:
+            raise ValueError('用图已新增或更换，请从“更多处理方式”重新准备 Codex 任务包。')
+        version = slot['adopted_version_id']
+        if before['version'] != version and not derived(c, slot['id'], version, before['version']):
+            raise ValueError('当前图片版本已变化，请从“更多处理方式”重新准备 Codex 任务包。')
+
+
 class CodexJobs:
     def __init__(self, library):
         self.library = library
@@ -72,19 +86,18 @@ class CodexJobs:
         return values
 
     @staticmethod
-    def guard(c,batch,idle=False):
+    def guard(c,batch,idle=False,slot=None):
         """Repeat the package checkpoint inside the transaction that mutates it."""
-        from .content_audits import product,media,derived
+        from .content_audits import product,media
         live=rows(c,'SELECT * FROM codex_batches WHERE id=?',(batch['id'],))
         if not live or not live[0]['active'] or any(live[0][k]!=batch[k] for k in ('request_sha','copy_revision','media')):
             raise ValueError('Codex 任务包已变化，请重新查看。')
         if product(c,batch['draft_id'])!=json.loads(batch['request'])['product']:
             raise ValueError('商品资料已变化，请重新准备任务包。')
-        current=sorted(media(c,batch['draft_id']),key=lambda s:s['id'])
-        expected=json.loads(batch['media'])
-        if len(current)!=len(expected) or any(a['slot']!=b['id'] or a['source']!=b['source_asset_id'] or
-            (a['version']!=b['adopted_version_id'] and not derived(c,b['id'],b['adopted_version_id'],a['version'])) for a,b in zip(expected,current)):
-            raise ValueError('当前图片版本已变化，请重新准备任务包。')
+        current=media(c,batch['draft_id'])
+        matching_media(c,batch,current)
+        if slot is not None and not any(s['id']==slot for s in current):
+            raise ValueError('本轮目标图片已移除。')
         copy=c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(batch['draft_id'],)).fetchone()
         if not copy or copy[0]!=batch['copy_revision']:raise ValueError('当前文案已变化，请重新准备任务包。')
         if idle and c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND state IN ('queued','running')",(batch['id'],)).fetchone():
@@ -97,20 +110,8 @@ class CodexJobs:
         request = json.loads(batch['request'])
         if {k:v for k,v in detail['product'].items() if k != 'updated'} != request['product']:
             raise ValueError('商品资料已变化，请重新准备 Codex 任务包。')
-        current = media_identity(detail)
-        expected = json.loads(batch['media'])
-        if len(current) != len(expected):
-            raise ValueError('用图已增删，请重新准备 Codex 任务包。')
-        from .content_audits import derived
-        def validate(c):
-            for before, after in zip(expected, current):
-                if before['slot'] != after['slot'] or before['source'] != after['source']:
-                    return False
-                if before['version'] != after['version'] and not derived(c, after['slot'], after['version'], before['version']):
-                    return False
-            return True
-        if not self.db.submit(validate).result():
-            raise ValueError('当前图片版本已变化，请重新准备 Codex 任务包。')
+        current = [s for s in detail['slots'] if s['active']]
+        self.db.submit(lambda c: matching_media(c, batch, current)).result()
         current_copy = Copywriting(self.library).get(batch['track_id'], batch['draft_id'])['current']
         if copy and current_copy['revision'] != batch['copy_revision']:
             raise ValueError('当前文案已变化，请重新准备 Codex 任务包。')
@@ -187,6 +188,11 @@ class CodexJobs:
                 if not self.db.submit(lambda c: status(c,batch['draft_id'])['copy']).result():
                     raise ValueError('请先审核确认当前文案，再开始图片。')
             request = json.loads(batch['request'])
+            active={s['id']:s for s in detail['slots'] if s['active']}
+            targets=[t for t in request['targets'] if t['slot_id'] in active]
+            target = next((t for t in targets if t['slot_id']==slot), None) if kind=='image' else targets[0]
+            if target is None:
+                raise ValueError('目标图片不属于当前用图。')
             paths = request['references'] + request['targets']
             for item in paths:
                 from .skill_jobs import safe_path, verify_image
@@ -194,13 +200,7 @@ class CodexJobs:
             fields = list(FIELDS) if fields is None else fields
             if kind == 'copy' and (not fields or any(f not in FIELDS for f in fields)):
                 raise ValueError('请选择要改写的字段。')
-            target = next((t for t in request['targets'] if t['slot_id']==slot), None)
-            if kind=='copy':target=request['targets'][0]
-            if kind == 'image' and not target:
-                raise ValueError('目标图片不属于此包。')
-            active={s['id']:s for s in detail['slots'] if s['active']}
-            if target and target['slot_id'] in active:
-                target=self.original_target(active[target['slot_id']],self.directory(key),target['position'],target)
+            target=self.original_target(active[target['slot_id']],self.directory(key),target['position'],target)
             ordinal = len(self.rounds(key))+1
             identity = uuid4().hex
             payload = dict(batch_id=key, round_id=identity, round_no=ordinal, kind=kind, slot_id=slot,
@@ -215,7 +215,7 @@ class CodexJobs:
             payload['request_sha256'] = payload_sha
             def save(c):
                 c.execute('BEGIN IMMEDIATE')
-                self.guard(c,batch)
+                self.guard(c,batch,slot=target['slot_id'])
                 if kind=='image' and not status(c,batch['draft_id'])['copy']:
                     raise ValueError('当前文案尚未审核，请重新确认。')
                 if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():
@@ -254,10 +254,17 @@ class CodexJobs:
         self.db.submit(lambda c:c.execute("UPDATE codex_rounds SET state='running',updated=? WHERE id=? AND state='queued'",(now(),identity))).result()
 
     def pending_handoff(self,key):
-        for record in self.rounds(key):
-            if record['kind']=='image' and not self.library.query('SELECT id FROM codex_image_candidates WHERE round_id=?',(record['id'],)):
-                path=self.directory(key)/'rounds'/f"{record['ordinal']:04d}-image"/'image-receipt.json'
-                if path.is_file():return record
+        for record in self.unreceived_image_rounds(key):
+            path=self.directory(key)/'rounds'/f"{record['ordinal']:04d}-image"/'image-receipt.json'
+            if path.is_file():return record
+
+    def unreceived_image_rounds(self,key):
+        return self.library.query('''SELECT r.* FROM codex_rounds r
+            JOIN codex_batches b ON b.id=r.batch_id
+            JOIN image_slots s ON s.id=r.slot_id AND s.draft_id=b.draft_id AND s.active=1
+            WHERE r.batch_id=? AND r.kind='image'
+            AND NOT EXISTS (SELECT 1 FROM codex_image_candidates v WHERE v.round_id=r.id)
+            ORDER BY r.ordinal''',(key,))
 
     def recover_handoff(self,identity,result):
         from .codex_image_handoff import receive
@@ -269,10 +276,8 @@ class CodexJobs:
         for field in ('batch_id','round_id','request_sha256','kind','slot_id'):
             if result.get(field)!=request[field]:raise ValueError('恢复结果身份不匹配。')
         if any(result.get(f)!=request['values'][f] for f in FIELDS):raise ValueError('恢复结果改变了已确认文案。')
-        asset=self.library.stage_asset(ImageInput(result['saved_image']))
-        if asset['sha256']!=result['image_sha256']:raise ValueError('交接期间图片哈希变化。')
         def save(c):
-            c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True)
+            c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True,slot=record['slot_id'])
             if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():raise ValueError('请先等待当前请求结束。')
             if not status(c,batch['draft_id'])['copy']:raise ValueError('文案审核已失效，不能接收旧图片。')
             existing=c.execute('SELECT id FROM codex_image_candidates WHERE round_id=?',(identity,)).fetchone()
@@ -283,7 +288,10 @@ class CodexJobs:
             c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)',('codex_recovered_image:'+identity,encode(result)))
             c.execute("UPDATE codex_batches SET state='awaiting_review',message='已有图片已完成交接，请审核',updated=? WHERE id=?",(now(),batch['id']))
             return candidate
-        with self.library.lock:return self.db.submit(save).result()
+        with self.library.lock:
+            asset=self.library.stage_asset(ImageInput(result['saved_image']))
+            if asset['sha256']!=result['image_sha256']:raise ValueError('交接期间图片哈希变化。')
+            return self.db.submit(save).result()
 
     def finish_round(self, identity, result=None, error='', state='failed'):
         record = self.round(identity)
@@ -291,6 +299,7 @@ class CodexJobs:
         if record['state'] not in ('queued','running'):
             raise ValueError('本轮已收尾，拒绝迟到结果。')
         asset = None
+        saved = None
         if not error:
             self.compatible(batch)
             request = json.loads(record['request'])
@@ -310,9 +319,6 @@ class CodexJobs:
                 if not saved.is_relative_to((self.directory(batch['id'])/'output').resolve()):
                     raise ValueError('图片结果超出当前任务包。')
                 verify_image(saved,result['image_sha256'])
-                asset = self.library.stage_asset(ImageInput(str(saved)))
-                if asset['sha256'] != result['image_sha256']:
-                    raise ValueError('图片结果哈希变化。')
             else:
                 if result.get('image_status')!='not_requested':
                     raise ValueError('文案阶段不能生成图片。')
@@ -326,7 +332,7 @@ class CodexJobs:
             if c.execute('SELECT state FROM codex_rounds WHERE id=?',(identity,)).fetchone()[0] not in ('queued','running'):
                 raise ValueError('本轮已结束。')
             if not error:
-                self.guard(c,batch)
+                self.guard(c,batch,slot=request['target']['slot_id'])
                 from .codex_sessions import mark_seeded
                 mark_seeded(c,batch['id'])
                 if record['kind']=='image':
@@ -342,6 +348,10 @@ class CodexJobs:
             c.execute('UPDATE codex_rounds SET state=?,result=?,error=?,updated=? WHERE id=?',('succeeded' if not error else state,encode(result or {}),error,now(),identity))
             c.execute('UPDATE codex_batches SET state=?,message=?,updated=? WHERE id=?',('awaiting_review' if not error else state,'候选已返回，请审核' if not error else error,now(),batch['id']))
         with self.library.lock:
+            if saved is not None:
+                asset = self.library.stage_asset(ImageInput(str(saved)))
+                if asset['sha256'] != result['image_sha256']:
+                    raise ValueError('图片结果哈希变化。')
             self.db.submit(save).result()
 
     def save_copy(self, candidate_id, revision, values):
@@ -427,7 +437,7 @@ class CodexJobs:
             for slot in active:
                 choice = choices.get(slot['id'],{})
                 candidate = candidates.get(choice.get('selected_id'))
-                if not candidate or choice.get('redo'):
+                if not candidate or candidate['slot_id'] != slot['id'] or choice.get('redo'):
                     raise ValueError('请先完成并审核全部图片，仍有未生成或需重做的图片。')
                 path = self.library.paths([candidate['asset_id']])[0]
                 if sha(path) != candidate['sha256']:
@@ -449,6 +459,8 @@ class CodexJobs:
                     if not content_audits.derived(c,value['slot_id'],current,version):
                         c.execute('UPDATE image_slots SET adopted_version_id=? WHERE id=?',(version,value['slot_id']))
                 content_audits.confirm(c,batch['draft_id'],'image')
-                checkpoint = sorted([dict(slot=s['id'],source=s['source_asset_id'],version=c.execute('SELECT adopted_version_id FROM image_slots WHERE id=?',(s['id'],)).fetchone()[0]) for s in active],key=lambda x:x['slot'])
-                c.execute('UPDATE codex_batches SET media=? WHERE id=?',(encode(checkpoint),key))
+                checkpoint = {item['slot']: item for item in json.loads(batch['media'])}
+                for slot in content_audits.media(c,batch['draft_id']):
+                    checkpoint[slot['id']]['version'] = slot['adopted_version_id']
+                c.execute('UPDATE codex_batches SET media=? WHERE id=?',(encode(list(checkpoint.values())),key))
             self.production._edit(batch['track_id'],batch['draft_id'],detail['draft']['revision'],'审核采用 Codex 全部图片',change)

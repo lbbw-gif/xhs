@@ -146,8 +146,8 @@ def pending_orphan(jobs,key,generated_root):
     if not batch['session_id']:return None
     allowed=(generated_root/batch['session_id']).resolve()
     if not allowed.is_relative_to(generated_root.resolve()):raise ValueError('生成会话目录越界。')
-    for record in jobs.rounds(key):
-        if record['kind']!='image' or record['state'] in ('queued','running') or jobs.library.query('SELECT id FROM codex_image_candidates WHERE round_id=?',(record['id'],)):continue
+    for record in jobs.unreceived_image_rounds(key):
+        if record['state'] in ('queued','running'):continue
         directory=root/'rounds'/f"{record['ordinal']:04d}-image"
         try:
             process=json.loads((directory/'process.json').read_text(encoding='utf-8'))

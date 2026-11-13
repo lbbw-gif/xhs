@@ -7,7 +7,7 @@ from PySide6.QtTest import QTest
 
 from test_production_ui import APP, settle
 from test_six_feedback_ui import workspace
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 
 @pytest.fixture
@@ -18,11 +18,13 @@ def preview_workspace(workspace, monkeypatch):
     APP.setFont(QFont('Microsoft YaHei', 10))
     original_state = type(ui.content_flow.service).state
     reviewed(ui.host.service,workspace[3],ui.copy.key)
+    ui.update_media_record(ui.service.detail(workspace[3], ui.copy.key))
     original_require=type(ui.content_flow.service).require_reviewed
     monkeypatch.setattr(type(ui.content_flow.service),'require_reviewed',lambda self,t,k,clean=False:original_require(self,t,k,clean=False))
     monkeypatch.setattr(type(ui.content_flow.service), 'state',
                         lambda self, *args: {**original_state(self, *args), 'clean': True})
     monkeypatch.setattr(type(ui.content_flow.service), 'require_clean', lambda *args: None)
+    live_ready(ui.host.service, workspace[3], ui.copy.key)
     ui.content_flow.switch(3); APP.processEvents()
     assert ui.content_flow.index == 3
     return workspace
@@ -30,6 +32,7 @@ def preview_workspace(workspace, monkeypatch):
 
 def reenter(ui,track,key):
     reviewed(ui.host.service,track,key,materialize=False)
+    live_ready(ui.host.service, track, key)
     ui.content_flow.switch(3);APP.processEvents()
 
 

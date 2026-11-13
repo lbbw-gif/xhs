@@ -12,7 +12,7 @@ from xhs_assistant.provenance import parse_result, matching
 from xhs_assistant.media_network import MediaServiceError
 from test_image_processing import success_runner
 from test_media_services import response
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 
 def ready_ui(tmp_path):
@@ -46,6 +46,7 @@ def test_official_results_are_visible_and_failed_check_does_not_gate_review(tmp_
         assert any('C2PA（OpenAI 信号）：检出' in r['detection'].text() for r in cards.rows)
         assert any('失败' in r['detection'].text() for r in cards.rows)
         assert all(r['status'].text()=='本地处理完成' for r in cards.rows)
+        live_ready(host.service, track, key)
         ui.content_flow.switch(3);APP.processEvents()
         assert ui.content_flow.index==3
         assert ui.content_flow.primary.isEnabled()

@@ -47,6 +47,27 @@ def test_delete_product_clears_only_its_manual_baselines(lib):
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 
+def test_delete_product_removes_exclusive_photos_and_preserves_note_assets(lib,tmp_path):
+    from xhs_assistant.skill_jobs import SkillJobs
+    track=lib.save_track('耳饰')
+    real=picture(tmp_path/'real.png','red')
+    wearing=picture(tmp_path/'wearing.png','blue')
+    shared=picture(tmp_path/'shared.png','green')
+    product=lib.save_product(track,'delete-me',images=[ImageInput(str(real)),ImageInput(str(shared))])
+    SkillJobs(lib).save_references(track,product,{'product_paths':[str(real),str(shared)],'wearing_paths':[str(wearing)]})
+    lib.import_items(track,[Candidate('note','n','标题','正文',images=[ImageInput(str(shared))],
+                                     source_key='n',fingerprint='v1')])
+    lib.import_items(track,[Candidate('note','n','新版','正文',source_key='n',fingerprint='v2')])
+    assets={Path(a['source']).stem:lib.root/a['path'] for a in lib.query('SELECT * FROM assets')}
+
+    assert lib.delete_product(track,product)==(2,1,[])
+    assert not assets['real'].exists() and not assets['wearing'].exists()
+    assert assets['shared'].read_bytes()==shared.read_bytes()
+    assert real.is_file() and wearing.is_file()
+    assert len(lib.note_versions(lib.list_notes(track)[0]['id']))==2
+    assert lib.query('SELECT * FROM skill_preferences')==[]
+
+
 @pytest.mark.parametrize('reference',['plan','draft'])
 def test_delete_product_refuses_related_records(lib,reference):
     from xhs_assistant.production import Production

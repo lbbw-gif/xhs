@@ -21,14 +21,43 @@ def ready(scene):
 
 def test_delete_completed_task_with_review_and_image_history(scene):
     review,track,key=ready(scene);_,lib,p,*_=scene
-    review.approve(track,key,review.preview(track,key)['snapshot'])
+    from xhs_assistant.note_android_live import DEFAULT_MOTION, NoteAndroidLive
+    from xhs_assistant.storage import write_json
+    from xhs_assistant.library import sha
+    snapshot = review.preview(track,key)['snapshot']
+    review.approve(track,key,snapshot)
     assert lib.query('SELECT * FROM image_jobs') and lib.query('SELECT * FROM reviews')
-    assets=lib.query('SELECT * FROM assets')
-    p.delete_tasks(track,[key])
+    final = snapshot['images'][0]
+    final_path = lib.paths([final['asset_id']])[0]
+    assets = [a for a in lib.query('SELECT * FROM assets') if a['id'] != final['asset_id']]
+    live = NoteAndroidLive(lib,key)
+    live.output.mkdir(parents=True)
+    live_file = live.output / '01_MP.jpg'
+    live_file.write_bytes(b'synthetic motion photo')
+    write_json(live.receipt, {'signature': {'format': 1, 'motion': DEFAULT_MOTION,
+               'images': [[final['slot_id'], final['version_id'], final['sha256']]]},
+               'files': {live_file.name: sha(live_file)}})
+    assert p.delete_tasks(track,[key],report_images=True) == (1, 2, [])
     for table in ('image_jobs','reviews','image_versions','image_slots'):
         assert lib.query('SELECT * FROM '+table)==[]
     assert lib.query('SELECT * FROM assets')==assets
+    assert all((lib.root/a['path']).is_file() for a in assets)
+    assert not final_path.exists() and not live_file.exists()
     assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+def test_delete_completed_task_preserves_final_image_shared_with_reference_note(scene):
+    review, track, key = ready(scene)
+    _, lib, production, *_ = scene
+    from xhs_assistant.importers import Candidate, ImageInput
+    snapshot = review.preview(track, key)['snapshot']
+    review.approve(track, key, snapshot)
+    path = lib.paths([snapshot['images'][0]['asset_id']])[0]
+    lib.import_items(track, [Candidate('note', 'shared', '对标', '正文', images=[ImageInput(str(path))],
+                                       source_key='shared', fingerprint='v1')])
+
+    assert production.delete_tasks(track, [key], report_images=True) == (1, 0, [])
+    assert path.is_file()
 
 
 def test_requires_successful_adoption_and_complete_copy(scene):

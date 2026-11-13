@@ -112,9 +112,8 @@ class ReviewPreview(QWidget):
         self.product_image.clear()
         if pix.isNull():self.product_image.setText('暂无图片')
         else:self.product_image.setPixmap(pix.scaled(76,76,Qt.KeepAspectRatio,Qt.SmoothTransformation))
-        self.status.setText('已确认并加入发布清单' if state.get('review') and state.get('queued') else
-            '内容已变更，需重新确认后再发布。' if state.get('queued') and not state.get('review') else
-            '请核对封面、图片细节和全文，再确认加入发布清单。')
+        self.status.setText('已确认成稿，可分发到手机。' if state.get('mobile_confirmed') else
+            '请核对封面、图片细节和全文，再确认成稿。')
         signature = (detail['draft']['id'] if detail else None, tuple((s['id'], str(s['path'])) for s in slots))
         if signature != self.signature:
             old = self.gallery.currentRow()

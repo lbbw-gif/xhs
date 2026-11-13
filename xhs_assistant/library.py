@@ -129,11 +129,12 @@ class Library:
         return self.query('SELECT * FROM products WHERE track_id=? ORDER BY updated DESC,id',(track,))
 
     def delete_product(self, track, product_id):
-        """Remove an unused local product, retaining all original/shared assets."""
+        """Remove an unused product and its unreferenced managed images."""
         def delete(c):
             c.execute('BEGIN IMMEDIATE')
-            if not c.execute('SELECT 1 FROM products WHERE id=? AND track_id=?',
-                             (product_id, track)).fetchone():
+            product = c.execute('SELECT images FROM products WHERE id=? AND track_id=?',
+                                (product_id, track)).fetchone()
+            if product is None:
                 raise ValueError('商品不存在或不属于当前赛道。')
             for table, label in (('drafts', '制作任务'),):
                 count = c.execute(f'SELECT count(*) FROM {table} WHERE product_id=?',
@@ -147,9 +148,65 @@ class Library:
                 c.execute('DELETE FROM production_plans WHERE id=? AND NOT EXISTS '
                           '(SELECT 1 FROM plan_items WHERE plan_id=?)',(plan,plan))
             c.execute('DELETE FROM publication_baselines WHERE product_id=?', (product_id,))
+            preference = c.execute('SELECT value FROM skill_preferences WHERE product_id=?',
+                                   (product_id,)).fetchone()
+            settings = json.loads(preference[0]) if preference else {}
+            candidates = set(json.loads(product[0]))
+            candidates.update(settings.get('product_assets', ()))
+            candidates.update(settings.get('wearing_assets', ()))
+            c.execute('DELETE FROM skill_preferences WHERE product_id=?', (product_id,))
             c.execute('DELETE FROM products WHERE id=? AND track_id=?', (product_id, track))
+            return self.remove_unreferenced_assets(c, candidates)
         with self.lock:
-            self.db.submit(delete).result()
+            paths, retained = self.db.submit(delete).result()
+            removed, failed = self.unlink_managed_images(paths)
+            return removed, retained, failed
+
+    def remove_unreferenced_assets(self, c, candidates):
+        if not candidates:
+            return [], 0
+
+        shared = {asset for (asset,) in c.execute('''
+            SELECT j.value FROM products, json_each(products.images) j
+            UNION SELECT j.value FROM note_versions, json_each(note_versions.images) j
+            UNION SELECT j.value FROM skill_preferences, json_each(skill_preferences.value, '$.product_assets') j
+            UNION SELECT j.value FROM skill_preferences, json_each(skill_preferences.value, '$.wearing_assets') j
+        ''')}
+        removable = []
+        retained = len(candidates & shared)
+        for asset in sorted(candidates - shared):
+            record = c.execute('SELECT path,sha256 FROM assets WHERE id=?', (asset,)).fetchone()
+            if not record:
+                continue
+            path = self.root / record[0]
+            expected = self.root / 'assets' / asset[:2] / (asset + path.suffix)
+            if (asset != record[1] or len(asset) != 64 or any(ch not in '0123456789abcdef' for ch in asset)
+                    or path != expected or path.resolve() != expected):
+                retained += 1
+                continue
+            try:
+                c.execute('DELETE FROM assets WHERE id=?', (asset,))
+            except sqlite3.IntegrityError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+                    raise
+                retained += 1
+            else:
+                removable.append(path)
+        return removable, retained
+
+    @staticmethod
+    def unlink_managed_images(paths):
+        removed, failed = 0, []
+        for path in paths:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                failed.append(str(path))
+            else:
+                removed += 1
+        return removed, failed
 
     def list_notes(self, track):
         return self.query('''SELECT n.*,v.title,v.body,v.topics,v.images,v.warnings,v.created,

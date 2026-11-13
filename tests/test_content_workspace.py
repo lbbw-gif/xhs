@@ -6,7 +6,7 @@ from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.library import Library
 from xhs_assistant.storage import Runtime
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 
 def test_confirmation_revisions_restart_backup_and_delete(scene, tmp_path):
@@ -37,11 +37,12 @@ def test_confirmation_revisions_restart_backup_and_delete(scene, tmp_path):
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 
-def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
+def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
     from test_production_ui import APP, seed, settle
     from PySide6.QtWidgets import QDialog
     from PySide6.QtGui import QFont, QFontDatabase
     from xhs_assistant.app import MainWindow
+    from xhs_assistant.content_unified_ui import LIVE_STAGE
     from xhs_assistant.skill_jobs import SkillJobs
     from test_skill_jobs import result
     from test_skill_jobs_ui import drain
@@ -77,6 +78,57 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
             APP.processEvents();time.sleep(.02)
         APP.processEvents();flow.refresh()
         assert flow.state['clean'] and not flow.state['review']
+        count = len(ui.active_slots())
+        assert flow.primary.text() == '进入本地 Live'
+        bar = flow.steps.layout()
+        assert [bar.indexOf(flow.buttons[i]) for i in (0, 2, LIVE_STAGE, 3)] == [1, 3, 4, 5]
+        assert not flow.buttons[3].isEnabled()
+        flow.switch(3)
+        assert flow.index == 2 and '请先生成' in flow.message.text()
+        flow.switch(LIVE_STAGE)
+        assert flow.live_preview.gallery.count() == count
+        assert not flow.live_preview.play_button.isEnabled() and not flow.primary.isEnabled()
+        flow.switch(2)
+        exports = []
+
+        def generate(service, selected_track, motion, progress):
+            exports.append((selected_track, service.key, motion))
+            if service.output.exists():
+                return service.output, True, count
+            progress(1, count)
+            live_ready(h.service, selected_track, service.key, motion)
+            return service.output, False, count
+
+        monkeypatch.setattr('xhs_assistant.note_android_live.NoteAndroidLive.generate', generate)
+        flow.primary.click()
+        assert flow.index == LIVE_STAGE
+        settle(h)
+        assert not exports and not flow.live_open.isVisible() and not flow.primary.isEnabled()
+        flow.live_motion.setCurrentText('缓慢缩小')
+        assert not exports and not flow.primary.isEnabled()
+        flow.live_export.click()
+        settle(h)
+        assert exports == [(track, keys[0], '缓慢缩小')]
+        assert flow.live_open.isVisible()
+        assert flow.live_preview.gallery.count() == count and flow.live_preview.play_button.isEnabled()
+        assert flow.live_preview.still.current_path.endswith('01_MP.jpg')
+        flow.live_preview.gallery.setCurrentRow(1)
+        assert flow.live_preview.still.current_path.endswith('02_MP.jpg')
+        flow.live_motion.setCurrentText('缓慢放大')
+        assert not flow.primary.isEnabled() and not flow.live_preview.play_button.isEnabled()
+        flow.live_motion.setCurrentText('缓慢缩小')
+        assert flow.primary.isEnabled()
+        assert w.grab().save(str(tmp_path/'android-live.png'))
+        assert f'已生成并回读 {count} 张' in flow.live_feedback.text()
+        opened = []
+        monkeypatch.setattr('xhs_assistant.content_unified_ui.QDesktopServices.openUrl',
+                            lambda url: opened.append(url.toLocalFile()))
+        flow.live_export.click()
+        settle(h)
+        assert not opened and '已核对已有成品' in flow.live_feedback.text()
+        assert flow.live_preview.still.current_path.endswith('02_MP.jpg')
+        flow.live_open.click()
+        assert opened == [(tmp_path/'data'/'cache'/'android-live'/keys[0]/'成品').as_posix()]
         flow.primary.click();assert flow.index==3
         preview = flow.review_preview
         assert not preview.issues.isVisible()
@@ -104,11 +156,29 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
             zoom_patch.setattr(QDialog, 'exec', inspect_zoom)
             preview.enlarge()
         flow.primary.click();settle(h)
-        assert ui.task_filter.currentData()=='制作中' and ui.copy.key==keys[1]
-        assert ui.tasks.count()==1
-        # Inspect the completed note explicitly; automatic navigation continues B.
-        ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
+        assert ui.task_filter.currentData()=='待发布' and ui.copy.key==keys[0]
+        assert flow.state['mobile_confirmed'] and not flow.state['queued']
+        assert flow.mobile_dispatch.isVisible() and flow.web_queue.isVisible()
+        from xhs_assistant.mobile_distribution import MobileDistribution
+        from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
+        account_folder = tmp_path/'手机测试'
+        account_folder.mkdir()
+        MobileDistribution(h.service).save_account('手机测试', str(account_folder))
+        assert not list(account_folder.iterdir())
         from PySide6.QtCore import Qt
+        def select_account(dialog):
+            assert not dialog.confirm.isEnabled()
+            dialog.accounts.item(0).setCheckState(Qt.Checked)
+            assert dialog.confirm.isEnabled()
+            assert w.grab().save(str(tmp_path/'mobile-distribution.png'))
+            return QDialog.Accepted
+        monkeypatch.setattr(MobileDistributionDialog, 'exec', select_account)
+        flow.mobile_dispatch.click();settle(h)
+        sent, = account_folder.iterdir()
+        assert (sent/'发布文案.txt').is_file()
+        assert not flow.state['queued']
+        flow.web_queue.click();settle(h)
+        ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
         ui.tasks.setCurrentRow(next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id']==keys[0]));settle(h)
         assert all(flow.state[k] for k in ('copy','images','clean','review','queued'))
         assert not h.service.query('SELECT * FROM publication_records')
@@ -132,7 +202,7 @@ def test_four_steps_use_real_services_and_isolate_notes(tmp_path,monkeypatch):
         assert not preview.isVisible()
         ui.check_tasks(True);APP.processEvents()
         assert ui.workspaces.currentIndex()==flow.index and flow.primary.isVisible()
-        assert ui.workspaces.count()==4 and not hasattr(ui, 'skill_prepare_checked')
+        assert ui.workspaces.count()==5 and not hasattr(ui, 'skill_prepare_checked')
         flow.switch(0); APP.processEvents()
         current=ui.copy.key; others=[r['id'] for r in ui.checked_tasks() if r['id']!=current]
         ui.copy.editors['title'].setPlainText('已核对第二篇')

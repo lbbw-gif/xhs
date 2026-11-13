@@ -9,7 +9,7 @@ from xhs_assistant.skill_jobs import SkillJobs
 from xhs_assistant.skill_jobs_ui import ReferenceDialog
 from test_production_ui import seed,settle
 from test_skill_jobs import result
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 APP=QApplication.instance() or QApplication([])
 
@@ -134,6 +134,7 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         assert all(not r['after'].source.isNull() for r in panel.rows)
         ui.content_flow.switch(2);cards=ui.content_flow.clean_cards
         assert cards.notice.isHidden()
+        live_ready(host.service, track, key)
         ui.content_flow.switch(3);assert ui.content_flow.index==3
         service=SkillJobs(host.service);new=service.prepare(track,key,{})
         result(service,new);service.receive(new['id'])
@@ -142,7 +143,7 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         ui.update_media_record(service.production.detail(track,key));ui.content_flow.refresh()
         assert '图 1：' in cards.notice.text() and not cards.notice.isHidden()
         assert ui.content_flow.index==2
-        ui.content_flow.buttons[3].click();assert ui.content_flow.index==2
+        ui.content_flow.switch(3);assert ui.content_flow.index==2
         assert '图 1' in ui.content_flow.message.text() and '不能进入下一步' in ui.content_flow.message.text()
         ui.workspace_switch.setCurrentIndex(3);assert ui.workspace_switch.currentIndex()==2
         from xhs_assistant.review import Review
@@ -155,6 +156,7 @@ def test_reopen_restores_adopted_batch_attempt_after_cleaning(tmp_path):
         ui.update_media_record(service.production.detail(track,key));ui.content_flow.refresh()
         assert cards.notice.isHidden()
         assert all(r['status'].text()=='本地处理完成' for r in cards.rows)
+        live_ready(host.service, track, key)
         ui.content_flow.switch(3);assert ui.content_flow.index==3
 
     finally:settle(host);window.close();host.close_service()

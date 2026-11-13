@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "id": "01",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 46,
+        "ISO": 160,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "02",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 3,
+        "ApertureValue": 2.99997400559375,
+        "FocalLength": 17.42,
+        "FocalLengthIn35mmFormat": 230,
+        "ISO": 50,
+        "ExposureTime": 0.003177497,
+        "ShutterSpeedValue": "0.00317946556668138",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "03",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 3,
+        "ApertureValue": 2.99997400559375,
+        "FocalLength": 17.42,
+        "FocalLengthIn35mmFormat": 115,
+        "ISO": 6400,
+        "ExposureTime": 0.009276974,
+        "ShutterSpeedValue": "0.00927780989119852",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "04",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 125,
+        "ExposureTime": 0.00190744,
+        "ShutterSpeedValue": "0.00190763384562935",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "05",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 320,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "06",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 250,
+        "ExposureTime": 0.03,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "07",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 3,
+        "ApertureValue": 2.99997400559375,
+        "FocalLength": 17.42,
+        "FocalLengthIn35mmFormat": 115,
+        "ISO": 50,
+        "ExposureTime": 0.004189229,
+        "ShutterSpeedValue": "0.00418951803444509",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "08",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 320,
+        "ExposureTime": 0.025490196,
+        "ShutterSpeedValue": 0.0255063451922157,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "09",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 50,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "10",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 2.4,
+        "ApertureValue": 2.39994276474643,
+        "FocalLength": 2.57,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 125,
+        "ExposureTime": 0.018718086,
+        "ShutterSpeedValue": 0.0187235784584284,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "11",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 250,
+        "ExposureTime": 0.016666666,
+        "ShutterSpeedValue": 0.0166769584068744,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "12",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 2.4,
+        "ApertureValue": 2.39994276474643,
+        "FocalLength": 2.57,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 320,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "13",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 30,
+        "ISO": 200,
+        "ExposureTime": 0.04,
+        "ShutterSpeedValue": 0.0400237456665553,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "14",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 200,
+        "ExposureTime": 0.01,
+        "ShutterSpeedValue": 0.0100059364166388,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "15",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 100,
+        "ExposureTime": 0.0036,
+        "ShutterSpeedValue": "0.00360196530434621",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "16",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 80,
+        "ExposureTime": 0.014737671,
+        "ShutterSpeedValue": 0.01474122267024,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "17",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 3,
+        "ApertureValue": 2.99997400559375,
+        "FocalLength": 17.42,
+        "FocalLengthIn35mmFormat": 115,
+        "ISO": 50,
+        "ExposureTime": 0.005713798,
+        "ShutterSpeedValue": "0.00571512195587628",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "18",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 86,
+        "ISO": 50,
+        "ExposureTime": 0.007142857,
+        "ShutterSpeedValue": "0.00714425851171798",
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "19",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 2.4,
+        "ApertureValue": 2.39994276474643,
+        "FocalLength": 2.57,
+        "FocalLengthIn35mmFormat": 17,
+        "ISO": 500,
+        "ExposureTime": 0.05,
+        "ShutterSpeedValue": 0.0500321756660189,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "20",
+      "exif": {
+        "Make": "Xiaomi",
+        "Model": "Xiaomi 17 Pro",
+        "FNumber": 1.67,
+        "ApertureValue": 1.66994431937007,
+        "FocalLength": 6.62,
+        "FocalLengthIn35mmFormat": 23,
+        "ISO": 1000,
+        "ExposureTime": 0.01,
+        "ShutterSpeedValue": 0.0100059364166388,
+        "ExposureCompensation": 0
+      }
+    }
+  ]
+}

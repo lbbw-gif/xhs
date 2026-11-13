@@ -57,6 +57,29 @@ def assert_unreserved(c, key):
         raise ValueError('成稿已被发布计划占用，请先在计划中移除或结束计划。')
 
 
+def remove_task_history(c, draft):
+    for item in rows(c, '''SELECT i.id,i.plan_id,i.sequence,p.state,i.state AS item_state
+            FROM publication_plan_items i JOIN publication_plans p ON p.id=i.plan_id
+            WHERE i.draft_id=?''', (draft,)):
+        if item['state'] not in TERMINAL or item['item_state'] in ('running', 'uncertain'):
+            raise ValueError('任务被未结束的发布计划引用，不能删除。请先结束计划。')
+        plan, sequence = item['plan_id'], item['sequence']
+        c.execute('DELETE FROM publication_item_images WHERE item_id=?', (item['id'],))
+        c.execute('DELETE FROM publication_plan_items WHERE id=?', (item['id'],))
+        if not c.execute('SELECT 1 FROM publication_plan_items WHERE plan_id=?', (plan,)).fetchone():
+            c.execute('DELETE FROM publication_plan_windows WHERE plan_id=?', (plan,))
+            c.execute('DELETE FROM publication_plans WHERE id=?', (plan,))
+            continue
+        siblings = c.execute('''SELECT id FROM publication_plan_items WHERE plan_id=? AND sequence=?
+                               ORDER BY position,id''', (plan,sequence)).fetchall()
+        c.executemany('UPDATE publication_plan_items SET position=? WHERE id=?',
+                      [(position, sibling[0]) for position, sibling in enumerate(siblings)])
+        c.execute('UPDATE publication_plan_windows SET quantity=? WHERE plan_id=? AND sequence=?',
+                  (len(siblings),plan,sequence))
+        c.execute('UPDATE publication_plans SET revision=revision+1,updated=? WHERE id=?', (now(),plan))
+    c.execute('DELETE FROM publication_draft_targets WHERE draft_id=?', (draft,))
+
+
 def assert_execution_allowed(c, key, account, item_id=None):
     """Called inside the original prepare transaction, including legacy entry points."""
     from .publication_state import FillError

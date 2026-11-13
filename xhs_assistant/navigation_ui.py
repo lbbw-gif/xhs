@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
 )
 
 GROUPS = {
-    '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道'),
+    '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道', '账号管理'),
     '内容制作': ('任务编排',),
     '发布工作台': ('发布计划', '发布笔记', '发布记录', '窗口连接', '执行日志'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
@@ -83,6 +83,7 @@ class WorkspaceNavigation(QWidget):
             self.items.clear(); self.items.addItems(GROUPS[group]); self.items.setCurrentRow(GROUPS[group].index(name))
         with QSignalBlocker(self.host.tabs): self.host.tabs.setCurrentWidget(self.pages[name])
         if name == '管理赛道': self.host.refresh_managed_tracks()
+        if name == '账号管理': self.host.refresh_mobile_accounts()
         if name == '话题库': self.host.topic_library.refresh()
         if name == '窗口连接': self.host.refresh_account_panel()
         self.search_box.setVisible(name in ('商品库', '对标笔记', '任务编排'))

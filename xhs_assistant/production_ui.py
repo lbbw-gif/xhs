@@ -365,18 +365,22 @@ class ProductionWidget(QWidget):
         prompt.setText(f'确定删除 {len(keys)} 个本地任务？\n\n'+
                        '\n'.join((r.get('copy_title') or '未填写标题')+' · '+r['id'][:8] for r in records[:8])+
                        ('\n其余任务见详细信息。' if len(records)>8 else '')+
-                       '\n\n将删除这些任务的文案、图文版本、处理及填写记录，并移出本次清单。'
-                       '\n原始笔记、商品和图片文件保留。此操作无法直接撤销。'
-                       '\n已发布、待核实或正在处理的任务不能删除。')
+                       '\n\n将删除本地笔记及其发布历史，并移出本次清单。'
+                       '\n同时清理仅供本批笔记使用的最终确认成稿图及应用内对应的安卓 Live。'
+                       '\n对标原图、商品参考图和已分发到手机同步目录的文件保留。此操作无法直接撤销。'
+                       '\n小红书上的帖子会保留。待核实、正在处理或被未结束发布计划占用的任务不能删除。')
         prompt.setDetailedText('\n'.join(r['id']+' · '+(r.get('copy_title') or '未填写标题') for r in records))
         yes=prompt.addButton('删除任务',QMessageBox.AcceptRole)
         cancel=prompt.addButton('取消',QMessageBox.RejectRole)
         prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel);prompt.exec()
         if prompt.clickedButton()!=yes:return
-        def success(count):
+        def success(result):
+            count, removed, failed = result
             self.clear();self.reload()
-            self.queue_hint.success(f'已删除 {count} 个任务，图片文件已保留。')
-        self.host.busy(lambda:self.service.delete_tasks(track,keys),success,operation='删除任务')
+            self.queue_hint.success(f'已删除 {count} 个任务，清理 {removed} 个成稿图片文件。')
+            if failed:
+                QMessageBox.warning(self, '部分成稿图片未能删除', '\n'.join(failed))
+        self.host.busy(lambda:self.service.delete_tasks(track,keys,report_images=True),success,operation='删除任务')
 
     def check_tasks(self, checked):
         with QSignalBlocker(self.tasks):

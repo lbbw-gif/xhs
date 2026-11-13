@@ -1,0 +1,170 @@
+"""Account settings and explicit selection for phone distribution."""
+
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+)
+
+
+def button(layout, text, callback):
+    widget = QPushButton(text)
+    widget.clicked.connect(callback)
+    layout.addWidget(widget)
+    return widget
+
+
+class MobileAccountsWidget(QWidget):
+    def __init__(self, parent, service):
+        super().__init__(parent)
+        self.service = service
+        layout = QVBoxLayout(self)
+        hint = QLabel('添加账号后，软件会在资料目录的「手机分发」下创建专属文件夹。请在微力同步中将该目录配对到对应手机。')
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.accounts = QListWidget()
+        self.accounts.setAccessibleName('手机分发账号及目录')
+        layout.addWidget(self.accounts, 1)
+        tools = QHBoxLayout()
+        layout.addLayout(tools)
+        button(tools, '添加账号', lambda: self.edit())
+        button(tools, '修改所选账号', self.edit_selected)
+        button(tools, '打开账号目录', self.open_folder)
+        button(tools, '移除账号', self.remove)
+        tools.addStretch()
+        self.tools = tools
+        self.feedback = QLabel()
+        self.feedback.setWordWrap(True)
+        self.feedback.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.feedback)
+        self.refresh()
+
+    def refresh(self, selected_id=None):
+        current = self.selected()
+        if selected_id is None and current:
+            selected_id = current['id']
+        self.accounts.clear()
+        for account in self.service.accounts():
+            item = QListWidgetItem(f'{account["name"]}\n{account["folder"]}')
+            item.setToolTip(item.text())
+            item.setData(Qt.UserRole, account)
+            self.accounts.addItem(item)
+            if account['id'] == selected_id:
+                self.accounts.setCurrentItem(item)
+        if self.accounts.count() and self.accounts.currentItem() is None:
+            self.accounts.setCurrentRow(0)
+
+    def selected(self):
+        item = self.accounts.currentItem()
+        return item.data(Qt.UserRole) if item else None
+
+    def edit_selected(self):
+        account = self.selected()
+        if account:
+            self.edit(account)
+
+    def edit(self, account=None):
+        account = account or {}
+        name, ok = QInputDialog.getText(self, '手机分发账号', '账号名称', text=account.get('name', ''))
+        if not ok:
+            return
+        folder = None
+        if account:
+            folder = QFileDialog.getExistingDirectory(self, '选择此账号的同步文件夹', account['folder'])
+            if not folder:
+                return
+        try:
+            saved = self.service.save_account(name, folder, account.get('id'))
+            self.refresh(saved['id'])
+            self.feedback.setText('账号目录已保存。' if account else '已创建账号目录。')
+        except (OSError, ValueError) as exc:
+            self.feedback.setText(str(exc))
+
+    def open_folder(self):
+        account = self.selected()
+        if account:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(account['folder']))
+
+    def remove(self):
+        account = self.selected()
+        if account and QMessageBox.question(self, '移除账号', f'移除「{account["name"]}」的目录绑定？') == QMessageBox.Yes:
+            self.service.remove_account(account['id'])
+            self.refresh()
+            self.feedback.setText('目录绑定已移除。已分发文件仍可在原目录查看。')
+
+
+class MobileAccountsDialog(QDialog):
+    def __init__(self, parent, service):
+        super().__init__(parent)
+        self.setWindowTitle('手机分发账号')
+        self.resize(620, 380)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        panel = MobileAccountsWidget(self, service)
+        layout.addWidget(panel)
+        button(panel.tools, '关闭', self.accept)
+
+
+class MobileDistributionDialog(QDialog):
+    def __init__(self, parent, service, track, key, motion, title):
+        super().__init__(parent)
+        self.service = service
+        self.context = (track, key, motion)
+        self.setWindowTitle('分发到手机')
+        self.resize(660, 415)
+        layout = QVBoxLayout(self)
+        caption = QLabel(title)
+        caption.setTextFormat(Qt.PlainText)
+        caption.setObjectName('sectionHeading')
+        caption.setWordWrap(True)
+        layout.addWidget(caption)
+        layout.addWidget(QLabel('勾选账号后，写入实况 JPG 和发布文案。'))
+        self.accounts = QListWidget()
+        self.accounts.setAccessibleName('选择要分发的账号')
+        self.accounts.itemChanged.connect(self.update_button)
+        layout.addWidget(self.accounts, 1)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        tools = QHBoxLayout()
+        layout.addLayout(tools)
+        button(tools, '管理账号目录', self.manage)
+        tools.addStretch()
+        box = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.confirm = box.addButton('确认分发', QDialogButtonBox.AcceptRole)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        tools.addWidget(box)
+        self.refresh()
+
+    def selected(self):
+        return [item.data(Qt.UserRole) for i in range(self.accounts.count())
+                if (item := self.accounts.item(i)).checkState() == Qt.Checked]
+
+    def update_button(self, *_):
+        self.confirm.setEnabled(bool(self.selected()))
+
+    def manage(self):
+        MobileAccountsDialog(self, self.service).exec()
+        self.refresh()
+
+    def refresh(self):
+        chosen = self.selected()
+        self.accounts.clear()
+        records = self.service.account_status(*self.context)
+        for account in self.service.accounts():
+            prior = records.get(account['id'], {})
+            status = '待分发'
+            if prior.get('folder') == account['folder']:
+                status = ('上次写入失败 · ' + prior.get('error', '') if prior['state'] == 'failed'
+                          else '已写入同步目录')
+            item = QListWidgetItem(f'{account["name"]} · {status}\n{account["folder"]}')
+            item.setToolTip(item.text())
+            item.setData(Qt.UserRole, account)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if account in chosen else Qt.Unchecked)
+            self.accounts.addItem(item)
+        self.hint.setText('手机端接收进度可在微力同步查看。' if self.accounts.count()
+                          else '请先添加账号，软件会自动创建专属同步文件夹。')
+        self.update_button()

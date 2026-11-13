@@ -1,0 +1,204 @@
+"""Generate a verified, separately synchronized Motion Photo batch for a note."""
+
+import json
+from pathlib import Path
+from shutil import rmtree
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Lock
+
+from .android_motion import BatchOptions, _ffmpeg, _prepare_clip, write_motion_photo
+from .android_photo_metadata import PRESET_TAGS, _read, load_camera_presets, prepare_metadata
+from .content_audits import media, require
+from .library import sha
+from .local_live import DURATION, MOTIONS
+from .storage import program_dir, write_json
+
+DEFAULT_MOTION = "缓慢放大"
+PHOTO_TAGS = tuple(f"-EXIF:{tag}" for tag in (*PRESET_TAGS, "ImageUniqueID")) + ("-XMP-xmp:ModifyDate",)
+_generation = Lock()
+
+
+def tool_paths():
+    if getattr(sys, "frozen", False):
+        root = Path(sys._MEIPASS)
+        return (root / "media-tools" / "ffmpeg.exe", root / "exiftool" / "exiftool.exe",
+                root / "presets" / "xiaomi_17_pro_camera_presets.json")
+    root = program_dir()
+    return (root / "build/ffmpeg-9.0.2/media-tools/ffmpeg.exe",
+            root / "build/exiftool-13.63/package/bin/exiftool.exe",
+            root / "scripts/xiaomi_17_pro_camera_presets.json")
+
+
+class NoteAndroidLive:
+    def __init__(self, library, key):
+        self.library = library
+        if not key or not key.isascii() or not key.replace("-", "").replace("_", "").isalnum():
+            raise ValueError("笔记 ID 无效。")
+        self.work = library.root / "cache" / "android-live" / key
+        self.output = self.work / "成品"
+        self.legacy_output = library.root / "安卓实况" / key
+        self.receipt = self.work / "batch.json"
+        self.backup = self.work / "previous"
+        self.key = key
+
+    def _snapshot(self, c, track):
+        if not c.execute("SELECT 1 FROM drafts WHERE id=? AND track_id=?", (self.key, track)).fetchone():
+            raise ValueError("任务不属于当前赛道。")
+        require(c, self.key, self.library.root, clean=True)
+        if c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')",
+                     (self.key,)).fetchone():
+            raise ValueError("图片仍在处理，请等待处理结束后再生成。")
+        return media(c, self.key)
+
+    def saved_batch(self):
+        try:
+            saved = json.loads(self.receipt.read_text(encoding="utf-8"))
+            return saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def current_files(self, versions, motion=None, *, verify=False):
+        saved = self.saved_batch()
+        signature = saved.get("signature")
+        if not versions or not isinstance(signature, dict) or signature.get("format") != 1:
+            return ()
+        if signature.get("motion") not in MOTIONS or (motion and signature["motion"] != motion):
+            return ()
+        images = signature.get("images")
+        if not isinstance(images, list) or any(not isinstance(row, list) or len(row) != 3 for row in images):
+            return ()
+        if tuple(row[1] for row in images) != tuple(versions):
+            return ()
+        names = [f"{number:02d}_MP.jpg" for number in range(1, len(versions) + 1)]
+        output = self.existing_output()
+        files = tuple(output / name for name in names)
+        if not all(path.is_file() for path in files):
+            return ()
+        if verify and not self._reusable(saved, signature, names, output):
+            return ()
+        return files
+
+    def existing_output(self):
+        return self.output if self.output.is_dir() or not self.legacy_output.is_dir() else self.legacy_output
+
+    def _reusable(self, saved, signature, names, output):
+        hashes = saved.get("files")
+        if saved.get("signature") != signature or not isinstance(hashes, dict) or set(hashes) != set(names):
+            return False
+        try:
+            return {path.name for path in output.iterdir()} == set(names) and all(
+                sha(output / name) == hashes[name] for name in names
+            )
+        except OSError:
+            return False
+
+    def _restore_interrupted_swap(self):
+        if self.backup.exists():
+            if self.output.exists():
+                rmtree(self.backup)
+            else:
+                self.backup.rename(self.output)
+
+    def _publish(self, staged, receipt):
+        self.output.parent.mkdir(exist_ok=True)
+        if self.output.exists():
+            self.output.rename(self.backup)
+        try:
+            staged.rename(self.output)
+            try:
+                write_json(self.receipt, receipt)
+            except OSError:
+                self.output.rename(staged)
+                raise
+        except OSError:
+            if self.backup.exists() and not self.output.exists():
+                self.backup.rename(self.output)
+            raise
+        if self.backup.exists():
+            rmtree(self.backup, ignore_errors=True)
+
+    def generate(self, track, motion, progress):
+        if motion not in MOTIONS:
+            raise ValueError("请选择镜头动效。")
+        if not _generation.acquire(blocking=False):
+            raise ValueError("已有安卓 Live 正在生成，请等待完成。")
+        try:
+            return self._generate(track, motion, progress)
+        finally:
+            _generation.release()
+
+    def _generate(self, track, motion, progress):
+        with self.library.lock:
+            snapshot = self.library.db.submit(lambda c: self._snapshot(c, track)).result()
+        self.work.mkdir(parents=True, exist_ok=True)
+        self._restore_interrupted_swap()
+        ffmpeg, exiftool, presets_path = tool_paths()
+        if not presets_path.is_file():
+            raise ValueError("拍摄预设缺失，请检查程序目录。")
+        names = [f"{i:02d}_MP.jpg" for i in range(1, len(snapshot) + 1)]
+        signature = dict(
+            format=1, motion=motion, presets=sha(presets_path),
+            images=[[row["id"], row["adopted_version_id"], row["sha256"]] for row in snapshot],
+        )
+        previous_output = self.existing_output()
+        reused = self._reusable(self.saved_batch(), signature, names, previous_output)
+        if not reused and not (ffmpeg.is_file() and exiftool.is_file()):
+            raise ValueError("FFmpeg 或 ExifTool 缺失，请检查程序目录。")
+        presets = load_camera_presets(presets_path)
+        if len(presets) != 20:
+            raise ValueError("Xiaomi 17 Pro 拍摄预设须包含 20 组。")
+        options = BatchOptions("image", DURATION, motion, ("universal",), camera_presets=presets)
+        with TemporaryDirectory(prefix="batch-", dir=self.work) as temp:
+            staged = Path(temp) / "output"
+            if not reused:
+                staged.mkdir()
+                for number, (row, name) in enumerate(zip(snapshot, names), 1):
+                    progress(number, len(names))
+                    try:
+                        self._render(row, staged, name, options, ffmpeg, exiftool)
+                    except Exception as exc:
+                        raise ValueError(f"第 {number} 张（{name}）：{exc}") from exc
+                receipt = dict(signature=signature, files={name: sha(staged / name) for name in names})
+
+            def finish(c):
+                # Serialize the final approval/version check and swap with database writers.
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    current = self._snapshot(c, track)
+                except (ValueError, OSError) as exc:
+                    raise ValueError(f"当前审核或图片已变化，本批结果未同步。{exc}") from exc
+                if current != snapshot:
+                    raise ValueError("当前图片版本或顺序已变化，本批结果未同步。")
+                if not reused:
+                    self._publish(staged, receipt)
+
+            with self.library.lock:
+                self.library.db.submit(finish).result()
+        return previous_output if reused else self.output, reused, len(names)
+
+    def _render(self, row, staged, name, options, ffmpeg, exiftool):
+        source = self.library.root / row["path"]
+        stop = Event()
+        with TemporaryDirectory(prefix="photo-", dir=staged.parent) as temp:
+            folder = Path(temp)
+            # Encode from a verified local copy so external changes cannot enter the batch.
+            source_copy = folder / f"input{source.suffix}"
+            source_copy.write_bytes(source.read_bytes())
+            if sha(source_copy) != row["sha256"]:
+                raise ValueError("图片文件已变化，请重新核对。")
+            cover, video, _ = _prepare_clip(source_copy, folder, options, ffmpeg, stop, DURATION, False)
+            prepare_metadata(exiftool, source_copy, cover, preserve=True, presets=options.camera_presets)
+            path = staged / name
+            write_motion_photo(staged, name.removesuffix("_MP.jpg"), "universal", cover.read_bytes(),
+                               video, DURATION, None)
+            expected = _read(exiftool, folder, cover.name, PHOTO_TAGS)
+            actual = _read(exiftool, folder, str(path), PHOTO_TAGS)
+            if expected != actual or len(actual) != len(PHOTO_TAGS):
+                raise ValueError("成品照片元数据回读不一致。")
+            embedded = folder / "embedded.mp4"
+            with path.open("rb") as photo:
+                photo.seek(-len(video), 2)
+                embedded.write_bytes(photo.read())
+            _ffmpeg(ffmpeg, ["-loglevel", "error", "-xerror", "-i", str(embedded),
+                             "-map", "0:v:0", "-f", "null", "-"], stop)

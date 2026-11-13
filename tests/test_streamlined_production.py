@@ -6,7 +6,7 @@ from PIL import Image
 from test_image_processing import scene, submit, success_runner
 from xhs_assistant.importers import ImageInput
 from xhs_assistant.review import Review
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 
 def test_five_images_need_no_adoption_and_finish_once(scene):
@@ -19,7 +19,11 @@ def test_five_images_need_no_adoption_and_finish_once(scene):
     detail = production.detail(track, key)
     assert len(detail['slots']) == 5 and all(s['adopted_version_id'] for s in detail['slots'])
     assert all('已更新当前图片' in j['message'] for j in processing.jobs(track, key))
-    review = Review(lib); identity = review.finish(track, key, detail['draft']['revision'], 1)
+    review = Review(lib)
+    with pytest.raises(ValueError, match='安卓 Live'):
+        review.finish(track, key, detail['draft']['revision'], 1)
+    live_ready(lib, track, key)
+    identity = review.finish(track, key, detail['draft']['revision'], 1)
     assert len(review.available(track)) == 1
     assert review.finish(track, key, detail['draft']['revision'], 1) == identity
 

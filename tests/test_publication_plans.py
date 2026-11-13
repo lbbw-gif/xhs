@@ -221,6 +221,40 @@ def test_formal_single_note_service_with_offline_adapter(scene,scenario,expected
         with pytest.raises(ValueError):service.preview(track,keys,{1:1},0,0)
 
 
+def test_delete_published_tasks_cleans_history_and_unlocks_product(scene):
+    from threading import Event
+    from xhs_assistant.publication_simulation import SimulatedPublisher
+    from xhs_assistant.workbench_publication import WorkbenchPublication
+
+    lib, production, track = scene[1], scene[2], scene[4]
+    service, keys = ready(scene, 2)
+    plan = service.save(service.preview(track, keys, {1: 2}, 0, 0), simulation=True)
+    for item in service.get(track, plan)['items']:
+        attempt = service.prepare_simulated_item(track, plan, service.get(track, plan)['revision'], item['id'], ACCOUNT)
+        WorkbenchPublication(lib).run(attempt, SimulatedPublisher(ACCOUNT, 'normal'), Event())
+        service.reconcile(track, plan)
+    assert service.get(track, plan)['state'] == 'completed'
+    snapshot = Review(lib).preview(track, keys[0])['snapshot']
+    final_path = lib.paths([snapshot['images'][0]['asset_id']])[0]
+    reference_path = lib.paths(lib.list_notes(track)[0]['images'])[0]
+
+    assert production.delete_tasks(track, [keys[0]], report_images=True) == (1, 0, [])
+    assert final_path.is_file()
+    assert lib.query('SELECT draft_id FROM publication_records') == [{'draft_id': keys[1]}]
+    remaining = service.get(track, plan)
+    assert remaining['windows'][0]['quantity'] == 1
+    assert [(item['draft_id'], item['position']) for item in remaining['items']] == [(keys[1], 0)]
+    lib.db.submit(validate_integrity).result()
+
+    assert production.delete_tasks(track, [keys[1]], report_images=True) == (1, 1, [])
+    lib.delete_product(track, snapshot['product']['id'])
+    for table in ('publication_plans', 'publication_plan_windows', 'publication_plan_items',
+                  'publication_item_images', 'publication_draft_targets', 'publication_records', 'browser_fill_attempts'):
+        assert not lib.query('SELECT * FROM ' + table)
+    assert not final_path.exists() and reference_path.is_file()
+    assert lib.query('PRAGMA foreign_key_check') == []
+
+
 def test_global_owner_blocks_unreserved_legacy_and_second_plan(scene):
     service,keys=ready(scene,3);lib=scene[1];track=scene[4]
     first=service.save(service.preview(track,keys[:2],{1:2},0,0),simulation=True)

@@ -23,28 +23,50 @@ class Production:
         bounds=Topics.bounds(value.get('topic_quantity'))
         self.db.set('creation_preferences:track:'+track,encode({k:value[k] for k in ('mode','target','quantity','material_mode')}|{'topic_quantity':bounds}))
 
-    def delete_tasks(self, track, keys):
-        """Delete an entire confirmed batch atomically, retaining shared image files."""
+    def delete_tasks(self, track, keys, *, report_images=False):
+        """Delete a confirmed batch and clean up its exclusive final images."""
+        from .publication_plans import remove_task_history
         keys = list(dict.fromkeys(keys))
         if not keys: raise ValueError('请先选择任务。')
         def delete(c):
             c.execute('BEGIN IMMEDIATE')
             items = set()
+            final_assets, source_assets, live_files = set(), set(), []
             for key in keys:
                 draft = c.execute('SELECT item_id FROM drafts WHERE id=? AND track_id=?', (key,track)).fetchone()
                 if not draft: raise ValueError('任务不存在或不属于当前赛道，请刷新后重试。')
                 if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
                     raise ValueError('Codex 正在处理，请先停止后再删除任务。')
-                if c.execute('SELECT 1 FROM publication_plan_items WHERE draft_id=?', (key,)).fetchone():
-                    raise ValueError('任务被发布计划或历史记录引用，不能删除；整批任务均已保留。')
-                if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state IN ('succeeded','uncertain')", (key,)).fetchone():
-                    raise ValueError('包含已发布或发布结果待核实的任务，不能删除；整批任务均已保留。')
+                if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state='uncertain'", (key,)).fetchone():
+                    raise ValueError('包含发布结果待核实的任务，不能删除；整批任务均已保留。')
                 for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'"),
                                       ('browser_fill_attempts', "'running'")):
                     if c.execute(f'SELECT 1 FROM {table} WHERE draft_id=? AND state IN ({states})', (key,)).fetchone():
                         raise ValueError('任务正在处理或填写，请停止并等待结束后再删除；整批任务均已保留。')
                 items.add(draft[0])
             for key in keys:
+                source_assets.update(asset for (asset,) in c.execute(
+                    'SELECT source_asset_id FROM image_slots WHERE draft_id=? AND source_asset_id IS NOT NULL', (key,)))
+                published = c.execute('''SELECT a.snapshot FROM publication_records r
+                    JOIN browser_fill_attempts a ON a.id=r.id AND a.draft_id=r.draft_id
+                    WHERE r.draft_id=? AND r.state='succeeded' ORDER BY r.created DESC,r.rowid DESC LIMIT 1''',
+                    (key,)).fetchone()
+                approval = published or c.execute(
+                    'SELECT snapshot FROM reviews WHERE draft_id=? ORDER BY valid DESC, rowid DESC LIMIT 1',
+                    (key,)).fetchone()
+                if approval:
+                    images = json.loads(approval[0])['images']
+                    final_assets.update(image['asset_id'] for image in images if image['version_id'] and image['asset_id'])
+                    from .note_android_live import NoteAndroidLive
+                    live = NoteAndroidLive(self.library, key)
+                    versions = [image['version_id'] for image in images]
+                    files = live.current_files(versions, verify=True)
+                    live_files.extend(path for path in files
+                                      if path.parent == live.output and path.resolve() == path)
+                remove_task_history(c, key)
+                c.execute('''DELETE FROM app_meta WHERE key IN (
+                    SELECT 'publication_attempt_gap:' || id FROM browser_fill_attempts WHERE draft_id=?
+                    UNION SELECT 'mobile_live_review:' || id FROM reviews WHERE draft_id=?)''', (key,key))
                 for table in ('provenance_checks','publication_queue','publication_records','browser_fill_attempts','reviews',
                               'image_jobs','copy_jobs','copy_history','copy_drafts','draft_revisions'):
                     c.execute(f'DELETE FROM {table} WHERE draft_id=?', (key,))
@@ -52,15 +74,21 @@ class Production:
                 c.execute('DELETE FROM image_versions WHERE slot_id IN (SELECT id FROM image_slots WHERE draft_id=?)', (key,))
                 c.execute('DELETE FROM image_slots WHERE draft_id=?', (key,))
                 c.execute('DELETE FROM drafts WHERE id=?', (key,))
+                c.execute('DELETE FROM operation_events WHERE task_id=?', (key,))
                 c.execute("INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)",
-                          (now(),'内容制作',key,'信息','删除任务','已删除本地任务及其版本记录，图片文件保留。'))
+                          (now(),'内容制作',key,'信息','删除任务','已删除本地任务及其版本记录。'))
             for item in items:
                 plan = c.execute('SELECT plan_id FROM plan_items WHERE id=?', (item,)).fetchone()[0]
                 c.execute('DELETE FROM plan_items WHERE id=? AND NOT EXISTS(SELECT 1 FROM drafts WHERE item_id=?)', (item,item))
                 c.execute('DELETE FROM production_plans WHERE id=? AND NOT EXISTS(SELECT 1 FROM plan_items WHERE plan_id=?)', (plan,plan))
-            return len(keys)
+            paths, _ = self.library.remove_unreferenced_assets(c, final_assets - source_assets)
+            return paths + live_files
         with self.library.lock:
-            return self.db.submit(delete).result()
+            paths = self.db.submit(delete).result()
+            removed, failed = self.library.unlink_managed_images(paths)
+            if failed:
+                self.library.runtime.logger.warning('笔记已删除，成稿图片未能清理：%s', failed)
+            return (len(keys), removed, failed) if report_images else len(keys)
 
     def __init__(self, library):
         self.library = library

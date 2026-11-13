@@ -8,7 +8,7 @@ from test_image_processing import success_runner
 from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.image_processing import default_settings
 from xhs_assistant.ai_client import DEFAULT_CONFIG
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 
 def test_completed_copy_hides_history_but_new_and_manual_candidates_open(tmp_path):
@@ -50,6 +50,7 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         ui.reload(key); settle(h)
         ui.copy.editors['title'].setPlainText('已核对成稿标题');ui.copy.flush()
         flow.service.confirm(track, key, 'copy', ui.copy.current['revision'])
+        live_ready(h.service, track, key)
         flow.switch(3); APP.processEvents(); assert flow.index == 3
         assert not preview.product_image.pixmap().isNull()
         flow.advance(); settle(h); assert flow.state['review']
@@ -59,22 +60,22 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         preview.gallery.setCurrentRow(1)
         menu_action(preview.image_menu,'cover').trigger(); settle(h)
         assert flow.index==0 and not flow.state['images']
-        reviewed(h.service,track,key,materialize=False);flow.switch(3)
+        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1], (flow.message.text(),preview.gallery.currentRow(),menu_action(preview.image_menu,'cover').isEnabled(),ui.copy.fill_locked,ui.processing.running)
         assert preview.gallery.currentRow() == 0 and not flow.state['review']
         assert ui.task_filter.currentData() == '制作中' and ui.copy.key == key
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] in ('待审核图片','待核对成稿')
         assert not menu_action(preview.image_menu,'previous').isEnabled()
         menu_action(preview.image_menu,'next').trigger(); settle(h)
-        reviewed(h.service,track,key,materialize=False);flow.switch(3)
+        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
         assert [s['id'] for s in ui.active_slots()] == ids
         assert preview.gallery.currentRow() == 1
         menu_action(preview.image_menu,'previous').trigger(); settle(h)
-        reviewed(h.service,track,key,materialize=False);flow.switch(3)
+        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1]
         paths = [Path(s['path']) for s in ui.active_slots()]
         menu_action(preview.image_menu,'delete').trigger(); settle(h)
-        reviewed(h.service,track,key,materialize=False);flow.switch(3)
+        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
         assert len(ui.active_slots()) == 1 and all(p.is_file() for p in paths)
         assert not next(s for s in ui.detail['slots'] if s['id'] == ids[1])['active']
         assert flow.index == 3
@@ -117,7 +118,7 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         assert flow.index==3 and flow.primary.isEnabled()
         image_versions = [s['adopted_version_id'] for s in ui.active_slots()]
         flow.primary.click(); settle(h)
-        assert flow.index == 3 and flow.state['copy'] and flow.state['review'] and flow.state['queued']
+        assert flow.index == 3 and flow.state['copy'] and flow.state['mobile_confirmed'] and not flow.state['queued']
         assert ui.task_filter.currentData() == '待发布'
         assert image_versions == [s['adopted_version_id'] for s in ui.active_slots()]
         confirmation = h.service.query('SELECT copy_revision FROM content_confirmations WHERE draft_id=?', (key,))[0]

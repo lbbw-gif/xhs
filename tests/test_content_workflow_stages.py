@@ -2,6 +2,8 @@
 import json,time
 from pathlib import Path
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
 from xhs_assistant.skill_jobs import SkillJobs
@@ -28,18 +30,26 @@ def finish_images(p):
 
 
 def test_initial_generation_review_image_approval_and_invalidated_copy(workspace):
-    _,h,ui,p=workspace
-    assert len(p.slots)==2 and not p.generate.isHidden()
+    w,h,ui,p=workspace
+    w.resize(1180, 800)
+    APP.processEvents()
+    scroll = p.stage_scroll.verticalScrollBar()
+    scroll.setValue(scroll.maximum())
+    assert len(p.slots)==2 and p.generate.isVisible() and p.generate.isEnabled()
+    assert not p.stage_scroll.isAncestorOf(p.generate)
+    assert p.generate.geometry().top() > p.stage_scroll.geometry().bottom()
+    assert p.generate.objectName() == 'flowPrimary'
     assert p.copy_versions_button.isHidden() and p.history.isHidden()
     assert p.confirm_generate.isHidden() and p.adopt_images_button.isHidden()
     p.generate_images() # Direct calls cannot silently approve original copy.
     assert p.batch is None and not p.runtime.running
     assert '请先生成' in p.flow.message.text()
-    p.generate.click();wait(p.runtime)
+    QTest.mouseClick(p.generate, Qt.LeftButton)
+    wait(p.runtime)
     assert p.candidate and not p.confirm_generate.isHidden()
     assert p.adopt_images_button.isHidden() and not p.copy_versions_button.isHidden()
-    # Version controls share the copy action row instead of occupying a centered row.
-    assert abs(p.generate.geometry().center().y()-p.copy_versions_button.geometry().center().y())<4
+    assert p.stage_scroll.isAncestorOf(p.copy_versions_button)
+    assert p.confirm_generate.objectName() == 'flowPrimary'
     topics=ui.copy.editors['topics'];APP.processEvents()
     assert topics.chips.geometry().bottom()<topics.hint.geometry().top()
     request=json.loads(p.jobs.rounds(p.batch['id'])[0]['request'])
@@ -50,9 +60,13 @@ def test_initial_generation_review_image_approval_and_invalidated_copy(workspace
     finish_images(p)
     assert len(p.jobs.images(p.batch['id']))==2
     assert p.confirm_generate.isHidden() and not p.adopt_images_button.isHidden()
+    assert p.adopt_images_button.objectName() == 'flowPrimary'
     p.adopt_images_button.click();APP.processEvents()
     assert p.flow.state['copy'] and p.flow.state['images'] and p.flow.primary.isEnabled()
     assert p.adopt_images_button.isHidden()
+    QTest.mouseClick(p.flow.primary, Qt.LeftButton)
+    assert p.flow.index == 2
+    p.flow.switch(0)
     ui.copy.editors['body'].setPlainText('手动改稿后需要重新确认');ui.copy.flush();p.flow.refresh()
     assert not p.workflow_state()['copy'] and p.confirm_generate.isHidden()
     count=len(p.jobs.rounds(p.batch['id']));p.generate_images()
@@ -68,6 +82,36 @@ def test_explicit_use_current_copy_is_the_only_skip_path(workspace):
     p.confirm_generate.click();finish_images(p)
     rounds=p.jobs.rounds(p.batch['id'])
     assert len(rounds)==2 and all(r['kind']=='image' for r in rounds)
+
+
+@pytest.mark.parametrize('already_adopted', [False, True])
+def test_removing_cover_reuses_remaining_candidate_after_reload(workspace, already_adopted):
+    _, h, ui, p = workspace
+    p.confirm_current_copy()
+    p.confirm_generate.click()
+    finish_images(p)
+    key = p.batch['id']
+    removed, kept = [slot['id'] for slot in p.slots]
+    kept_image = next(v for v in p.jobs.images(key) if v['slot_id'] == kept)
+    round_ids = [r['id'] for r in p.jobs.rounds(key)]
+    if already_adopted:
+        p.adopt_images_button.click()
+        assert p.flow.primary.isEnabled()
+    p.jobs.select_image(key, removed, redo=True)
+    p.gallery.setCurrentRow(0)
+    p.media_action('remove')
+    settle(h)
+    ui.reload(p.key)
+    settle(h)
+    assert [s['id'] for s in p.slots] == [kept]
+    assert p.flow.state['copy'] and not p.flow.primary.isEnabled()
+    assert p.workflow_state()['marked'] == 0
+    QTest.mouseClick(p.adopt_images_button, Qt.LeftButton)
+    assert p.flow.primary.isEnabled()
+    assert Path(p.slots[0]['path']) == h.service.paths([kept_image['asset_id']])[0]
+    assert [r['id'] for r in p.jobs.rounds(key)] == round_ids
+    QTest.mouseClick(p.flow.primary, Qt.LeftButton)
+    assert p.flow.index == 2
 
 
 @pytest.mark.parametrize('mode',['merged_observations','blank_observation','extra_observation'])

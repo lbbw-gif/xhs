@@ -1,0 +1,126 @@
+"""End-to-end check using generated images and an isolated application database."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from PIL import Image
+from PySide6.QtCore import QEventLoop, QTimer
+
+from .content_progress import ContentProgress
+from .image_processing import ImageProcessing, default_settings
+from .importers import Candidate, ImageInput, sha
+from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, tool_paths
+from .mobile_distribution import MobileDistribution
+from .production import Production
+from .publication_plan import PublicationPlan
+from .review import Review
+
+
+def check_playback(output, paths):
+    from .live_preview_ui import LivePreview
+
+    preview = LivePreview()
+    preview.resize(850, 620)
+    preview.refresh(output, paths, True)
+    preview.show()
+    loop = QEventLoop()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    frames = []
+
+    def frame_ready(frame):
+        if frame.isValid():
+            frames.append(preview.player.position())
+            if len(frames) >= 3:
+                loop.quit()
+
+    preview.video.videoSink().videoFrameChanged.connect(frame_ready)
+    try:
+        preview.gallery.setCurrentRow(1)
+        preview.toggle_playback()
+        timeout.start(6000)
+        loop.exec()
+        if len(frames) < 3 or preview.canvas.currentWidget() != preview.video:
+            raise ValueError('安卓实况预览未收到足够的视频帧。' + preview.player.errorString())
+        preview.toggle_playback()
+        if preview.canvas.currentWidget() != preview.still or preview.clip is not None:
+            raise ValueError('停止播放后未返回实况封面。')
+        return len(frames)
+    finally:
+        timeout.stop()
+        preview.close()
+
+
+def run(library):
+    production = Production(library)
+    processing = ImageProcessing(library)
+    approvals = ContentProgress(library)
+    review = Review(library)
+    track = library.save_track("安卓实况自检")
+    product = library.save_product(track, "1")
+    files = []
+    with TemporaryDirectory(prefix="样本-", dir=library.root) as directory:
+        for index, color in enumerate(("red", "green"), 1):
+            file = Path(directory) / f"原图{index}.jpg"
+            Image.new("RGB", (120, 160), color).save(file)
+            files.append(ImageInput(str(file)))
+        library.import_items(track, [Candidate("note", "live", "实况自检", "隔离样本",
+                                              images=files, source_key="live", fingerprint="live")])
+        key, = production.create_plan(production.preview(track, product, "boost", None, 1))
+        detail = production.detail(track, key)
+        slots = [slot["id"] for slot in detail["slots"]]
+        production.import_images(track, key, detail["draft"]["revision"], files, slots)
+        detail = production.detail(track, key)
+        revision = detail["draft"]["revision"]
+        approvals.confirm(track, key, "copy", 1)
+        approvals.confirm(track, key, "image", revision)
+        settings = {**default_settings(), "executable": str(tool_paths()[0])}
+        jobs = processing.submit(track, key, revision, slots, settings)
+
+        def synthetic_cleanup(exe, requests, directory, event, **kwargs):
+            for number, request in enumerate(requests):
+                path = Path(request["output_dir"]) / "done.png"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (120, 160), ("blue", "yellow")[number]).save(path)
+                event({"event": "complete", "task_id": request["task_id"], "result": {
+                    "task_status": "succeeded", "mode": "ctrlregen", "output_path": str(path),
+                }})
+
+        processing.run(jobs, settings, runner=synthetic_cleanup)
+        snapshot = review.preview(track, key)["snapshot"]
+        review.approve(track, key, snapshot)
+        PublicationPlan(library).add(track, [key])
+        before = library.query("SELECT * FROM publication_queue")
+        assets = {row["path"]: row["sha256"] for row in library.query("SELECT path,sha256 FROM assets")}
+        service = NoteAndroidLive(library, key)
+        output, reused, count = service.generate(track, DEFAULT_MOTION, lambda *_: None)
+        if reused or count != 2 or review.preview(track, key)["snapshot"] != snapshot:
+            raise ValueError("安卓实况自检的图片数量或成稿快照不一致。")
+        if library.query("SELECT * FROM publication_queue") != before or not all(
+                sha(library.root / path) == digest for path, digest in assets.items()):
+            raise ValueError("安卓实况自检发现发布清单或素材已变化。")
+        if service.generate(track, DEFAULT_MOTION, lambda *_: None) != (output, True, count):
+            raise ValueError("安卓实况自检未复用已验证成品。")
+        paths = service.current_files([row["version_id"] for row in snapshot["images"]],
+                                      DEFAULT_MOTION, verify=True)
+        if len(paths) != count:
+            raise ValueError("安卓实况自检未通过成稿门禁。")
+        distribution = MobileDistribution(library)
+        folder = library.root / '手机分发' / '隔离账号'
+        folder.mkdir(parents=True)
+        account = distribution.save_account('隔离账号', str(folder))
+        if distribution.ready(track, key, DEFAULT_MOTION) or list(folder.iterdir()):
+            raise ValueError('未确认的 Live 批次进入了分发流程。')
+        review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'],
+                      live_motion=DEFAULT_MOTION)
+        if list(folder.iterdir()):
+            raise ValueError('确认成稿时自动写入了同步目录。')
+        delivered, = distribution.distribute(track, key, DEFAULT_MOTION, [account])
+        if delivered['state'] != 'written' or sorted(p.name for p in Path(delivered['path']).iterdir()) != [
+                '01_MP.jpg', '02_MP.jpg', '发布文案.txt']:
+            raise ValueError('手机分发自检写入失败。' + delivered.get('error', ''))
+        if not all(sha(path) == sha(Path(delivered['path']) / path.name) for path in paths):
+            raise ValueError('分发图片与已确认的 Live 文件不一致。')
+        return {"output": str(output), "count": count, "receipt": service.saved_batch(),
+                "preview_frames": check_playback(output, paths), "mobile_delivery": delivered}

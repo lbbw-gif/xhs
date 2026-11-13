@@ -76,10 +76,11 @@ class Review:
         snapshot = self.db.submit(lambda c: self._snapshot(c, track, key)).result()
         return {'snapshot': snapshot, 'errors': self.errors(snapshot)}
 
-    def approve(self, track, key, expected):
+    def approve(self, track, key, expected, *, live_motion=None):
         # The serialized DB transaction compares both revisions and every reviewed value.
         # Hash checks happen within this transaction, so edits cannot slip into approval.
         def save(c):
+            live_batch = None
             c.execute('BEGIN IMMEDIATE')
             if c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')", (key,)).fetchone():
                 raise ValueError('本篇图片仍在处理，请等待完成或停止后续后再入库。')
@@ -89,13 +90,23 @@ class Review:
             errors = self.errors(current)
             if errors: raise ValueError('\n'.join(errors))
             require(c,key,self.library.root,clean=True)
+            if live_motion is not None:
+                from .note_android_live import NoteAndroidLive
+                versions = [image['version_id'] for image in current['images']]
+                live = NoteAndroidLive(self.library, key)
+                if not live.current_files(versions, live_motion, verify=True):
+                    raise ValueError('请先完成当前图片的安卓 Live 生成并核对成品。')
+                live_batch = live.saved_batch()
             c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
             c.execute('UPDATE content_confirmations SET copy_revision=? WHERE draft_id=?', (current['copy_revision'], key))
             existing = rows(c, 'SELECT id FROM reviews WHERE draft_id=? AND valid=1', (key,))
-            if existing: return existing[0]['id']
-            identity = uuid4().hex
-            c.execute('INSERT INTO reviews VALUES (?,?,?,?,?,?,1)',
-                      (identity, key, current['image_revision'], current['copy_revision'], encode(current), now()))
+            identity = existing[0]['id'] if existing else uuid4().hex
+            if not existing:
+                c.execute('INSERT INTO reviews VALUES (?,?,?,?,?,?,1)',
+                          (identity, key, current['image_revision'], current['copy_revision'], encode(current), now()))
+            if live_batch is not None:
+                c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)',
+                          ('mobile_live_review:' + identity, encode(live_batch)))
             return identity
         with self.library.lock:
             return self.db.submit(save).result()
@@ -113,7 +124,7 @@ class Review:
         for item in result: item['content'] = json.loads(item['snapshot'])
         return result
 
-    def finish(self, track, key, image_revision, copy_revision, product=None):
+    def finish(self, track, key, image_revision, copy_revision, product=None, *, live_motion=''):
         value = self.preview(track, key)
         snapshot = value['snapshot']
         if snapshot['image_revision'] != image_revision or snapshot['copy_revision'] != copy_revision:
@@ -121,4 +132,4 @@ class Review:
         if product is not None and snapshot['product'] != {k: v for k, v in product.items() if k != 'updated'}:
             raise ValueError('商品资料已变化，请重新查看后完成制作。')
         if value['errors']: raise ValueError('\n'.join(value['errors']))
-        return self.approve(track, key, snapshot)
+        return self.approve(track, key, snapshot, live_motion=live_motion)

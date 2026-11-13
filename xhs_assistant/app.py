@@ -68,7 +68,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="小红书助手 资料库")
     parser.add_argument("--data-dir", type=Path, help="指定独立数据目录（本次不读取或修改目录记忆）；默认使用上次选择")
     parser.add_argument("--self-test", type=Path, help="仅在全新目录内执行隔离启动检查")
+    parser.add_argument("--self-test-live", action="store_true", help="在隔离自检中实际生成安卓实况")
     args = parser.parse_args(argv)
+    if args.self_test_live and not args.self_test:
+        parser.error("--self-test-live 需要 --self-test 指定全新目录")
     if args.self_test:
         import os
         os.environ['XHS_OFFLINE_SERVICES'] = '1'
@@ -123,6 +126,14 @@ def main(argv=None) -> int:
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
                 passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and core_contract_ready and ai_worker_ready and media_worker_ready
+                live_check = {}
+                if args.self_test_live:
+                    try:
+                        from .android_live_self_test import run
+                        live_check = run(window.library.service)
+                    except Exception as exc:
+                        live_check = {"error": str(exc)}
+                        passed = False
                 write_json(args.self_test / "self-test.json", {
                     "passed": passed, "version": __version__, "health": health,
                     "edition": "manual-notes" if manual_notes.ENABLED else "standard",
@@ -138,6 +149,7 @@ def main(argv=None) -> int:
                     "publication_blocked_reason": BLOCKED_REASON,
                     "clipboard_input_ready": False,
                     "input_mode": "caopanshou",
+                    "android_live": live_check,
                     "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
                 })
                 window.close()

@@ -55,12 +55,11 @@ def test_delete_tasks_cleans_plan_and_unlocks_product_preserving_files(setup):
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 
-@pytest.mark.parametrize('state',['succeeded','uncertain'])
-def test_delete_tasks_refuses_publication_and_rolls_back_batch(setup,state):
+def test_delete_tasks_refuses_uncertain_publication_and_rolls_back_batch(setup):
     lib,s,track,_,product,_=setup;keys=create(s,track,product,2)
     lib.db.submit(lambda c:c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
-                                    ('receipt',keys[1],state,'{}','now'))).result()
-    with pytest.raises(ValueError,match='已发布或发布结果待核实'):s.delete_tasks(track,keys)
+                                    ('receipt',keys[1],'uncertain','{}','now'))).result()
+    with pytest.raises(ValueError,match='发布结果待核实'):s.delete_tasks(track,keys)
     assert len(s.list_drafts(track))==2
 
 
