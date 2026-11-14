@@ -584,7 +584,8 @@ class ProductionWidget(QWidget):
         self.empty_tasks.setText('当前筛选下暂无笔记。\n可切换分类、取消“仅看本次清单”，或新建笔记。')
         s = self.stats.get(self.products.currentData())
         if s:
-            published = '未知（历史未录入）' if s['published'] is None else str(s['published'])+' 篇（手动历史基线）'
+            published = (f"已采集 {s['collected']} 篇，补采未完成" if s['published'] is None
+                         else f"{s['published']} 篇（截至 {s['through']}）")
             records = [r for r in self.records if r['product_id'] == self.products.currentData()]
             posted = sum(r.get('task_category') == '已发布' for r in records)
             queued = sum(bool(r.get('in_queue')) for r in records)
@@ -593,18 +594,6 @@ class ProductionWidget(QWidget):
             uncertain = sum(r.get('task_category') == '待核实' for r in records)
             self.summary.setText(f'历史发布：{published}　当前任务：制作中 {making} · 待发布 {ready} · 已发布 {posted} · 待核实 {uncertain}　｜　本次清单 {queued}')
         else: self.summary.setText('先在商品库添加当前赛道的商品。')
-
-    def baseline(self, *, key=None):
-        track = self.host.current_track(); key = key or self.products.currentData()
-        if not key: return
-        old = self.stats[key]['published']
-        value, ok = QInputDialog.getText(self, '历史已发布篇数', '当前单账号累计成功发布篇数。留空表示未知。', text='' if old is None else str(old))
-        if not ok: return
-        if value.strip() and (not value.strip().isascii() or not value.strip().isdigit()):
-            QMessageBox.warning(self, '无法保存', '请输入非负整数，或留空表示未知。'); return
-        count = int(value.strip()) if value.strip() else None
-        as_of, ok = QInputDialog.getText(self, '历史统计截至日期', '这份累计数量统计到哪天？格式：YYYY-MM-DD', text=date.today().isoformat())
-        if ok: self.host.busy(lambda: self.service.save_baseline(track, key, count, as_of), lambda _: self.reload())
 
     def new_plan(self):
         if self.host.future is not None or not self.flush_copy():return

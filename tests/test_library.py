@@ -34,19 +34,6 @@ def test_delete_product_preserves_shared_assets_and_track_boundary(lib,tmp_path)
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 
-def test_delete_product_clears_only_its_manual_baselines(lib):
-    from xhs_assistant.production import Production
-    track=lib.save_track('耳饰');product=lib.save_product(track,'delete');keep=lib.save_product(track,'keep')
-    service=Production(lib)
-    service.save_baseline(track,product,3,'2026-09-30')
-    service.save_baseline(track,product,4,'2026-09-30')
-    service.save_baseline(track,keep,8,'2026-09-30')
-    lib.delete_product(track,product)
-    baseline=lib.query('SELECT * FROM publication_baselines')
-    assert len(baseline)==1 and baseline[0]['product_id']==keep
-    assert lib.query('PRAGMA foreign_key_check')==[]
-
-
 def test_delete_product_removes_exclusive_photos_and_preserves_note_assets(lib,tmp_path):
     from xhs_assistant.skill_jobs import SkillJobs
     track=lib.save_track('耳饰')
@@ -73,7 +60,6 @@ def test_delete_product_refuses_related_records(lib,reference):
     from xhs_assistant.production import Production
     track=lib.save_track('耳饰');product=lib.save_product(track,'protected')
     service=Production(lib)
-    service.save_baseline(track,product,3,'2026-09-30')
     if reference=='plan':
         def seed(c):
             c.execute("INSERT INTO production_plans VALUES ('plan',?,'spread','now')",(track,))
@@ -240,7 +226,6 @@ def test_full_cleanup_notes_versions_assets_and_track(lib,tmp_path):
     assert len(lib.list_notes(track))==2 and len(lib.note_versions(note))==2
     with pytest.raises(ValueError):lib.delete_notes(other,[note])
     with pytest.raises(ValueError):lib.delete_notes(track,[unused_id,'missing'])
-    p.save_baseline(track,product,3,'2026-09-30')
     p.delete_tasks(track,keys)
     lib.delete_notes(track,[note,unused_id]);lib.delete_product(track,product)
     lib.db.submit(lambda c:c.execute("INSERT INTO production_plans VALUES ('orphan',?,'spread','now')",(track,))).result()

@@ -80,20 +80,47 @@ def test_delete_tasks_refuses_active_jobs(setup,kind):
     assert len(s.list_drafts(track))==2
 
 
-def test_unknown_baseline_zero_and_suggestions_are_distinct(setup):
+def test_qianfan_coverage_zero_and_suggestions_are_distinct(setup, monkeypatch):
+    from datetime import date
+    from xhs_assistant import qianfan
     lib, s, track, _, product, _ = setup
-    unknown = s.statistics(track, product, 5)
-    assert unknown['published'] is None and unknown['suggested'] is None
-    s.save_baseline(track, product, 0, '2026-09-22')
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date(2026, 11, 14))
+    ledger = qianfan.Qianfan(lib)
+    ledger.ingest('2026-11-14', '2026-11-13', [], verified=True)
+    assert s.statistics(track, product, 5)['published'] is None
+    ledger.ingest('2026-11-13', '2026-11-13', [], verified=True)
+    assert s.statistics(track, product, 5)['suggested'] is None
+    ledger.ingest('2026-11-14', '2026-11-14', [], verified=True)
     assert s.statistics(track, product, 5)['suggested'] == 5
     create(s, track, product, 3)
     assert s.statistics(track, product, 5)['suggested'] == 2
-    s.save_baseline(track, product, 2, '2026-09-22')
-    stats = s.statistics(track, product, 5)
-    assert stats['gap'] == 3 and stats['suggested'] == 0 and stats['making'] == 3
-    s.save_baseline(track, product, None, '2026-09-22')
-    assert s.statistics(track, product, 5)['published'] is None
-    assert len(lib.query('SELECT * FROM publication_baselines')) == 3
+
+
+def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch):
+    from datetime import date
+    from xhs_assistant import qianfan
+    lib, s, track, _, product, _ = setup
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date(2026, 11, 13))
+    draft, = create(s, track, product)
+    external = 'a' * 24
+    published = '2026-11-13T20:33:28'
+    title = '鸢尾花'
+    snapshot = {'copy': {'title': title}, 'product': {'external_id': external}, 'images': []}
+    def seed(c):
+        c.execute('UPDATE products SET external_id=? WHERE id=?', (external, product))
+        c.execute('INSERT INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
+                  (draft, 'v1', '123', external, title, published, json.dumps(snapshot)))
+    lib.db.submit(seed).result()
+    ledger = qianfan.Qianfan(lib)
+    entry = dict(id='b' * 24, account_id='123', account_name='Sylux', title=title,
+                 published_at=published, products=[external])
+    for _ in range(2):
+        ledger.ingest('2026-11-13', '2026-11-13', [entry], verified=True)
+    assert len(lib.query('SELECT * FROM publication_records')) == 1
+    assert s.statistics(track, product, 5)['suggested'] == 4
+    s.delete_tasks(track, [draft])
+    assert lib.query('SELECT draft_id FROM qianfan_notes') == [{'draft_id': None}]
+    assert s.statistics(track, product, 5)['published'] == 1
 
 
 def test_thirty_tasks_reuse_references_and_no_publication_capacity(setup):

@@ -30,6 +30,7 @@ class MobileAccountsWidget(QWidget):
         layout.addLayout(tools)
         button(tools, '添加账号', lambda: self.edit())
         button(tools, '修改所选账号', self.edit_selected)
+        button(tools, '绑定小红书账号', self.bind_qianfan)
         button(tools, '打开账号目录', self.open_folder)
         button(tools, '移除账号', self.remove)
         tools.addStretch()
@@ -47,6 +48,8 @@ class MobileAccountsWidget(QWidget):
         self.accounts.clear()
         for account in self.service.accounts():
             item = QListWidgetItem(f'{account["name"]}\n{account["folder"]}')
+            if account.get('platform_id'):
+                item.setText(item.text() + '\n小红书 ID ' + account['platform_id'])
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             self.accounts.addItem(item)
@@ -80,6 +83,19 @@ class MobileAccountsWidget(QWidget):
             self.feedback.setText('账号目录已保存。' if account else '已创建账号目录。')
         except (OSError, ValueError) as exc:
             self.feedback.setText(str(exc))
+
+    def bind_qianfan(self):
+        account = self.selected()
+        if not account:
+            return
+        collected = self.service.library.query('''SELECT account_id, MAX(account_name) AS account_name
+            FROM qianfan_notes GROUP BY account_id ORDER BY account_name''')
+        labels = ['解除绑定'] + [f"{row['account_name']} · {row['account_id']}" for row in collected]
+        label, ok = QInputDialog.getItem(self, '绑定小红书账号', '选择实际发布账号', labels, editable=False)
+        if ok:
+            index = labels.index(label)
+            self.service.bind_qianfan(account['id'], collected[index-1]['account_id'] if index else '')
+            self.refresh(account['id'])
 
     def open_folder(self):
         account = self.selected()

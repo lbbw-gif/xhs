@@ -1,0 +1,210 @@
+"""Browse the local platform ledger and confirm a candidate against a draft."""
+from datetime import date, datetime
+import json
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+                               QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .qianfan import BEIJING, START, Qianfan, missing, note_identity, yesterday
+from . import qianfan_edge as edge
+
+
+class QianfanWidget(QWidget):
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        layout = QVBoxLayout(self)
+        controls = QHBoxLayout()
+        layout.addLayout(controls)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('搜索日期、账号、标题、笔记 ID 或商品 ID')
+        self.search.returnPressed.connect(self.refresh)
+        controls.addWidget(self.search, 1)
+        for label, action in [('查询', self.refresh), ('复制笔记 ID 和商品 ID', self.copy_ids),
+                              ('确认关联成稿', self.associate), ('配置 / 暂停采集', self.configure),
+                              ('立即采集', lambda: self.start(yesterday())), ('补采指定日期', self.backfill)]:
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            controls.addWidget(button)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.status)
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(['标题', '笔记 ID', '发布账号', '账号 ID', '关联商品 ID', '发布时间', '本地成稿'])
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        layout.addWidget(self.table, 1)
+        self.job = None
+        self.timer = QTimer(self, interval=5000)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start()
+
+    def settings(self):
+        return json.loads(self.host.service.db.get('qianfan_edge', '{}'))
+
+    def configure(self):
+        settings = self.settings()
+        if settings.get('enabled'):
+            settings['enabled'] = False
+            self.host.service.db.set('qianfan_edge', json.dumps(settings))
+            self.cancel()
+            self.status.setText('自动采集已暂停。')
+            return
+        fields = [
+            ('edge', 'Edge 可执行文件完整路径', r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'),
+            ('profile', '个人配置目录名（从 edge://version 的配置文件路径末尾获取）', 'Default'),
+            ('store', '千帆店铺显示名称', 'Sylux.寻光的店'),
+            ('extension', '已加载 edge-qianfan 目录后显示的扩展 ID', ''),
+        ]
+        for name, label, default in fields:
+            value, ok = QInputDialog.getText(self, '千帆 Edge 设置', label, text=settings.get(name, default))
+            if not ok:
+                return
+            settings[name] = value.strip()
+        from pathlib import Path
+        if not Path(settings['edge']).is_file() or Path(settings['edge']).name.lower() != 'msedge.exe' or not settings['profile']:
+            self.status.setText('Edge 路径或配置目录名无效。')
+            return
+        try:
+            edge.register(settings['extension'])
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+            return
+        settings['enabled'] = True
+        settings['accepted'] = True
+        self.host.service.db.set('qianfan_edge', json.dumps(settings))
+        self.status.setText('昨日自动采集已启用。验证通过的记录将写入本地台账，历史日期可预览。')
+
+    def backfill(self):
+        value, ok = QInputDialog.getText(self, '补采指定日期', '统计日期（YYYY-MM-DD）',
+                                         text=yesterday().isoformat())
+        if ok:
+            try:
+                self.start(date.fromisoformat(value))
+            except ValueError:
+                self.status.setText('请输入有效日期。')
+
+    def start(self, target):
+        settings = self.settings()
+        if self.job or not settings.get('extension') or not START <= target <= yesterday():
+            self.status.setText('请先设置 Edge，并选择有效日期。已有采集时请等待完成。')
+            return
+        try:
+            self.job = edge.enqueue(target, settings)
+            self.job['accepted'] = bool(settings.get('accepted')) and target == yesterday()
+            self.job['library'] = self.host.service
+            self.status.setText(f'正在读取 {target} 的千帆数据…')
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+
+    def cancel(self):
+        if self.job:
+            edge.release(self.job)
+            self.job = None
+
+    def poll(self):
+        if self.job:
+            job = self.job
+            if job['library'] is not self.host.service:
+                self.cancel()
+                return
+            result_path = edge.mailbox() / (job['id'] + '.json')
+            if not result_path.exists() and datetime.now(BEIJING) < datetime.fromisoformat(job['expires']):
+                return
+            try:
+                result = (json.loads(result_path.read_text(encoding='utf-8')) if result_path.exists()
+                          else {'reason': '等待 Edge 扩展超时。'})
+                if job['accepted']:
+                    count = Qianfan(job['library']).ingest(job['target'], result.get('actual', ''), result.get('entries', []),
+                                                  verified=result.get('verified') is True, reason=result.get('reason', ''))
+                self.refresh()
+                if job['accepted']:
+                    if result.get('verified') is True and result.get('actual') == job['target'] and not result.get('reason'):
+                        self.status.setText(f"已登记 {job['target']} 的 {count} 篇商品笔记")
+                    else:
+                        self.status.setText(result.get('reason') or '采集范围未通过核验。')
+                else:
+                    self.status.setText(result.get('reason') or f"预览 · {len(result.get('entries', []))} 篇")
+                    self.show_preview(result.get('entries', []))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.status.setText(str(exc))
+            finally:
+                self.cancel()
+                result_path.unlink(missing_ok=True)
+            return
+        settings = self.settings()
+        if settings.get('accepted') and settings.get('enabled'):
+            target = self.host.service.db.submit(lambda c: edge.due(c, datetime.now(BEIJING))).result()
+            if target:
+                self.start(target)
+
+    def show_preview(self, entries):
+        self.table.setRowCount(len(entries))
+        for index, row in enumerate(entries):
+            values = (row['title'], row['id'], row['account_name'], row['account_id'],
+                      '、'.join(row['products']), row['published_at'], '采集预览')
+            for column, value in enumerate(values):
+                self.table.setItem(index, column, QTableWidgetItem(value))
+
+    def refresh(self):
+        library = self.host.service
+        absent = library.db.submit(missing).result()
+        query = self.search.text().strip()
+        identity = note_identity(query)
+        terms = (identity or query).casefold().split()
+        ledger = library.query('''SELECT n.*, GROUP_CONCAT(p.product_id, '、') AS products
+            FROM qianfan_notes n JOIN qianfan_products p ON p.note_id=n.id
+            GROUP BY n.id ORDER BY n.published_at DESC, n.id''')
+        ledger = [row for row in ledger if all(term in ' '.join(str(v) for v in row.values()).casefold() for term in terms)]
+        self.table.setRowCount(len(ledger))
+        for index, row in enumerate(ledger):
+            for col, key in enumerate(('title', 'id', 'account_name', 'account_id', 'products', 'published_at', 'draft_id')):
+                self.table.setItem(index, col, QTableWidgetItem(str(row[key] or '')))
+        self.status.setText(f'{len(ledger)} 篇 · 欠采 {len(absent)} 天' +
+                            (f' · 最早欠采 {absent[0]}' if absent else ''))
+
+    def copy_ids(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            QApplication.clipboard().setText(self.table.item(row, 1).text() + '\n' + self.table.item(row, 4).text())
+
+    def associate(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        note = self.table.item(row, 1).text()
+        choices = self.host.service.query('''SELECT d.id, d.product_id, r.snapshot, p.external_id
+            FROM drafts d JOIN reviews r ON r.draft_id=d.id AND r.valid=1
+            JOIN products p ON p.id=d.product_id
+            JOIN qianfan_products q ON q.product_id=p.external_id AND q.note_id=?
+            WHERE NOT EXISTS(SELECT 1 FROM qianfan_notes n WHERE n.draft_id=d.id)
+            ORDER BY d.rowid DESC''', (note,))
+        if not choices:
+            self.status.setText('找不到同商品的已确认本地成稿。')
+            return
+        dispatches = self.host.service.query("""SELECT d.* FROM qianfan_dispatch d
+            JOIN qianfan_notes n ON n.account_id=d.account_id AND n.id=?
+            JOIN qianfan_products p ON p.note_id=n.id AND p.product_id=d.product_id
+            ORDER BY d.sent_at DESC""", (note,))
+        sent = {}
+        for dispatch in dispatches:
+            sent.setdefault(dispatch['draft_id'], dispatch)
+        choices.sort(key=lambda item: item['id'] not in sent)
+        labels = []
+        from .qianfan import day
+        for item in choices:
+            dispatch = sent.get(item['id'])
+            snapshot = json.loads(item['snapshot'])
+            title = dispatch['title'] if dispatch else snapshot['copy']['title']
+            stamp = f"分发 {day(dispatch['sent_at'])}" if dispatch else '无匹配分发记录'
+            labels.append(f"{title} · {stamp} · {item['id']}")
+        summary = ' · '.join(self.table.item(row, col).text() for col in (0, 2, 4, 5))
+        label, ok = QInputDialog.getItem(self, '确认关联成稿', summary, labels, editable=False)
+        if not ok:
+            return
+        try:
+            Qianfan(self.host.service).manual(note, choices[labels.index(label)]['id'])
+            self.refresh()
+        except ValueError as exc:
+            QMessageBox.warning(self, '无法确认', str(exc))

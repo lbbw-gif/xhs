@@ -21,7 +21,7 @@ def build_workspace(ui):
     ui.products = ProductComboBox(); ui.products.setMinimumWidth(260); ui.products.setMaximumWidth(520)
     ui.products.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed); top.addWidget(ui.products,1)
     if manual_notes.ENABLED: ui.products.hide()
-    button('历史发布数',ui.baseline,top); ui.new_note_button=button('新建笔记',ui.new_plan,top); top.addStretch()
+    ui.new_note_button=button('新建笔记',ui.new_plan,top); top.addStretch()
     ui.review_button = QPushButton(ui); ui.review_button.hide()
     ui.summary = QLabel(); ui.summary.setWordWrap(True); layout.addWidget(ui.summary)
 
@@ -157,7 +157,7 @@ class ProductionPlanWidget(QDialog):
         self.message=QLabel();self.message.setWordWrap(True);box.addWidget(self.message)
         actions=QHBoxLayout();box.addLayout(actions)
         self.preview_button=button('创建 1 篇笔记',self.preview,actions)
-        button('修改历史发布数',self.baseline,actions);actions.addStretch()
+        actions.addStretch()
         self.preference_status=QLabel('设置自动保存，同一赛道的商品共用。');self.preference_status.setWordWrap(True);box.addWidget(self.preference_status)
         self.result=QLabel('创建后直接进入任务编排，逐篇编辑或重新取材。');self.result.setWordWrap(True);box.addWidget(self.result)
         outer.addWidget(card)
@@ -225,6 +225,3 @@ class ProductionPlanWidget(QDialog):
             self.ui.queue_hint.setText(self.result.text())
         def failed(exc):self.setEnabled(True);self.result.setText('创建失败，填写内容已保留：'+str(exc))
         if not host.busy(lambda:MaterialSampling(self.ui.service).create(track,key,mode,target,quantity,material_mode,number),ready,failed):self.setEnabled(True)
-
-    def baseline(self):
-        if self.product_id:self.ui.baseline(key=self.product_id)

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 GROUPS = {
     '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道', '账号管理'),
     '内容制作': ('任务编排',),
-    '发布工作台': ('发布计划', '发布笔记', '发布记录', '窗口连接', '执行日志'),
+    '发布工作台': ('发布计划', '发布笔记', '发布记录', '商品笔记', '窗口连接', '执行日志'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
 }
 
@@ -90,6 +90,7 @@ class WorkspaceNavigation(QWidget):
         if name == '任务编排':
             self.host.production.layout().itemAt(0).layout().addWidget(self.search_box)
         else: self.page_row.addWidget(self.search_box)
+        if name == '商品笔记': self.host.qianfan.refresh()
         if name == '发布记录':self.host.publication_history.refresh()
         if name in ('执行日志', '操作日志'):
             log = self.host.operation_log

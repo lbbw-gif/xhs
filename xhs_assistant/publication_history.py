@@ -26,11 +26,13 @@ class PublicationHistory:
         for record in records:
             if state and record['state']!=state:continue
             snapshot=object_json(record['snapshot']);evidence=object_json(record['evidence'])
+            if evidence.get('source') == '千帆':
+                snapshot = evidence['snapshot'] | {'account': evidence}
             account=snapshot.get('account') or {};product=snapshot.get('product') or {};copy=snapshot.get('copy') or {}
             simulated=bool(account.get('simulation') or evidence.get('simulation'))
             if simulated and not include_simulated:continue
             row={'record_id':record['id'],'draft_id':record['draft_id'],'track_id':track,
-                 'submitted_at':record['created'],'state':record['state'],'status':STATES[record['state']],
+                 'submitted_at':evidence.get('published_at', record['created']),'state':record['state'],'status':STATES[record['state']],
                  'note_id':str(evidence.get('note_id') or ''),'title':str(copy.get('title') or ''),
                  'product_id':str(product.get('external_id') or ''),'product_name':str(product.get('name') or ''),
                  'account_id':str(account.get('account_id') or ''),'account_name':str(account.get('account_name') or ''),

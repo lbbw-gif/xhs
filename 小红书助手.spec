@@ -25,7 +25,7 @@ live_datas = [
     (str(root / 'build/exiftool-13.63/package/bin'), 'exiftool'),
     (str(root / 'scripts/xiaomi_17_pro_camera_presets.json'), 'presets'),
 ]
-a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage') + runtime_datas + live_datas, hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
+a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage') + runtime_datas + live_datas + [('edge-qianfan', 'edge-qianfan')], hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
              hookspath=[], hooksconfig={}, runtime_hooks=[],
              excludes=['xhs_assistant.vl_core', 'xhs_assistant.vl_publication', 'xhs_assistant.vl_simulation', 'DrissionRecord', 'DrissionGet', 'pytest', 'tkinter', 'playwright', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets'])
 pyz = PYZ(a.pure)

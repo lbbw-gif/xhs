@@ -254,6 +254,9 @@ class LibraryWidget(QWidget):
         self.plan_workspace=PublicationPlansWidget(self);self.tabs.addTab(self.plan_workspace,'发布计划')
         from .publication_history_ui import PublicationHistoryWidget
         self.publication_history=PublicationHistoryWidget(self);self.tabs.addTab(self.publication_history,'发布记录')
+        from .qianfan_ui import QianfanWidget
+        self.qianfan = QianfanWidget(self)
+        self.tabs.addTab(self.qianfan, '商品笔记')
         account,av=page('选择当前赛道绑定的一个窗口并连接。每次只发布当前一篇，发布后记录笔记与商品对应关系。')
         av.addWidget(QLabel('本次使用的比特浏览器窗口'))
         self.browser_choice=QComboBox();av.addWidget(self.browser_choice)
@@ -281,7 +284,7 @@ class LibraryWidget(QWidget):
         self.navigation=WorkspaceNavigation(self,{
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
             '账号管理':self.mobile_accounts,
-            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,
+            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,'商品笔记':self.qianfan,
             '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
         layout.addWidget(self.navigation,1)
@@ -660,7 +663,7 @@ class LibraryWidget(QWidget):
         prompt.setTextFormat(Qt.PlainText)
         prompt.setText('确定删除以下本地商品资料？\n\n'+(record['name'] or '未命名商品')+
                        '\n商品 ID：'+record['external_id']+
-                       '\n\n将删除本软件中的商品记录及手动录入的历史发布数量。'
+                       '\n\n将删除本软件中的商品记录及商品本地资料。'
                        '\n一并删除该商品独占的商品图和佩戴参考图。共用图片及导入前的源文件保留。'
                        '\n有关联制作任务时将阻止删除。对标笔记保留。删除后无法直接撤销。')
         confirm=prompt.addButton('删除商品',QMessageBox.AcceptRole)
@@ -790,6 +793,8 @@ class LibraryWidget(QWidget):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
         self.busy(self.service.audit_assets,finish,operation='素材完整性检查')
     def close_service(self):
+        self.qianfan.timer.stop()
+        self.qianfan.cancel()
         self.production.content_flow.panel.shutdown()
         self.plan_workspace.shutdown()
         self.production.skill_workspace.shutdown()

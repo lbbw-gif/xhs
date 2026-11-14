@@ -24,7 +24,6 @@ def test_delete_selected_product_confirmation_filter_and_failure(tmp_path,monkey
         settle(w);track=w.service.save_track('耳饰')
         target=w.service.save_product(track,'delete-id',name='待删除商品')
         keep=w.service.save_product(track,'keep-id',name='保留商品')
-        Production(w.service).save_baseline(track,target,3,'2026-09-30')
         w.refresh_all(track);settle(w)
         assert not w.delete_product_button.isEnabled()
         w.search.setText('delete-id');w.product_list.setCurrentRow(0)
@@ -41,16 +40,12 @@ def test_delete_selected_product_confirmation_filter_and_failure(tmp_path,monkey
         monkeypatch.setattr(QMessageBox,'warning',lambda *a:errors.append(a[-1]))
         w.delete_product_button.click();settle(w)
         assert len(w.service.list_products(track))==2
-        assert w.service.query('SELECT count(*) AS n FROM publication_baselines')[0]['n']==1
         accepted=True;w.delete_product_button.click();settle(w)
         assert '待删除商品' in prompts[-1] and 'delete-id' in prompts[-1]
-        assert '手动录入的历史发布数量' in prompts[-1]
-        assert w.service.query('SELECT * FROM publication_baselines')==[]
         assert [p['id'] for p in w.service.list_products(track)]==[keep]
         assert w.product_list.count()==0 and w.product_gallery.count()==0
         assert not w.delete_product_button.isEnabled() and messages
         w.search.clear();w.product_list.setCurrentRow(0)
-        Production(w.service).save_baseline(track,keep,0,'2026-09-30')
         w.service.import_items(track,[Candidate('note','n','标题','正文',source_key='n',fingerprint='n')])
         service=Production(w.service);service.create_plan(service.preview(track,keep,'spread',5,1))
         w.delete_product_button.click();settle(w)

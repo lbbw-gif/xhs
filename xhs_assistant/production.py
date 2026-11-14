@@ -47,11 +47,11 @@ class Production:
             for key in keys:
                 source_assets.update(asset for (asset,) in c.execute(
                     'SELECT source_asset_id FROM image_slots WHERE draft_id=? AND source_asset_id IS NOT NULL', (key,)))
-                published = c.execute('''SELECT a.snapshot FROM publication_records r
-                    JOIN browser_fill_attempts a ON a.id=r.id AND a.draft_id=r.draft_id
+                published = c.execute('''SELECT COALESCE(a.snapshot, json_extract(r.evidence, '$.snapshot')) FROM publication_records r
+                    LEFT JOIN browser_fill_attempts a ON a.id=r.id AND a.draft_id=r.draft_id
                     WHERE r.draft_id=? AND r.state='succeeded' ORDER BY r.created DESC,r.rowid DESC LIMIT 1''',
                     (key,)).fetchone()
-                approval = published or c.execute(
+                approval = (published if published and published[0] else None) or c.execute(
                     'SELECT snapshot FROM reviews WHERE draft_id=? ORDER BY valid DESC, rowid DESC LIMIT 1',
                     (key,)).fetchone()
                 if approval:
@@ -101,27 +101,24 @@ class Production:
         return found[0]
 
     def statistics(self, track, product_id, target=None):
-        self.product(track, product_id)
-        baseline = self.library.query(
-            'SELECT * FROM publication_baselines WHERE product_id=? ORDER BY rowid DESC LIMIT 1', (product_id,))
-        count = baseline[0]['count'] if baseline else None
-        states = self.library.query(f'SELECT {STATE_SQL} AS state FROM drafts d WHERE product_id=?', (product_id,))
-        making = sum(r['state'] == '制作中' for r in states)
-        pending = sum(r['state'] == '待审核' for r in states)
-        available = sum(r['state'] == '可用成稿' for r in states)
-        return {'published': count, 'scheduled': 0, 'available': available, 'making': making, 'pending': pending,
-                'baseline': baseline[0] if baseline else None,
-                'gap': None if count is None or target is None else max(0, target-count),
-                'suggested': None if count is None or target is None else max(0, target-count-len(states))}
+        from .qianfan import statistics
+        product = self.product(track, product_id)
 
-    def save_baseline(self, track, product_id, count, as_of):
-        self.product(track, product_id)
-        if count is not None and (type(count) is not int or count < 0):
-            raise ValueError('历史发布数必须为空或非负整数。')
-        from datetime import date
-        date.fromisoformat(as_of)
-        self.db.submit(lambda c: c.execute('INSERT INTO publication_baselines VALUES (?,?,?,?,?,?)',
-            (uuid4().hex, product_id, count, as_of, '用户手动录入（单账号）', now()))).result()
+        def read(c):
+            count, through, complete = statistics(c, product['external_id'])
+            states = rows(c, f'''SELECT {STATE_SQL} AS state,
+                EXISTS(SELECT 1 FROM qianfan_notes q WHERE q.draft_id=d.id) AS counted
+                FROM drafts d WHERE product_id=?''', (product_id,))
+            remaining = sum(not row['counted'] for row in states)
+            published = count if complete else None
+            return dict(published=published, collected=count, through=through, scheduled=0,
+                        available=sum(r['state']=='可用成稿' for r in states),
+                        making=sum(r['state']=='制作中' for r in states),
+                        pending=sum(r['state']=='待审核' for r in states),
+                        gap=None if published is None or target is None else max(0, target-published),
+                        suggested=None if published is None or target is None else max(0, target-published-remaining))
+
+        return self.db.submit(read).result()
 
     def references(self, track):
         return [dict(v,paths=self.library.paths(v['images'])) for v in self.library.sampling_references(track)]

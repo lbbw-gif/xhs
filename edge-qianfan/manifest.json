@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "小红书助手 · 千帆商品笔记",
+  "version": "1.0.0",
+  "permissions": ["nativeMessaging", "alarms"],
+  "background": {"service_worker": "worker.js"},
+  "content_scripts": [{"matches": ["https://ark.xiaohongshu.com/app-datacenter/note-data/goods"], "js": ["goods.js"]}]
+}

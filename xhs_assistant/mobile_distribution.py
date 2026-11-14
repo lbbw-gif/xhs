@@ -101,7 +101,8 @@ class MobileDistribution:
             for account, other in occupied:
                 if path.is_relative_to(other) or other.is_relative_to(path):
                     raise ValueError(f'同步文件夹与「{account["name"]}」的目录重叠。')
-            new = dict(id=identity or uuid4().hex, name=name, folder=str(path))
+            prior = next((account for account in accounts if account['id'] == identity), {})
+            new = dict(prior, id=identity or uuid4().hex, name=name, folder=str(path))
             if identity:
                 accounts = [new if account['id'] == identity else account for account in accounts]
             else:
@@ -119,6 +120,18 @@ class MobileDistribution:
                     except OSError:
                         pass
                 raise
+
+    def bind_qianfan(self, identity, platform_id):
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            accounts = get_meta(c, ACCOUNTS, [])
+            account = next((item for item in accounts if item['id'] == identity), None)
+            if account is None or (platform_id and not c.execute(
+                    'SELECT 1 FROM qianfan_notes WHERE account_id=?', (platform_id,)).fetchone()):
+                raise ValueError('手机账号或千帆账号不存在。')
+            account['platform_id'] = platform_id
+            set_meta(c, ACCOUNTS, accounts)
+        self.db.submit(save).result()
 
     def remove_account(self, identity):
         def remove(c):
@@ -214,6 +227,10 @@ class MobileDistribution:
                         times[account['folder']] = result['time']
                     else:
                         times.setdefault(account['folder'], result['time'])
+                    if account.get('platform_id') and product_id and not reused:
+                        c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
+                                  (key, version, account['platform_id'], product_id, snapshot['copy']['title'],
+                                   result['time'], encode(snapshot)))
                 except (OSError, ValueError) as exc:
                     result.update(state='failed', error=str(exc))
                 records[account['id']] = result
