@@ -143,8 +143,16 @@ class MobileDistribution:
             return None
         if verify and Review(self.library).errors(snapshot):
             return None
-        version = sha256(encode([review, batch]).encode('utf-8')).hexdigest()
-        return snapshot, files, batch['files'], version
+        legacy_version = sha256(encode([review, batch]).encode('utf-8')).hexdigest()
+        versions = [legacy_version]
+        product_id = (snapshot['product'].get('external_id') or '').strip()
+        if snapshot.get('publication_mode') == 'manual_no_product':
+            product_id = ''
+        if product_id:
+            # Keep prior package formats available for history, but send the merged format.
+            versions.append(sha256(encode([legacy_version, '商品ID.txt', product_id]).encode('utf-8')).hexdigest())
+            versions.append(sha256(encode([legacy_version, '发布文案.txt+商品ID', product_id]).encode('utf-8')).hexdigest())
+        return snapshot, files, batch['files'], versions[-1], product_id, versions
 
     def ready(self, track, key, motion):
         return self.db.submit(lambda c: bool(self._confirmed(c, track, key, motion, verify=False))).result()
@@ -157,16 +165,35 @@ class MobileDistribution:
             return get_meta(c, 'mobile_dispatch:' + current[3], {})
         return self.db.submit(read).result()
 
+    @staticmethod
+    def _last_dispatch(c, key, current):
+        history = get_meta(c, 'mobile_last_dispatch:' + key, {})
+        for version in reversed(current[5]):
+            records = get_meta(c, 'mobile_dispatch:' + version, {})
+            for identity, record in records.items():
+                if record['state'] not in ('written', 'existing') or not record.get('time'):
+                    continue
+                times = history.setdefault(identity, {})
+                times.setdefault(record['folder'], record['time'])
+        return history
+
+    def last_dispatch(self, track, key, motion):
+        def read(c):
+            current = self._confirmed(c, track, key, motion, verify=False)
+            return self._last_dispatch(c, key, current) if current else {}
+        return self.db.submit(read).result()
+
     def distribute(self, track, key, motion, selected):
-        if not selected:
-            raise ValueError('请勾选至少一个账号。')
+        if len(selected) != 1:
+            raise ValueError('每次分发请选择一个账号目录。')
 
         def deliver(c):
             c.execute('BEGIN IMMEDIATE')
             current = self._confirmed(c, track, key, motion, verify=True)
             if not current:
                 raise ValueError('当前成稿或实况已变化，请核对后重新确认成稿。')
-            snapshot, files, hashes, version = current
+            snapshot, files, hashes, version, product_id, _ = current
+            history = self._last_dispatch(c, key, current)
             settings = {account['id']: account for account in get_meta(c, ACCOUNTS, [])}
             if any(settings.get(account['id']) != account for account in selected):
                 raise ValueError('账号或目录已变化，请重新选择账号。')
@@ -180,24 +207,30 @@ class MobileDistribution:
                     # Recheck canonical paths in case an account folder was replaced by a junction.
                     if folder != Path(account['folder']):
                         raise ValueError('账号目录的实际位置已变化，请重新绑定。')
-                    target, reused = self._write_note(folder, key, snapshot['copy'], files, hashes, version)
+                    target, reused = self._write_note(folder, key, snapshot['copy'], files, hashes, version, product_id)
                     result.update(state='existing' if reused else 'written', path=str(target))
+                    times = history.setdefault(account['id'], {})
+                    if not reused:
+                        times[account['folder']] = result['time']
+                    else:
+                        times.setdefault(account['folder'], result['time'])
                 except (OSError, ValueError) as exc:
                     result.update(state='failed', error=str(exc))
                 records[account['id']] = result
                 results.append(result)
             set_meta(c, record_key, records)
+            set_meta(c, 'mobile_last_dispatch:' + key, history)
             return results
 
         with self.library.lock:
             return self.db.submit(deliver).result()
 
     @staticmethod
-    def _write_note(folder, key, copy, files, hashes, version):
+    def _write_note(folder, key, copy, files, hashes, version, product_id):
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', copy['title']).strip(' .')[:36] or '笔记'
         target = folder / f'{title}_{key[:8]}_{version[:12]}'
         topics = ' '.join('#' + topic for topic in parse_topics(copy['topics']))
-        text = '\n\n'.join(part for part in (copy['title'], copy['body'], topics) if part) + '\n'
+        text = '\n\n'.join(part for part in (copy['title'], copy['body'], topics, product_id) if part) + '\n'
         content = text.encode('utf-8-sig')
         expected = {**hashes, '发布文案.txt': sha256(content).hexdigest()}
 

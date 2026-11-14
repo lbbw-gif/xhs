@@ -71,21 +71,44 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     assert not library.query('SELECT * FROM publication_queue')
 
     writer = MobileDistribution._write_note
+    from hashlib import sha256
+    from xhs_assistant.library import encode
+    review_id = library.query('SELECT id FROM reviews WHERE draft_id=? AND valid=1', (key,))[0]['id']
+    batch = NoteAndroidLive(library, key).saved_batch()
+    old_version = sha256(encode([review_id, batch]).encode('utf-8')).hexdigest()
+    copy = Review(library).preview(track, key)['snapshot']['copy']
+    old_path, _ = writer(roots[0], key, copy, sorted(output.glob('*.jpg')), batch['files'], old_version, '')
+    from xhs_assistant.mobile_distribution import set_meta
+    legacy_time = '2026-11-13T11:22:33.000000+08:00'
+    library.db.submit(lambda conn: set_meta(conn, 'mobile_dispatch:' + old_version, {
+        a['id']: dict(folder=a['folder'], state='written', time=legacy_time),
+    })).result()
+    assert distribution.last_dispatch(*context)[a['id']][a['folder']] == legacy_time
+    with pytest.raises(ValueError, match='一个账号目录'):
+        distribution.distribute(*context, [a, b])
+
     with monkeypatch.context() as patch:
         def fail_one(folder, *args):
             if folder == roots[1]:
                 raise OSError('fixture failure')
             return writer(folder, *args)
         patch.setattr(MobileDistribution, '_write_note', staticmethod(fail_one))
-        first, second = distribution.distribute(*context, [a, b])
+        first, = distribution.distribute(*context, [a])
+        second, = distribution.distribute(*context, [b])
     assert [first['state'], second['state']] == ['written', 'failed']
     assert not list(roots[1].iterdir()) and not list(roots[2].iterdir())
-    existing, retry = distribution.distribute(*context, [a, b])
+    existing, = distribution.distribute(*context, [a])
+    retry, = distribution.distribute(*context, [b])
     assert [existing['state'], retry['state']] == ['existing', 'written']
     assert distribution.account_status(*context)[a['id']]['state'] == 'existing'
+    assert distribution.last_dispatch(*context)[a['id']][a['folder']] == first['time']
     sent = Path(first['path'])
+    assert sent != old_path and old_path.is_dir()
+    assert not (old_path/'商品ID.txt').exists()
     assert (sent/'01_MP.jpg').read_bytes() == (output/'01_MP.jpg').read_bytes()
-    assert '标题' in (sent/'发布文案.txt').read_text(encoding='utf-8-sig')
+    text = (sent/'发布文案.txt').read_text(encoding='utf-8-sig')
+    assert '标题' in text and text.endswith('\n\n1\n')
+    assert {p.name for p in sent.iterdir()} == {*batch['files'], '发布文案.txt'}
     assert not list(tmp_path.glob('.xhs-dispatch-*'))
 
     live_ready(library, track, key, '缓慢缩小')
@@ -94,6 +117,7 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     with pytest.raises(ValueError, match='重新确认'):
         distribution.distribute(*new_context, [c])
     confirm('缓慢缩小')
+    assert distribution.last_dispatch(*new_context)[a['id']][a['folder']] == first['time']
     assert distribution.distribute(*new_context, [a])[0]['path'] != first['path']
     assert sent.is_dir()
     (output/'01_MP.jpg').write_bytes(b'damaged')

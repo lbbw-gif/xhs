@@ -1,8 +1,11 @@
 """Final preview with persistent image arrangement and explicit copy editing."""
 from html import escape
+from pathlib import Path
+import subprocess
+import sys
 
-from PySide6.QtCore import Qt, QSize, QSignalBlocker
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QSize, QSignalBlocker, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSplitter, QTextBrowser, QDialog, QScrollArea, QPlainTextEdit)
 
@@ -38,6 +41,9 @@ class ReviewPreview(QWidget):
         toolbar = QHBoxLayout(); left.addLayout(toolbar)
         self.counter = QLabel(); self.counter.setObjectName('sectionHeading'); toolbar.addWidget(self.counter, 1)
         self.zoom = QPushButton('放大检查'); toolbar.addWidget(self.zoom); self.zoom.clicked.connect(self.enlarge)
+        self.open_directory = QPushButton('打开对应目录')
+        toolbar.addWidget(self.open_directory)
+        self.open_directory.clicked.connect(self.reveal_image)
         self.image = ImagePreview(); self.image.setMinimumHeight(230)
         self.image.setAccessibleName('成稿最终图片，按住鼠标或空格对比处理前')
         self.image.setStyleSheet('background:#f4f6f4; border-radius:8px;')
@@ -131,8 +137,9 @@ class ReviewPreview(QWidget):
         enabled = bool(ui.detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked
         valid = 0 <= index < len(self.slots)
         self.edit_copy.setEnabled(enabled and ui.copy.future is None)
-        self.zoom.setEnabled(0 <= index < len(self.slots))
-        if not 0 <= index < len(self.slots):
+        self.zoom.setEnabled(valid)
+        self.open_directory.setEnabled(valid)
+        if not valid:
             self.provenance.clear()
             self.image.display(); self.counter.setText('暂无图片'); self.hint.setText('请先完成图片制作。'); return
         slot = self.slots[index]
@@ -206,6 +213,23 @@ class ReviewPreview(QWidget):
             copy.activate(track, key); ui.update_task_title(key, copy.current['title'])
             ui.refresh_review_states(); self.flow.refresh(); dialog.accept()
         save.clicked.connect(commit); dialog.exec()
+
+    def reveal_image(self):
+        index = self.gallery.currentRow()
+        if not 0 <= index < len(self.slots):
+            return
+        path = Path(self.slots[index]['path']).absolute()
+        if not path.parent.is_dir():
+            self.flow.message.setText('图片所在目录已不存在。')
+            return
+        if sys.platform == 'win32' and path.is_file():
+            try:
+                subprocess.Popen(f'explorer.exe /select,"{path}"')
+                return
+            except OSError:
+                pass
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
+            self.flow.message.setText('无法打开图片所在目录。')
 
     def enlarge(self):
         index = self.gallery.currentRow()

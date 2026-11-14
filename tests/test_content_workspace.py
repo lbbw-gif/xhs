@@ -143,6 +143,17 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         flow.refresh()
         assert preview.gallery.currentRow() == 1
         assert preview.image.current_path == expected_path
+        with monkeypatch.context() as reveal_patch:
+            from xhs_assistant import content_review_ui
+            opened = []
+            reveal_patch.setattr(content_review_ui.subprocess, 'Popen', opened.append)
+            reveal_patch.setattr(content_review_ui.QDesktopServices, 'openUrl',
+                                 lambda url: opened.append(url.toLocalFile()) or True)
+            preview.open_directory.click()
+            if content_review_ui.sys.platform == 'win32':
+                assert opened == [f'explorer.exe /select,"{expected_path}"']
+            else:
+                assert opened == [str(ui.active_slots()[1]['path'].parent)]
         def inspect_zoom(dialog):
             from PySide6.QtWidgets import QPushButton, QScrollArea
             toggle = next(b for b in dialog.findChildren(QPushButton) if b.text() == '查看处理前')
@@ -164,18 +175,28 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         account_folder = tmp_path/'手机测试'
         account_folder.mkdir()
         MobileDistribution(h.service).save_account('手机测试', str(account_folder))
+        MobileDistribution(h.service).save_account('备用手机')
         assert not list(account_folder.iterdir())
         from PySide6.QtCore import Qt
         def select_account(dialog):
             assert not dialog.confirm.isEnabled()
             dialog.accounts.item(0).setCheckState(Qt.Checked)
             assert dialog.confirm.isEnabled()
+            dialog.accounts.item(1).setCheckState(Qt.Checked)
+            assert dialog.accounts.item(0).checkState() == Qt.Unchecked
+            dialog.accounts.item(0).setCheckState(Qt.Checked)
+            assert dialog.accounts.item(1).checkState() == Qt.Unchecked
             assert w.grab().save(str(tmp_path/'mobile-distribution.png'))
             return QDialog.Accepted
         monkeypatch.setattr(MobileDistributionDialog, 'exec', select_account)
         flow.mobile_dispatch.click();settle(h)
         sent, = account_folder.iterdir()
         assert (sent/'发布文案.txt').is_file()
+        dialog = MobileDistributionDialog(ui, MobileDistribution(h.service), track, keys[0],
+                                          flow.live_motion.currentText(), '测试')
+        assert '上次分发：20' in dialog.accounts.item(0).text()
+        assert '上次分发：暂无记录' in dialog.accounts.item(1).text()
+        dialog.close()
         assert not flow.state['queued']
         flow.web_queue.click();settle(h)
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)

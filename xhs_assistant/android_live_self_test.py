@@ -120,6 +120,8 @@ def run(library):
         if delivered['state'] != 'written' or sorted(p.name for p in Path(delivered['path']).iterdir()) != [
                 '01_MP.jpg', '02_MP.jpg', '发布文案.txt']:
             raise ValueError('手机分发自检写入失败。' + delivered.get('error', ''))
+        if (Path(delivered['path']) / '发布文案.txt').read_text(encoding='utf-8-sig').splitlines()[-1] != '1':
+            raise ValueError('分发商品 ID 与绑定商品不一致。')
         if not all(sha(path) == sha(Path(delivered['path']) / path.name) for path in paths):
             raise ValueError('分发图片与已确认的 Live 文件不一致。')
         return {"output": str(output), "count": count, "receipt": service.saved_batch(),

@@ -1,6 +1,6 @@
 """Account settings and explicit selection for phone distribution."""
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
@@ -119,7 +119,7 @@ class MobileDistributionDialog(QDialog):
         caption.setObjectName('sectionHeading')
         caption.setWordWrap(True)
         layout.addWidget(caption)
-        layout.addWidget(QLabel('勾选账号后，写入实况 JPG 和发布文案。'))
+        layout.addWidget(QLabel('每次勾选一个账号目录，写入实况 JPG 和发布文案（含绑定商品 ID）。'))
         self.accounts = QListWidget()
         self.accounts.setAccessibleName('选择要分发的账号')
         self.accounts.itemChanged.connect(self.update_button)
@@ -142,8 +142,14 @@ class MobileDistributionDialog(QDialog):
         return [item.data(Qt.UserRole) for i in range(self.accounts.count())
                 if (item := self.accounts.item(i)).checkState() == Qt.Checked]
 
-    def update_button(self, *_):
-        self.confirm.setEnabled(bool(self.selected()))
+    def update_button(self, changed=None):
+        if changed is not None and changed.checkState() == Qt.Checked:
+            with QSignalBlocker(self.accounts):
+                for i in range(self.accounts.count()):
+                    item = self.accounts.item(i)
+                    if item is not changed:
+                        item.setCheckState(Qt.Unchecked)
+        self.confirm.setEnabled(len(self.selected()) == 1)
 
     def manage(self):
         MobileAccountsDialog(self, self.service).exec()
@@ -153,13 +159,17 @@ class MobileDistributionDialog(QDialog):
         chosen = self.selected()
         self.accounts.clear()
         records = self.service.account_status(*self.context)
+        history = self.service.last_dispatch(*self.context)
         for account in self.service.accounts():
             prior = records.get(account['id'], {})
             status = '待分发'
             if prior.get('folder') == account['folder']:
                 status = ('上次写入失败 · ' + prior.get('error', '') if prior['state'] == 'failed'
                           else '已写入同步目录')
-            item = QListWidgetItem(f'{account["name"]} · {status}\n{account["folder"]}')
+            timestamp = history.get(account['id'], {}).get(account['folder'], '')
+            time = QDateTime.fromString(timestamp, Qt.ISODateWithMs)
+            last = time.toLocalTime().toString('yyyy-MM-dd HH:mm:ss') if time.isValid() else '暂无记录'
+            item = QListWidgetItem(f'{account["name"]} · {status}\n上次分发：{last}\n{account["folder"]}')
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
