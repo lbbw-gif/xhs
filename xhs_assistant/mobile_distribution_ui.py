@@ -8,6 +8,9 @@ from PySide6.QtWidgets import (
 )
 
 
+from .mobile_distribution import LIVE_FORMATS, live_format
+
+
 def button(layout, text, callback):
     widget = QPushButton(text)
     widget.clicked.connect(callback)
@@ -30,6 +33,7 @@ class MobileAccountsWidget(QWidget):
         layout.addLayout(tools)
         button(tools, '添加账号', lambda: self.edit())
         button(tools, '修改所选账号', self.edit_selected)
+        button(tools, '设置 Live 格式', self.set_live_format)
         button(tools, '绑定小红书账号', self.bind_qianfan)
         button(tools, '打开账号目录', self.open_folder)
         button(tools, '移除账号', self.remove)
@@ -50,6 +54,7 @@ class MobileAccountsWidget(QWidget):
             item = QListWidgetItem(f'{account["name"]}\n{account["folder"]}')
             if account.get('platform_id'):
                 item.setText(item.text() + '\n小红书 ID ' + account['platform_id'])
+            item.setText(item.text() + "\nLive 格式：" + LIVE_FORMATS.get(live_format(account), "未识别"))
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             self.accounts.addItem(item)
@@ -83,6 +88,24 @@ class MobileAccountsWidget(QWidget):
             self.feedback.setText('账号目录已保存。' if account else '已创建账号目录。')
         except (OSError, ValueError) as exc:
             self.feedback.setText(str(exc))
+
+    def set_live_format(self):
+        account = self.selected()
+        if not account:
+            return
+        profiles = list(LIVE_FORMATS)
+        labels = list(LIVE_FORMATS.values())
+        current = live_format(account)
+        label, ok = QInputDialog.getItem(self, '设置 Live 格式', f"分发给「{account['name']}」时使用的格式",
+                                         labels, profiles.index(current) if current in LIVE_FORMATS else 0,
+                                         editable=False)
+        if ok:
+            try:
+                self.service.set_live_format(account['id'], profiles[labels.index(label)])
+                self.refresh(account['id'])
+                self.feedback.setText('Live 格式已保存，下次分发时生效。')
+            except (OSError, ValueError) as exc:
+                self.feedback.setText(str(exc))
 
     def bind_qianfan(self):
         account = self.selected()
@@ -185,7 +208,8 @@ class MobileDistributionDialog(QDialog):
             timestamp = history.get(account['id'], {}).get(account['folder'], '')
             time = QDateTime.fromString(timestamp, Qt.ISODateWithMs)
             last = time.toLocalTime().toString('yyyy-MM-dd HH:mm:ss') if time.isValid() else '暂无记录'
-            item = QListWidgetItem(f'{account["name"]} · {status}\n上次分发：{last}\n{account["folder"]}')
+            format_label = LIVE_FORMATS.get(live_format(account), '未识别')
+            item = QListWidgetItem(f'{account["name"]} · {format_label} · {status}\n上次分发：{last}\n{account["folder"]}')
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)

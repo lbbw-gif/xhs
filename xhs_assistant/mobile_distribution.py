@@ -8,6 +8,7 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from .android_motion import FORMATS, split_motion_photo, without_motion_index, write_motion_photo
 from .library import encode, now, sha
 from .note_android_live import NoteAndroidLive
 from .review import Review
@@ -15,6 +16,7 @@ from .topics import parse_topics
 
 
 ACCOUNTS = 'mobile_distribution_accounts'
+LIVE_FORMATS = {profile: FORMATS[profile] for profile in ('universal', 'huawei')}
 INVALID_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_FOLDER_NAMES = re.compile(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]', re.IGNORECASE)
 
@@ -35,6 +37,16 @@ def get_meta(c, key, default=None):
 
 def set_meta(c, key, value):
     c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)', (key, encode(value)))
+
+
+def live_format(account):
+    return account.get('live_format', 'universal')
+
+
+def package_version(version, profile):
+    if profile == 'universal':
+        return version
+    return sha256(encode([version, 'live-format-v1', profile]).encode('utf-8')).hexdigest()
 
 
 class MobileDistribution:
@@ -133,6 +145,21 @@ class MobileDistribution:
             set_meta(c, ACCOUNTS, accounts)
         self.db.submit(save).result()
 
+    def set_live_format(self, identity, profile):
+        if profile not in LIVE_FORMATS:
+            raise ValueError('请选择支持的 Live 格式。')
+
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            accounts = get_meta(c, ACCOUNTS, [])
+            account = next((item for item in accounts if item['id'] == identity), None)
+            if account is None:
+                raise ValueError('手机设置已变化，请重新打开。')
+            account['live_format'] = profile
+            set_meta(c, ACCOUNTS, accounts)
+
+        self.db.submit(save).result()
+
     def remove_account(self, identity):
         def remove(c):
             c.execute('BEGIN IMMEDIATE')
@@ -175,7 +202,10 @@ class MobileDistribution:
             current = self._confirmed(c, track, key, motion, verify=False)
             if not current:
                 return {}
-            return get_meta(c, 'mobile_dispatch:' + current[3], {})
+            records = {profile: get_meta(c, 'mobile_dispatch:' + package_version(current[3], profile), {})
+                       for profile in LIVE_FORMATS}
+            return {account['id']: record for account in get_meta(c, ACCOUNTS, [])
+                    if (record := records.get(live_format(account), {}).get(account['id']))}
         return self.db.submit(read).result()
 
     @staticmethod
@@ -210,17 +240,29 @@ class MobileDistribution:
             settings = {account['id']: account for account in get_meta(c, ACCOUNTS, [])}
             if any(settings.get(account['id']) != account for account in selected):
                 raise ValueError('账号或目录已变化，请重新选择账号。')
-            record_key = 'mobile_dispatch:' + version
+            account = selected[0]
+            profile = live_format(account)
+            if profile not in LIVE_FORMATS:
+                raise ValueError('手机设置中的 Live 格式无效。')
+            delivery_version = package_version(version, profile)
+            record_key = 'mobile_dispatch:' + delivery_version
             records = get_meta(c, record_key, {})
             results = []
             for account in selected:
                 result = dict(name=account['name'], folder=account['folder'], time=now())
+                cached = records.get(account['id'], {})
+                cached_hashes = cached.get('media_hashes') if cached.get('folder') == account['folder'] else None
                 try:
                     folder = self._folder(account['folder'])
                     # Recheck canonical paths in case an account folder was replaced by a junction.
                     if folder != Path(account['folder']):
                         raise ValueError('账号目录的实际位置已变化，请重新绑定。')
-                    target, reused = self._write_note(folder, key, snapshot['copy'], files, hashes, version, product_id)
+                    args = (folder, key, snapshot['copy'], files, hashes, delivery_version, product_id)
+                    if profile == 'huawei':
+                        target, reused = self._write_note(*args, huawei=True, cached_hashes=cached_hashes)
+                        result['media_hashes'] = {name: sha(target / name) for name in hashes}
+                    else:
+                        target, reused = self._write_note(*args)
                     result.update(state='existing' if reused else 'written', path=str(target))
                     times = history.setdefault(account['id'], {})
                     if not reused:
@@ -233,6 +275,8 @@ class MobileDistribution:
                                    result['time'], encode(snapshot)))
                 except (OSError, ValueError) as exc:
                     result.update(state='failed', error=str(exc))
+                    if profile == 'huawei' and cached_hashes:
+                        result['media_hashes'] = cached_hashes
                 records[account['id']] = result
                 results.append(result)
             set_meta(c, record_key, records)
@@ -243,22 +287,24 @@ class MobileDistribution:
             return self.db.submit(deliver).result()
 
     @staticmethod
-    def _write_note(folder, key, copy, files, hashes, version, product_id):
+    def _write_note(folder, key, copy, files, hashes, version, product_id, *, huawei=False, cached_hashes=None):
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', copy['title']).strip(' .')[:36] or '笔记'
         target = folder / f'{title}_{key[:8]}_{version[:12]}'
         topics = ' '.join('#' + topic for topic in parse_topics(copy['topics']))
         text = '\n\n'.join(part for part in (copy['title'], copy['body'], topics, product_id) if part) + '\n'
         content = text.encode('utf-8-sig')
-        expected = {**hashes, '发布文案.txt': sha256(content).hexdigest()}
+        text_hash = sha256(content).hexdigest()
 
-        def complete(directory):
+        def complete(directory, media_hashes):
+            expected = {**media_hashes, '发布文案.txt': text_hash}
             return {file.name for file in directory.iterdir()} == set(expected) and all(
                 (directory / name).is_file() and sha(directory / name) == digest
                 for name, digest in expected.items()
             )
 
-        if target.exists():
-            if target.is_dir() and complete(target):
+        known_hashes = cached_hashes if huawei else hashes
+        if target.exists() and known_hashes:
+            if target.is_dir() and complete(target, known_hashes):
                 return target, True
             raise ValueError(f'已有同名目录但内容不完整或已修改，请检查：{target}')
         # Stage beside the account folder on the same disk, outside its sync tree.
@@ -266,9 +312,19 @@ class MobileDistribution:
             staged = Path(work) / target.name
             staged.mkdir()
             for file in files:
-                copyfile(file, staged / file.name)
+                if huawei:
+                    cover, video = split_motion_photo(file.read_bytes())
+                    write_motion_photo(staged, file.stem.removesuffix('_MP'), 'huawei',
+                                       without_motion_index(cover), video, 0, None)
+                else:
+                    copyfile(file, staged / file.name)
             (staged / '发布文案.txt').write_bytes(content)
-            if not complete(staged):
+            media_hashes = {name: sha(staged / name) for name in hashes} if huawei else hashes
+            if not complete(staged, media_hashes):
                 raise ValueError('写入校验失败，请重试。')
+            if target.exists():
+                if target.is_dir() and complete(target, media_hashes):
+                    return target, True
+                raise ValueError(f'已有同名目录但内容不完整或已修改，请检查：{target}')
             staged.rename(target)
         return target, False

@@ -140,3 +140,56 @@ def test_reuses_legacy_live_files_without_writing_to_legacy_directory(scene):
     review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'])
     assert not live.output.exists()
     assert MobileDistribution(library).ready(track, key, '缓慢放大')
+
+
+def test_huawei_distribution_repacks_once_and_preserves_motion(scene, monkeypatch):
+    from test_production_ui import APP
+    from PySide6.QtWidgets import QInputDialog, QPushButton
+    from xhs_assistant.android_motion import split_motion_photo, without_motion_index
+    from xhs_assistant.mobile_distribution_ui import MobileAccountsWidget
+
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    output = live_ready(library, track, key)
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'])
+    context = (track, key, '缓慢放大')
+    distribution = MobileDistribution(library)
+    phone = distribution.save_account('华为')
+    universal, = distribution.distribute(*context, [phone])
+    original = (output / '01_MP.jpg').read_bytes()
+    assert (Path(universal['path']) / '01_MP.jpg').read_bytes() == original
+
+    panel = MobileAccountsWidget(None, distribution)
+    monkeypatch.setattr(QInputDialog, 'getItem', lambda *a, **kw: ('华为（鸿蒙）／荣耀', True))
+    next(button for button in panel.findChildren(QPushButton) if button.text() == '设置 Live 格式').click()
+    huawei = panel.selected()
+    panel.close()
+    assert huawei['live_format'] == 'huawei'
+    assert not distribution.account_status(*context)
+    with pytest.raises(ValueError, match='设置|已变化'):
+        distribution.distribute(*context, [phone])
+
+    result, = distribution.distribute(*context, [huawei])
+    assert result['state'] == 'written' and result['path'] != universal['path']
+    path = Path(result['path'])
+    sent = (path / '01_MP.jpg').read_bytes()
+    cover, video = split_motion_photo(original)
+    assert sent[:-60] == without_motion_index(cover) + video
+    assert b'GCamera:MotionPhoto=' not in sent
+    assert sent[-20:].strip() == f'LIVE_{len(video) + 20}'.encode()
+    assert (output / '01_MP.jpg').read_bytes() == original
+    assert (path / '发布文案.txt').read_bytes() == (Path(universal['path']) / '发布文案.txt').read_bytes()
+
+    def unexpected_repack(*args, **kwargs):
+        pytest.fail('An intact package should be reused without repacking')
+
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.write_motion_photo', unexpected_repack)
+    repeated, = distribution.distribute(*context, [huawei])
+    assert repeated['state'] == 'existing' and repeated['path'] == result['path']
+    assert distribution.last_dispatch(*context)[huawei['id']][huawei['folder']] == result['time']
+    (path / '01_MP.jpg').write_bytes(b'changed')
+    failed, = distribution.distribute(*context, [huawei])
+    assert failed['state'] == 'failed'
+    assert (path / '01_MP.jpg').read_bytes() == b'changed'

@@ -1,14 +1,13 @@
 """Preview the actual still and embedded video from a Motion Photo."""
 
 from pathlib import Path
-from xml.etree import ElementTree
 
 from PySide6.QtCore import QSize, QSignalBlocker, QTemporaryDir, Qt, QUrl
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout
 
-from .android_motion import CONTAINER, ITEM, _xmp_segment
+from .android_motion import split_motion_photo
 from .library_ui import Gallery
 from .production_ui import ImagePreview
 
@@ -97,21 +96,13 @@ class LivePreview(QFrame):
             return
         path = Path(self.gallery.currentItem().data(Qt.UserRole))
         try:
-            data = path.read_bytes()
-            segment = _xmp_segment(data)
-            if segment is None:
-                raise ValueError('成品缺少实况 XMP。')
-            packet = ElementTree.fromstring(segment[2])
-            length = next((int(node.get(ITEM + 'Length', '0')) for node in packet.iter(CONTAINER + 'Item')
-                           if node.get(ITEM + 'Semantic') == 'MotionPhoto'), 0)
-            if not 0 < length < len(data) or data[-length + 4: -length + 8] != b'ftyp':
-                raise ValueError('成品中的视频索引无效。')
+            _, video = split_motion_photo(path.read_bytes())
             self.clip = QTemporaryDir()
             if not self.clip.isValid():
                 raise OSError('无法创建播放缓存。')
             movie = Path(self.clip.path()) / 'preview.mp4'
-            movie.write_bytes(data[-length:])
-        except (OSError, ValueError, ElementTree.ParseError) as exc:
+            movie.write_bytes(video)
+        except (OSError, ValueError) as exc:
             self.show_error(str(exc))
             return
         self.error.hide()

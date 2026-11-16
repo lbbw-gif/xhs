@@ -54,12 +54,43 @@ def _xmp_segment(jpeg):
     return None
 
 
+def split_motion_photo(data):
+    """Read the still and MP4 from the standard container used for confirmed notes."""
+    segment = _xmp_segment(data)
+    if segment is None:
+        raise ValueError("成品缺少实况 XMP。")
+    try:
+        packet = ET.fromstring(segment[2])
+        length = next((int(item.get(ITEM + 'Length', '0')) for item in packet.iter(CONTAINER + 'Item')
+                       if item.get(ITEM + 'Semantic') == 'MotionPhoto'), 0)
+    except (ET.ParseError, ValueError) as exc:
+        raise ValueError("成品中的视频索引无效。") from exc
+    if not 8 <= length < len(data):
+        raise ValueError("成品中的视频索引无效。")
+    cover, video = data[:-length], data[-length:]
+    if not cover.endswith(b'\xff\xd9') or video[4:8] != b'ftyp':
+        raise ValueError("成品中的视频索引无效。")
+    return cover, video
+
+
 def _app1(jpeg, payload):
     if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
         raise ValueError("静态封面不是完整的 JPEG")
     if len(payload) > 65533:
         raise ValueError("封面 XMP 超出 JPEG 元数据段大小")
     return jpeg[:2] + b"\xff\xe1" + pack(">H", len(payload) + 2) + payload + jpeg[2:]
+
+
+def without_motion_index(cover):
+    """Remove the Google video index before appending a vendor-specific trailer."""
+    start, end, raw = _xmp_segment(cover)
+    packet = ET.fromstring(raw)
+    rdf = packet.find(f".//{RDF}RDF")
+    for description in list(rdf):
+        if f"{CAMERA}MotionPhoto" in description.attrib:
+            rdf.remove(description)
+    jpeg = cover[:start] + cover[end:]
+    return _app1(jpeg, XMP_HEADER + ET.tostring(packet, encoding='utf-8')) if len(rdf) else jpeg
 
 
 def _with_xmp(jpeg, profile, length, timestamp, padding=0, video_length=None):
