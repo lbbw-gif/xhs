@@ -36,6 +36,7 @@ class QianfanWidget(QWidget):
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         layout.addWidget(self.table, 1)
         self.job = None
+        self.auto_retry_after = None
         self.timer = QTimer(self, interval=5000)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
@@ -45,7 +46,7 @@ class QianfanWidget(QWidget):
 
     def configure(self):
         settings = self.settings()
-        if settings.get('enabled'):
+        if settings.get('enabled') and edge.valid_binding(settings.get('binding')):
             settings['enabled'] = False
             self.host.service.db.set('qianfan_edge', json.dumps(settings))
             self.cancel()
@@ -56,6 +57,7 @@ class QianfanWidget(QWidget):
             ('profile', '个人配置目录名（从 edge://version 的配置文件路径末尾获取）', 'Default'),
             ('store', '千帆店铺显示名称', 'Sylux.寻光的店'),
             ('extension', '已加载 edge-qianfan 目录后显示的扩展 ID', ''),
+            ('binding', '从指定 Edge 用户目录的千帆扩展「选项」页复制绑定码', ''),
         ]
         for name, label, default in fields:
             value, ok = QInputDialog.getText(self, '千帆 Edge 设置', label, text=settings.get(name, default))
@@ -66,6 +68,9 @@ class QianfanWidget(QWidget):
         if not Path(settings['edge']).is_file() or Path(settings['edge']).name.lower() != 'msedge.exe' or not settings['profile']:
             self.status.setText('Edge 路径或配置目录名无效。')
             return
+        if not edge.valid_binding(settings['binding']):
+            self.status.setText('绑定码无效，请打开指定 Edge 用户目录的扩展选项重新复制。')
+            return
         try:
             edge.register(settings['extension'])
         except (OSError, ValueError) as exc:
@@ -74,7 +79,7 @@ class QianfanWidget(QWidget):
         settings['enabled'] = True
         settings['accepted'] = True
         self.host.service.db.set('qianfan_edge', json.dumps(settings))
-        self.status.setText('昨日自动采集已启用。验证通过的记录将写入本地台账，历史日期可预览。')
+        self.status.setText('昨日自动采集已启用。北京时间 12:00 起检查，核验未通过时隔 30 分钟再试。')
 
     def backfill(self):
         value, ok = QInputDialog.getText(self, '补采指定日期', '统计日期（YYYY-MM-DD）',
@@ -125,8 +130,14 @@ class QianfanWidget(QWidget):
                     else:
                         self.status.setText(result.get('reason') or '采集范围未通过核验。')
                 else:
-                    self.status.setText(result.get('reason') or f"预览 · {len(result.get('entries', []))} 篇")
-                    self.show_preview(result.get('entries', []))
+                    entries = result.get('entries', [])
+                    reason = result.get('reason')
+                    if entries:
+                        self.show_preview(entries)
+                        self.status.setText(reason or f"预览 · {len(entries)} 篇")
+                    else:
+                        message = reason or '本次预览没有返回笔记。'
+                        self.status.setText(f"{job['target']} · {message} 本地台账仍显示在下方。")
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.status.setText(str(exc))
             finally:
@@ -135,8 +146,16 @@ class QianfanWidget(QWidget):
             return
         settings = self.settings()
         if settings.get('accepted') and settings.get('enabled'):
-            target = self.host.service.db.submit(lambda c: edge.due(c, datetime.now(BEIJING))).result()
+            if not edge.valid_binding(settings.get('binding')):
+                self.status.setText('千帆自动采集等待重新配置 Edge 用户目录绑定码。')
+                return
+            moment = datetime.now(BEIJING)
+            if self.auto_retry_after and moment < self.auto_retry_after:
+                return
+            target = self.host.service.db.submit(lambda c: edge.due(c, moment)).result()
             if target:
+                # A launch or result-processing error may leave no database run.
+                self.auto_retry_after = moment + edge.RETRY_INTERVAL
                 self.start(target)
 
     def show_preview(self, entries):

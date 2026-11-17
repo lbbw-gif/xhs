@@ -24,6 +24,7 @@ live_datas = [
     (str(root / 'build/ffmpeg-9.0.2/media-tools'), 'media-tools'),
     (str(root / 'build/exiftool-13.63/package/bin'), 'exiftool'),
     (str(root / 'scripts/xiaomi_17_pro_camera_presets.json'), 'presets'),
+    (str(root / 'scripts/honor_rea_an00_camera_presets.json'), 'presets'),
 ]
 a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage') + runtime_datas + live_datas + [('edge-qianfan', 'edge-qianfan')], hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
              hookspath=[], hooksconfig={}, runtime_hooks=[],

@@ -59,7 +59,8 @@ class MaterialSampling:
             sources[f] = ref['id'] if ref else None
             if ref and not allowed(ref,f):
                 values[f]='';sources[f]=None
-                hints.append(('标题' if f=='title' else '正文')+'已移出随机池，本次留空；采用后请补充或单独随机。')
+                status='已移出随机池' if ref[f].strip() else '来源为空'
+                hints.append(('标题' if f=='title' else '正文')+status+'，本次留空；采用后请补充或单独随机。')
         if 'topics' in fields:
             service = Topics(self.library)
             pool = [t for t in service.list(track) if t['enabled'] and (t['manual'] or t['source_count'])]

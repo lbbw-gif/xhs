@@ -9,6 +9,50 @@ from xhs_assistant.storage import Runtime
 from content_fixtures import live_ready, reviewed
 
 
+def test_confirm_delete_source_from_current_copy(tmp_path):
+    from test_production_ui import APP, seed, settle
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMessageBox
+    from xhs_assistant.app import MainWindow
+
+    w=MainWindow(Runtime(tmp_path/'data'))
+    host=w.library
+    ui=host.production
+    try:
+        track,_,product,_=seed(host,tmp_path)
+        key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
+        ui.reload(key);settle(host)
+        host.navigate('任务编排')
+        w.show()
+        APP.processEvents()
+        command=ui.content_flow.panel.source_actions['title']
+        assert command.isEnabled()
+        original=ui.copy.current['title']
+        source=ui.copy.state['sources']['title']
+
+        def choose(caption):
+            dialog=APP.activeModalWidget()
+            assert isinstance(dialog,QMessageBox)
+            next(b for b in dialog.buttons() if b.text()==caption).click()
+
+        QTimer.singleShot(0,lambda:choose('取消'))
+        command.trigger()
+        assert ui.copy.editors['title'].toPlainText()==original
+        QTimer.singleShot(0,lambda:choose('永久删除并清空'))
+        command.trigger()
+        settle(host)
+        assert ui.copy.editors['title'].toPlainText()==''
+        assert not command.isEnabled()
+        assert host.service.note_versions(source['note_id'])[0]['title']==''
+        from xhs_assistant.material_sampling import MaterialSampling
+        sampling=MaterialSampling(ui.service)
+        preview=sampling.candidate(track,key,'same')
+        assert preview['sources']['title'] is None and preview['values']['body']
+        sampling.adopt(track,key,preview)
+    finally:
+        w.close()
+
+
 def test_confirmation_revisions_restart_backup_and_delete(scene, tmp_path):
     runtime, lib, production, processing, track, key, settings = scene
     progress = ContentProgress(lib)
@@ -192,8 +236,7 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         flow.mobile_dispatch.click();settle(h)
         sent, = account_folder.iterdir()
         assert (sent/'发布文案.txt').is_file()
-        dialog = MobileDistributionDialog(ui, MobileDistribution(h.service), track, keys[0],
-                                          flow.live_motion.currentText(), '测试')
+        dialog = MobileDistributionDialog(ui, MobileDistribution(h.service), '测试')
         assert '上次分发：20' in dialog.accounts.item(0).text()
         assert '上次分发：暂无记录' in dialog.accounts.item(1).text()
         dialog.close()

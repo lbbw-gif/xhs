@@ -1,10 +1,12 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 
 import pytest
 
 from test_image_processing import scene, submit, success_runner
+from xhs_assistant import qianfan
 from xhs_assistant.review import Review
 from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.library import Library
@@ -74,13 +76,16 @@ def test_requires_successful_adoption_and_complete_copy(scene):
     with pytest.raises(ValueError): review.approve(track, key, review.preview(track, key)['snapshot'])
 
 
-def test_concurrent_repeated_approval_is_idempotent_and_counts_are_distinct(scene):
+def test_concurrent_repeated_approval_is_idempotent_and_counts_are_distinct(scene, monkeypatch):
     review, track, key = ready(scene); _, lib, p, *_ = scene
     snapshot = review.preview(track, key)['snapshot']
     with ThreadPoolExecutor(2) as pool:
         ids = list(pool.map(lambda _: review.approve(track, key, snapshot), range(2)))
     assert ids[0] == ids[1] and len(review.history(track, key)) == 1
-    product = snapshot['product']['id']; p.save_baseline(track, product, 0, '2026-09-23')
+    product = snapshot['product']['id']
+    assert p.statistics(track, product, 5)['published'] is None
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date(2026, 11, 13))
+    qianfan.Qianfan(lib).ingest('2026-11-13', '2026-11-13', [], verified=True)
     stats = p.statistics(track, product, 5)
     assert (stats['published'], stats['making'], stats['pending'], stats['available'], stats['suggested']) == (0, 0, 0, 1, 4)
 

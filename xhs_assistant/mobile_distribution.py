@@ -1,5 +1,6 @@
 """Distribute an explicitly confirmed note to selected local sync folders."""
 
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 from .android_motion import FORMATS, split_motion_photo, without_motion_index, write_motion_photo
 from .library import encode, now, sha
-from .note_android_live import NoteAndroidLive
+from .note_android_live import NoteAndroidLive, batch_profile
 from .review import Review
 from .topics import parse_topics
 
@@ -58,6 +59,12 @@ def distribution_versions(review, batch, product_id):
     return versions
 
 
+def dispatch_records(c, versions):
+    for version in versions:
+        for profile in LIVE_FORMATS:
+            yield get_meta(c, 'mobile_dispatch:' + package_version(version, profile), {})
+
+
 def dispatched_drafts(c, track):
     """Read successful local deliveries, including packages predating per-note history."""
     sent = {key for (key,) in c.execute("""
@@ -78,8 +85,8 @@ def dispatched_drafts(c, track):
         product_id = (snapshot['product'].get('external_id') or '').strip()
         if snapshot.get('publication_mode') == 'manual_no_product':
             product_id = ''
-        for version in distribution_versions(review, json.loads(batch), product_id):
-            records = get_meta(c, 'mobile_dispatch:' + version, {})
+        versions = distribution_versions(review, json.loads(batch), product_id)
+        for records in dispatch_records(c, versions):
             if any(r.get('state') in ('written', 'existing') for r in records.values()):
                 sent.add(key)
                 break
@@ -224,7 +231,7 @@ class MobileDistribution:
         if snapshot.get('publication_mode') == 'manual_no_product':
             product_id = ''
         versions = distribution_versions(review, batch, product_id)
-        return snapshot, files, batch['files'], versions[-1], product_id, versions
+        return snapshot, files, batch['files'], versions[-1], product_id, versions, batch_profile(batch)
 
     def ready(self, track, key, motion):
         return self.db.submit(lambda c: bool(self._confirmed(c, track, key, motion, verify=False))).result()
@@ -243,8 +250,7 @@ class MobileDistribution:
     @staticmethod
     def _last_dispatch(c, key, current):
         history = get_meta(c, 'mobile_last_dispatch:' + key, {})
-        for version in reversed(current[5]):
-            records = get_meta(c, 'mobile_dispatch:' + version, {})
+        for records in dispatch_records(c, reversed(current[5])):
             for identity, record in records.items():
                 if record['state'] not in ('written', 'existing') or not record.get('time'):
                     continue
@@ -258,6 +264,33 @@ class MobileDistribution:
             return self._last_dispatch(c, key, current) if current else {}
         return self.db.submit(read).result()
 
+    def latest_account_dispatches(self):
+        """Latest successful dispatch for each phone account across the library."""
+        def read(c):
+            latest = {}
+
+            def include(identity, timestamp):
+                try:
+                    time = datetime.fromisoformat(timestamp)
+                except (TypeError, ValueError):
+                    return
+                if time.tzinfo is None:
+                    time = time.replace(tzinfo=timezone.utc)
+                if identity not in latest or time > latest[identity]:
+                    latest[identity] = time
+
+            for (value,) in c.execute("SELECT value FROM app_meta WHERE key GLOB 'mobile_last_dispatch:*'"):
+                for identity, folders in json.loads(value).items():
+                    for timestamp in folders.values():
+                        include(identity, timestamp)
+            # Older versions did not always save a per-note history entry.
+            for (value,) in c.execute("SELECT value FROM app_meta WHERE key GLOB 'mobile_dispatch:*'"):
+                for identity, record in json.loads(value).items():
+                    if record.get('state') == 'written':
+                        include(identity, record.get('time'))
+            return latest
+        return self.db.submit(read).result()
+
     def distribute(self, track, key, motion, selected):
         if len(selected) != 1:
             raise ValueError('每次分发请选择一个账号目录。')
@@ -267,7 +300,7 @@ class MobileDistribution:
             current = self._confirmed(c, track, key, motion, verify=True)
             if not current:
                 raise ValueError('当前成稿或实况已变化，请核对后重新确认成稿。')
-            snapshot, files, hashes, version, product_id, _ = current
+            snapshot, files, hashes, version, product_id, _, assigned = current
             history = self._last_dispatch(c, key, current)
             settings = {account['id']: account for account in get_meta(c, ACCOUNTS, [])}
             if any(settings.get(account['id']) != account for account in selected):
@@ -276,6 +309,8 @@ class MobileDistribution:
             profile = live_format(account)
             if profile not in LIVE_FORMATS:
                 raise ValueError('手机设置中的 Live 格式无效。')
+            if assigned and profile != assigned:
+                raise ValueError(f'当前笔记使用{LIVE_FORMATS[assigned]}，请选择相同 Live 格式的账号。')
             delivery_version = package_version(version, profile)
             record_key = 'mobile_dispatch:' + delivery_version
             records = get_meta(c, record_key, {})
@@ -290,7 +325,7 @@ class MobileDistribution:
                     if folder != Path(account['folder']):
                         raise ValueError('账号目录的实际位置已变化，请重新绑定。')
                     args = (folder, key, snapshot['copy'], files, hashes, delivery_version, product_id)
-                    if profile == 'huawei':
+                    if profile == 'huawei' and not assigned:
                         target, reused = self._write_note(*args, huawei=True, cached_hashes=cached_hashes)
                         result['media_hashes'] = {name: sha(target / name) for name in hashes}
                     else:
@@ -300,7 +335,9 @@ class MobileDistribution:
                     if not reused:
                         times[account['folder']] = result['time']
                     else:
-                        times.setdefault(account['folder'], result['time'])
+                        if cached.get('folder') == account['folder'] and cached.get('state') in ('written', 'existing'):
+                            result['time'] = cached.get('time') or result['time']
+                        result['time'] = times.setdefault(account['folder'], result['time'])
                     if account.get('platform_id') and product_id and not reused:
                         c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
                                   (key, version, account['platform_id'], product_id, snapshot['copy']['title'],

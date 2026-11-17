@@ -7,6 +7,8 @@ import re
 import struct
 import subprocess
 import sys
+from threading import Event, Thread
+from time import time as epoch
 from uuid import uuid4
 
 from .qianfan import BEIJING
@@ -14,10 +16,85 @@ from .storage import write_json
 
 HOST = 'com.xhs_assistant.qianfan'
 URL = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods'
+RETRY_INTERVAL = timedelta(minutes=30)
+# Old, still-connected Native Messaging hosts only read job.json.
+JOB_FILE = 'bound-job.json'
 
 
 def mailbox():
     return Path(os.environ['LOCALAPPDATA']) / 'XhsAssistant' / 'Qianfan'
+
+
+def valid_binding(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value) is not None
+
+
+def listener_active(root, extension, binding):
+    for marker in root.glob(f'{extension}.{binding}.*.listener'):
+        try:
+            if epoch() - marker.stat().st_mtime < 4:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def pending(root, extension, binding):
+    if not valid_binding(binding):
+        return {}
+    try:
+        job = json.loads((root / JOB_FILE).read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    if (job['extension'] == extension and job.get('binding') == binding
+            and datetime.now(BEIJING) < datetime.fromisoformat(job['expires'])
+            and not (root / (job['id'] + '.json')).exists()):
+        return job
+    return {}
+
+
+def request(root, extension, binding, message):
+    job = pending(root, extension, binding)
+    if not job:
+        return {}
+    if message.get('method') == 'next':
+        return {key: value for key, value in job.items() if key not in ('binding', 'extension')}
+    if message.get('method') == 'result' and message.get('id') == job['id']:
+        write_json(root / (job['id'] + '.json'), message['result'])
+        return {'accepted': True}
+    return {}
+
+
+def send(output, response):
+    payload = json.dumps(response, ensure_ascii=False).encode()
+    output.write(struct.pack('<I', len(payload)) + payload)
+    output.flush()
+
+
+def subscribe(root, extension, binding, source_fd, output):
+    stopped = Event()
+
+    def wait_for_disconnect():
+        try:
+            os.read(source_fd, 1)
+        except OSError:
+            pass
+        finally:
+            stopped.set()
+
+    Thread(target=wait_for_disconnect, daemon=True).start()
+    marker = root / f'{extension}.{binding}.{uuid4().hex}.listener'
+    last_job = None
+    try:
+        while not stopped.is_set():
+            marker.touch()
+            job = pending(root, extension, binding)
+            if job and job['id'] != last_job:
+                send(output, {'id': job['id']})
+                last_job = job['id']
+            stopped.wait(0.5)
+    finally:
+        marker.unlink(missing_ok=True)
 
 
 def register(extension):
@@ -55,55 +132,65 @@ def host():
         return 1
     message = json.loads(stream.read(size))
     root = mailbox()
-    response = {}
-    job_file = root / 'job.json'
-    if job_file.exists():
-        job = json.loads(job_file.read_text(encoding='utf-8'))
-        result_path = root / (job['id'] + '.json')
-        if datetime.now(BEIJING) < datetime.fromisoformat(job['expires']) and not result_path.exists():
-            if message.get('method') == 'next' and message.get('extension') == job['extension']:
-                response = job
-            elif message.get('method') == 'result' and message.get('id') == job['id']:
-                write_json(result_path, message['result'])
-                response = {'accepted': True}
-    payload = json.dumps(response, ensure_ascii=False).encode()
-    output.write(struct.pack('<I', len(payload)) + payload)
-    output.flush()
+    extension = message.get('extension')
+    binding = message.get('binding')
+    if (not isinstance(extension, str) or not re.fullmatch('[a-p]{32}', extension)
+            or sys.argv[1:2] != [f'chrome-extension://{extension}/'] or not valid_binding(binding)):
+        send(output, {})
+        return 0
+    if message.get('method') == 'subscribe':
+        subscribe(root, extension, binding, stream.fileno(), output)
+        return 0
+    send(output, request(root, extension, binding, message))
     return 0
 
 
 def due(c, moment):
+    moment = moment.astimezone(BEIJING)
+    refresh = datetime.combine(moment.date(), time(12), tzinfo=BEIJING)
+    if moment < refresh:
+        return None
+
     yesterday = moment.date() - timedelta(days=1)
-    today = moment.date().isoformat()
-    runs = c.execute('SELECT target,collected,state FROM qianfan_runs ORDER BY id DESC').fetchall()
-    attempts = [(target, datetime.fromisoformat(stamp).astimezone(BEIJING), state)
-                for target, stamp, state in runs]
-    for cutoff in (time(17), time(14), time(12,15), time(0)):
-        if moment.time() >= cutoff:
-            last = [(stamp, state) for target, stamp, state in attempts if target == yesterday.isoformat()]
-            if last and last[0][1] == 'complete' and last[0][0].date().isoformat() == today and last[0][0].time() >= time(12,15):
-                break
-            if not any(stamp.date() == moment.date() and stamp.time() >= cutoff for stamp, _ in last):
-                return yesterday
-            break
-    return None
+    runs = c.execute('SELECT collected, state FROM qianfan_runs WHERE target=?', (yesterday.isoformat(),))
+    attempts = [(datetime.fromisoformat(stamp), state) for stamp, state in runs]
+    if any(stamp >= refresh and state == 'complete' for stamp, state in attempts):
+        return None
+    latest = max((stamp for stamp, _ in attempts), default=refresh - RETRY_INTERVAL)
+    if latest >= refresh and moment - latest < RETRY_INTERVAL:
+        return None
+    return yesterday
 
 
 def enqueue(target, settings):
     root = mailbox()
     root.mkdir(parents=True, exist_ok=True)
+    extension = settings['extension']
+    binding = settings.get('binding')
+    if not valid_binding(binding):
+        raise ValueError('请在指定 Edge 用户目录的千帆扩展选项中复制绑定码，并重新配置采集。')
+    if not re.fullmatch('[a-p]{32}', extension):
+        raise ValueError('请输入 Edge 扩展管理页显示的扩展 ID。')
     moment = datetime.now(BEIJING)
-    current = root / 'job.json'
+    current = root / JOB_FILE
     if current.exists():
         existing = json.loads(current.read_text(encoding='utf-8'))
         if moment < datetime.fromisoformat(existing['expires']):
             raise ValueError('已有千帆采集正在进行。')
+    if getattr(sys, 'frozen', False):
+        try:
+            registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            registered = {}
+        if registered.get('path') != sys.executable or registered.get('allowed_origins') != [f'chrome-extension://{extension}/']:
+            register(extension)
     job = dict(id=uuid4().hex, target=target.isoformat(), store=settings['store'],
-               extension=settings['extension'], history=target < moment.date() - timedelta(days=1),
+               extension=extension, binding=binding, history=target < moment.date() - timedelta(days=1),
                expires=(moment + timedelta(minutes=3)).isoformat())
     write_json(current, job)
     try:
-        subprocess.Popen([settings['edge'], '--profile-directory=' + settings['profile']], shell=False)
+        if not listener_active(root, extension, binding):
+            subprocess.Popen([settings['edge'], '--profile-directory=' + settings['profile']], shell=False)
     except OSError:
         release(job)
         raise
@@ -111,6 +198,6 @@ def enqueue(target, settings):
 
 
 def release(job):
-    path = mailbox() / 'job.json'
+    path = mailbox() / JOB_FILE
     if path.exists() and json.loads(path.read_text(encoding='utf-8'))['id'] == job['id']:
         path.unlink()

@@ -1,5 +1,7 @@
 """Generate a verified, separately synchronized Motion Photo batch for a note."""
 
+from collections import Counter
+from hashlib import sha256
 import json
 from pathlib import Path
 from shutil import rmtree
@@ -7,7 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 
-from .android_motion import BatchOptions, _ffmpeg, _prepare_clip, write_motion_photo
+from .android_motion import BatchOptions, _ffmpeg, _prepare_clip, split_motion_photo, write_motion_photo
 from .android_photo_metadata import PRESET_TAGS, _read, load_camera_presets, prepare_metadata
 from .content_audits import media, require
 from .library import sha
@@ -17,6 +19,17 @@ from .storage import program_dir, write_json
 DEFAULT_MOTION = "缓慢放大"
 PHOTO_TAGS = tuple(f"-EXIF:{tag}" for tag in (*PRESET_TAGS, "ImageUniqueID")) + ("-XMP-xmp:ModifyDate",)
 _generation = Lock()
+LIVE_PROFILES = ("universal", "huawei")
+HARDWARE_TAGS = PRESET_TAGS[:6]
+
+
+def assigned_profile(key):
+    return LIVE_PROFILES[sha256(key.encode("ascii")).digest()[0] % len(LIVE_PROFILES)]
+
+
+def batch_profile(batch):
+    signature = batch.get("signature")
+    return signature.get("profile") if isinstance(signature, dict) else None
 
 
 def tool_paths():
@@ -62,6 +75,8 @@ class NoteAndroidLive:
         saved = self.saved_batch()
         signature = saved.get("signature")
         if not versions or not isinstance(signature, dict) or signature.get("format") != 1:
+            return ()
+        if batch_profile(saved) not in (None, *LIVE_PROFILES):
             return ()
         if signature.get("motion") not in MOTIONS or (motion and signature["motion"] != motion):
             return ()
@@ -134,11 +149,14 @@ class NoteAndroidLive:
         self.work.mkdir(parents=True, exist_ok=True)
         self._restore_interrupted_swap()
         ffmpeg, exiftool, presets_path = tool_paths()
+        profile = assigned_profile(self.key)
+        if profile == "huawei":
+            presets_path = presets_path.with_name("honor_rea_an00_camera_presets.json")
         if not presets_path.is_file():
             raise ValueError("拍摄预设缺失，请检查程序目录。")
         names = [f"{i:02d}_MP.jpg" for i in range(1, len(snapshot) + 1)]
         signature = dict(
-            format=1, motion=motion, presets=sha(presets_path),
+            format=1, profile=profile, motion=motion, presets=sha(presets_path),
             images=[[row["id"], row["adopted_version_id"], row["sha256"]] for row in snapshot],
         )
         previous_output = self.existing_output()
@@ -147,8 +165,12 @@ class NoteAndroidLive:
             raise ValueError("FFmpeg 或 ExifTool 缺失，请检查程序目录。")
         presets = load_camera_presets(presets_path)
         if len(presets) != 20:
-            raise ValueError("Xiaomi 17 Pro 拍摄预设须包含 20 组。")
-        options = BatchOptions("image", DURATION, motion, ("universal",), camera_presets=presets)
+            raise ValueError("对应机型的拍摄预设须包含 20 组。")
+        # The most frequent sampled lens configuration represents this device.
+        configurations = Counter(tuple(row[tag] for tag in HARDWARE_TAGS) for row in presets)
+        hardware = dict(zip(HARDWARE_TAGS, configurations.most_common(1)[0][0]))
+        presets = tuple({**row, **hardware} for row in presets)
+        options = BatchOptions("image", DURATION, motion, (profile,), camera_presets=presets)
         with TemporaryDirectory(prefix="batch-", dir=self.work) as temp:
             staged = Path(temp) / "output"
             if not reused:
@@ -190,15 +212,14 @@ class NoteAndroidLive:
             cover, video, _ = _prepare_clip(source_copy, folder, options, ffmpeg, stop, DURATION, False)
             prepare_metadata(exiftool, source_copy, cover, preserve=True, presets=options.camera_presets)
             path = staged / name
-            write_motion_photo(staged, name.removesuffix("_MP.jpg"), "universal", cover.read_bytes(),
+            write_motion_photo(staged, name.removesuffix("_MP.jpg"), options.profiles[0], cover.read_bytes(),
                                video, DURATION, None)
             expected = _read(exiftool, folder, cover.name, PHOTO_TAGS)
             actual = _read(exiftool, folder, str(path), PHOTO_TAGS)
             if expected != actual or len(actual) != len(PHOTO_TAGS):
                 raise ValueError("成品照片元数据回读不一致。")
             embedded = folder / "embedded.mp4"
-            with path.open("rb") as photo:
-                photo.seek(-len(video), 2)
-                embedded.write_bytes(photo.read())
+            _, packed_video = split_motion_photo(path.read_bytes())
+            embedded.write_bytes(packed_video)
             _ffmpeg(ffmpeg, ["-loglevel", "error", "-xerror", "-i", str(embedded),
                              "-map", "0:v:0", "-f", "null", "-"], stop)

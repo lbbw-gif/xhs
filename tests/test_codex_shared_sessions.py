@@ -60,6 +60,8 @@ def test_five_drafts_share_one_sixth_rotates_revisit_reprepare_restart_and_image
     assert '共用字段改写要求' in (a/'prompt.txt').read_text(encoding='utf-8')
     assert '共用字段改写要求' not in (b/'prompt.txt').read_text(encoding='utf-8')
     assert '不同 batch_id 是独立任务' in (b/'prompt.txt').read_text(encoding='utf-8')
+    assert '其他内容逐字保留' in (b/'prompt.txt').read_text(encoding='utf-8')
+    assert '其他内容逐字保留' in (jobs.directory(first)/'rounds/0003-copy'/'prompt.txt').read_text(encoding='utf-8')
     runner.shutdown();root=runtime.root;runtime.close()
     reopened=Runtime(root)
     try:

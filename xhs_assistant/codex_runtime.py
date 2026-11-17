@@ -137,10 +137,12 @@ def prompt(payload, root):
         role={'product':'商品参考图','wearing':'佩戴参考图'}.get(item.get('role'),'当前目标原图')
         policy+=f'附图 {i}：{role}，文件 {item["path"]}；只在 visual_observations 第 {i} 条写这张图的观察。\n'
     if payload['kind'] == 'copy':
+        from .content_policies import COPY_POLICY
         policy += '''本轮只改文案，禁止生成图片。image_status=not_requested，image_path/image_tool/image_error=null。
 有 candidate 时以候选为基础落实 feedback，否则以 values 为基础改写。仅改 fields 指定字段；其余字段逐字返回 values。
 标题最多20字。参考 prompts 各字段要求以及商品参考图。feedback_applied 简述落实情况。
 '''
+        policy+='\n'+COPY_POLICY+'\n'
         if 'topics' in payload['fields']:
             from .content_policies import TOPIC_POLICY
             policy+='\n'+TOPIC_POLICY+'\n'
@@ -182,6 +184,9 @@ def session_prompt(payload,root,include_rules):
     current={k:v for k,v in payload.items() if k!='prompts'}
     phase=('本轮只改 fields 指定文案字段，禁止出图。' if payload['kind']=='copy' else
            '本轮只编辑指定 target 一张图，文案逐字保留；使用最初原图，不在历史成品上累计修改；原生图像工具最多调用一次，不重试。image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。')
+    if payload['kind']=='copy':
+        from .content_policies import COPY_POLICY
+        phase+='\n'+COPY_POLICY
     note=('继续本会话的共用规则。现在只处理下面这个任务包与轮次；相同 batch_id 为反馈/后续轮次，'
           '不同 batch_id 是独立任务，商品和图片必须重新以本轮输入为准。\n'+phase+'\n')
     attached=attached_images(payload)

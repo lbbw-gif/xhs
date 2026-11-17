@@ -78,42 +78,114 @@ function statDate() {
   return '';
 }
 
-function readPage(root) {
+async function waitForNoteList(target) {
+  let actual;
+  let root;
+  for (let attempt = 0; attempt <= 50; attempt++) {
+    actual = statDate();
+    root = panel();
+    if (actual === target && root) break;
+    if (attempt < 50) await pause(500);
+  }
+  return {actual, root};
+}
+
+function calendarDay(target) {
+  const [year, month, day] = target.split('-').map(Number);
+  const choices = [...document.querySelectorAll('.calendar-dayCell')].filter(cell => {
+    if (!cell.getClientRects().length || text(cell) !== String(day)) return false;
+    const heading = cell.parentElement?.parentElement?.parentElement?.parentElement?.firstElementChild;
+    const label = text(heading).match(/^(\d{4})\s*年\s*(\d{1,2})\s*月/);
+    return Number(label?.[1]) === year && Number(label?.[2]) === month;
+  });
+  return choices.length === 1 ? choices[0] : null;
+}
+
+const notePath = /^\/discovery\/item\/([0-9a-f]{24})\/?$/;
+const publicationTime = /\b\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\b/;
+
+function noteGrids(root) {
+  return [...root.querySelectorAll('.d-table')].filter(table =>
+    table.getClientRects().length && [...table.children].some(cell =>
+      cell.classList.contains('d-th') && text(cell) === '笔记信息'));
+}
+
+function readPage(root, target) {
   const info = text(root);
   const pagination = info.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/);
   const entries = [];
-  const notes = [...root.querySelectorAll('a[href]')].filter(a =>
-    /\/discovery\/item\/[0-9a-f]{24}/.test(a.pathname));
+  const grids = noteGrids(root);
+  if (grids.length > 1) throw Error('无法唯一定位笔记表格。');
+  const grid = grids[0];
+  const notes = [...(grid || root).querySelectorAll('a[href]')].filter(a =>
+    notePath.test(a.pathname) && a.getClientRects().length);
+  const ids = new Set();
   for (const anchor of notes) {
-    const id = anchor.pathname.split('/').pop();
-    let row = anchor.parentElement;
-    while (row && row !== root && !row.querySelector('a[href*="/good-data/detail/"]')) row = row.parentElement;
-    if (!row || row === root || row.querySelectorAll('a[href*="/discovery/item/"]').length !== 1)
-      throw Error('笔记行无法独立核验。');
+    const id = anchor.pathname.match(notePath)[1];
+    if (ids.has(id)) throw Error('笔记列表包含重复笔记。');
+    ids.add(id);
+    let published;
+    let productLinks;
+    if (grid) {
+      const cell = anchor.closest('.d-td');
+      const row = cell?.style.gridRowStart;
+      const cells = [...grid.children].filter(item =>
+        item.classList.contains('d-td') && item.style.gridRowStart === row);
+      const column = label => [...grid.children].find(item =>
+        item.classList.contains('d-th') && text(item) === label)?.style.gridColumnStart;
+      const timeColumn = column('发布时间');
+      const productColumn = column('关联商品');
+      const times = cells.filter(item => item.style.gridColumnStart === timeColumn);
+      const goods = cells.filter(item => item.style.gridColumnStart === productColumn);
+      if (cell?.parentElement !== grid || !/^\d+$/.test(row || '') ||
+          cell.style.gridColumnStart !== column('笔记信息') || !timeColumn ||
+          times.length !== 1 || goods.length !== 1 ||
+          cells.flatMap(item => [...item.querySelectorAll('a[href]')])
+            .filter(link => notePath.test(link.pathname) && link.getClientRects().length).length !== 1)
+        throw Error('笔记行无法独立核验。');
+      published = text(times[0]).match(publicationTime);
+      productLinks = goods[0].querySelectorAll('a[href*="/good-data/detail/"]');
+    } else {
+      let row = anchor.parentElement;
+      while (row && row !== root && !row.querySelector('a[href*="/good-data/detail/"]')) row = row.parentElement;
+      if (!row || row === root || row.querySelectorAll('a[href*="/discovery/item/"]').length !== 1)
+        throw Error('笔记行无法独立核验。');
+      published = text(row).match(publicationTime);
+      productLinks = row.querySelectorAll('a[href*="/good-data/detail/"]');
+    }
+    if (!published) throw Error('发布时间无法核验。');
+    if (target && !published[0].startsWith(target + ' ')) continue;
     const account = text(anchor).match(/([^\n]+?)\s*ID\s*[:：]\s*(\d+)/);
-    const published = text(row).match(/\b\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\b/);
     const title = text(anchor).split('\n').map(value => value.trim()).filter(Boolean)[0];
-    const products = [...row.querySelectorAll('a[href*="/good-data/detail/"]')].map(a =>
+    const products = [...productLinks].map(a =>
       a.pathname.match(/^\/app-datacenter\/good-data\/detail\/([0-9a-f]{24})\/goods\/holder$/)?.[1]);
-    if (!account || !published || !title || products.some(product => !product))
+    if (!account || !title || !products.length || products.some(product => !product))
       throw Error('标题、账号、发布时间或商品 ID 无法核验。');
     entries.push({id, account_id: account[2], account_name: account[1].trim(), title,
       published_at: published[0].replace(' ', 'T'), products});
   }
-  return {entries, pagination, info};
+  return {entries, pagination, info, rowCount: ids.size};
 }
 
 async function collect(job) {
-  for (let count = 0; count < 20 && !panel(); count++) await pause(500);
-  check(job);
   if (job.history) {
+    for (let count = 0; count < 20 && !panel(); count++) await pause(500);
+    check(job);
     const custom = exact(document, '自定义');
+    if (!custom) return {actual: statDate(), reason: '无法识别千帆自定义日期控件。'};
+    custom.click();
+    for (let attempt = 0; !calendarDay(job.target) && attempt < 4; attempt++) await pause(150);
+    const start = calendarDay(job.target);
+    if (start) {
+      start.click();
+      await pause(150);
+      calendarDay(job.target)?.click();
+    }
     const fields = ['开始时间', '截止时间'].map(label =>
       document.querySelector('input[placeholder="' + label + '"]'));
-    if (!custom || fields.some(input => !input))
+    if (!start && fields.some(input => !input))
       return {actual: statDate(), reason: '无法识别千帆自定义日期控件。'};
-    custom.click();
-    for (const input of fields) {
+    for (const input of start ? [] : fields) {
       if (input.readOnly || input.disabled)
         return {actual: statDate(), reason: '自定义日期选择器需要真实页面适配。'};
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, job.target);
@@ -124,21 +196,29 @@ async function collect(job) {
       await pause(500);
     }
     check(job);
-    if (fields.some(input => input.value !== job.target))
+    if (!start && fields.some(input => input.value !== job.target))
       return {actual: statDate(), reason: '自定义单日选择尚未生效。'};
+    for (let attempt = 0; statDate() !== job.target && attempt < 12; attempt++) await pause(250);
+    if (statDate() !== job.target)
+      return {actual: statDate(), reason: '千帆统计日期未切换到指定日期。'};
+    await pause(1200);
+    check(job);
     const root = panel();
     if (!root) return {actual: statDate(), reason: '自定义日期下无法读取笔记列表。'};
-    return {actual: statDate(), entries: readPage(root).entries,
-      reason: '历史首屏预览。统计覆盖与历史分页仍待验收。'};
+    const actual = statDate();
+    if (actual !== job.target || !exact(document, '全部自营账号'))
+      return {actual, reason: '历史预览的统计日期或账号范围无法核验。'};
+    const page = readPage(root, job.target);
+    const complete = page.pagination
+      ? Number(page.pagination[1]) === page.rowCount && Number(page.pagination[2]) === 1
+      : page.rowCount === 0 && /暂无数据|暂无笔记/.test(page.info);
+    if (!complete) return {actual, entries: page.entries, reason: '历史首屏预览，列表总数或分页尚未核验。'};
+    return {actual, entries: page.entries, reason: `历史预览：${job.target} 发布 ${page.entries.length} 篇商品笔记。`};
   }
-  let actual = statDate();
-  for (let attempt = 0; !actual && attempt < 12; attempt++) {
-    await pause(250);
-    actual = statDate();
-  }
+  const {actual, root} = await waitForNoteList(job.target);
+  check(job);
   if (actual !== job.target) return {actual, reason: '千帆统计日期尚未更新。'};
-  const root = panel();
-  if (!root) return {actual, reason: '找不到笔记列表。'};
+  if (!root) return {actual, reason: '统计日期已更新，但等候笔记列表加载超时。'};
   const diagnostics = job.diagnoseDropdown === true ? {focusIn: false} : undefined;
   if (publishScope() === '全部') await selectRecentNotes(diagnostics);
   await pause(1200);

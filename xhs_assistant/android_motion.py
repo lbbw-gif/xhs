@@ -55,7 +55,18 @@ def _xmp_segment(jpeg):
 
 
 def split_motion_photo(data):
-    """Read the still and MP4 from the standard container used for confirmed notes."""
+    """Extract the JPEG cover and MP4 from a confirmed Android or Huawei Live."""
+    if data[-60:-40].strip() == b'v2_f15' and data[-20:].startswith(b'LIVE_'):
+        try:
+            length = int(data[-15:].strip()) - 20
+        except ValueError as exc:
+            raise ValueError("华为实况尾标无效。") from exc
+        if not 8 <= length < len(data) - 60:
+            raise ValueError("华为实况尾标无效。")
+        cover, video = data[:-length - 60], data[-length - 60:-60]
+        if not cover.endswith(b'\xff\xd9') or video[4:8] != b'ftyp':
+            raise ValueError("华为实况视频索引无效。")
+        return cover, video
     segment = _xmp_segment(data)
     if segment is None:
         raise ValueError("成品缺少实况 XMP。")

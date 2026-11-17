@@ -10,6 +10,42 @@ from xhs_assistant.library import Library
 from xhs_assistant.storage import Runtime
 
 
+@pytest.mark.parametrize('field', ['title', 'body'])
+def test_delete_source_text_is_scoped_to_matching_versions_and_current_task(setup, field):
+    lib,p,track,other,product,_=setup
+    cw=Copywriting(lib)
+    current,second=MaterialSampling(p).create(track,product,'boost',None,2)['keys']
+    before=cw.get(track,current)
+    source=before['sources'][field]
+    note_id=source['note_id']
+    values={name:source[name] for name in ('title','body','topics','link')}
+    values['link']='另一来源链接'
+    duplicate=lib.save_note(track,note_id,source['id'],**values)
+    values[field]='另一版本内容'
+    latest=lib.save_note(track,note_id,duplicate,**values)
+    other_note=lib.list_notes(other)[0]
+
+    with pytest.raises(ValueError,match='已变化'):
+        cw.delete_source_text(track,current,before['current']['revision'],field,source['id'],'错误预览')
+    assert cw.get(track,current)==before
+
+    count=cw.delete_source_text(track,current,before['current']['revision'],field,source['id'],source[field])
+    assert count==2
+    versions={v['id']:v for v in lib.note_versions(note_id)}
+    assert versions[latest][field]=='另一版本内容'
+    for version in (source['id'],duplicate):
+        assert versions[version][field]==''
+        assert versions[version]['images']==source['images']
+    after=cw.get(track,current)
+    assert after['current'][field]=='' and after['sources'][field] is None
+    assert after['current']['revision']==before['current']['revision']+1
+    other_field='body' if field=='title' else 'title'
+    assert after['current'][other_field]==before['current'][other_field]
+    assert cw.get(track,second)['current'][field]==source[field]
+    assert lib.note_versions(other_note['id'])[0][field]==source[field]
+    assert cw.independent_preview(track,[field])['values'][field]=='另一版本内容'
+
+
 @pytest.mark.parametrize('fields',[('title',),('body',),('title','body')])
 def test_same_source_blanks_cancel_adopt_and_restore(setup,fields):
     lib,p,track,other,product,_=setup;svc=MaterialSampling(p);cw=Copywriting(lib)

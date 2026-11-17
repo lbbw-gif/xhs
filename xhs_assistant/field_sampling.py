@@ -12,7 +12,8 @@ def state(c, note_id):
 
 
 def allowed(reference, field):
-    return field not in FIELDS or reference.get('sampling', {}).get(field, {}).get('enabled', True)
+    return field not in FIELDS or (
+        bool(reference[field].strip()) and reference.get('sampling', {}).get(field, {}).get('enabled', True))
 
 
 def tokens(chosen):
@@ -39,11 +40,11 @@ def validate_field(c, reference, field):
 
 
 def validate_blank(c, track, version, field, value):
-    """A same-source blank is justified only by that note's disabled field."""
+    """A same-source blank requires a missing or disabled text field."""
     if field not in FIELDS or value != '' or version is None:
         raise ValueError('留空字段与参考来源不匹配。')
-    found = c.execute('''SELECT n.id FROM notes n JOIN note_versions v ON v.note_id=n.id
+    found = c.execute(f'''SELECT n.id, v.{field} FROM notes n JOIN note_versions v ON v.note_id=n.id
         WHERE n.track_id=? AND v.id=? AND v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id)''',
                       (track, version)).fetchone()
-    if not found or state(c, found[0])[field]['enabled']:
+    if not found or (found[1].strip() and state(c, found[0])[field]['enabled']):
         raise ValueError('随机资格或参考来源已变化，请重新取材。')

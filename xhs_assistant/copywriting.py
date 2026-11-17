@@ -19,10 +19,11 @@ def seed_copy(c, key):
     if c.execute('SELECT 1 FROM copy_drafts WHERE draft_id=?', (key,)).fetchone(): return
     source = rows(c, '''SELECT v.* FROM drafts d JOIN note_versions v ON v.id=d.source_version_id WHERE d.id=?''', (key,))
     source = source[0] if source else {}
-    from .field_sampling import state
-    eligibility=state(c,source['note_id']) if source else {}
-    values={f:source.get(f,'') if eligibility.get(f,{}).get('enabled',True) else '' for f in FIELDS}
-    sources={f:source.get('id') if eligibility.get(f,{}).get('enabled',True) else None for f in FIELDS}
+    from .field_sampling import allowed, state
+    if source:source['sampling']=state(c,source['note_id'])
+    available={f for f in FIELDS if source and allowed(source,f)}
+    values={f:source[f] if f in available else '' for f in FIELDS}
+    sources={f:source['id'] if f in available else None for f in FIELDS}
     c.execute('INSERT INTO copy_drafts VALUES (?,?,?,?,?,?,?)',
               (key, 1, *(values[f] for f in FIELDS), encode(sources), now()))
     snapshot(c, key, '初始参考文案')
@@ -82,6 +83,37 @@ class Copywriting:
             # Keep that first edit in normal revision history, including backups.
             return self.update(c, key, row, values, '手动编辑', force=not copy_was_edited(c, key))
         return self.db.submit(write).result()
+
+    def delete_source_text(self, track, key, revision, field, version, original):
+        """Erase matching source text and clear the selected task in one transaction."""
+        if field not in ('title', 'body') or not isinstance(original, str) or not original.strip():
+            raise ValueError('只可删除有原文的来源标题或正文。')
+        warning = '缺标题' if field == 'title' else '缺正文'
+
+        def write(c):
+            c.execute('BEGIN IMMEDIATE')
+            current = self.require(c, track, key)
+            sources = json.loads(current['sources'])
+            if current['revision'] != revision or sources.get(field) != version:
+                raise ValueError('当前文案或来源已变化，请重新核对。')
+            source = c.execute(f'''SELECT v.note_id, v.{field} FROM note_versions v
+                JOIN notes n ON n.id=v.note_id WHERE v.id=? AND n.track_id=?''', (version, track)).fetchone()
+            if not source or source[1] != original:
+                raise ValueError('资料库来源已变化，请重新核对。')
+            versions = c.execute(f'SELECT id,warnings FROM note_versions WHERE note_id=? AND {field}=?',
+                                 (source[0], original)).fetchall()
+            for version_id, stored in versions:
+                warnings = json.loads(stored)
+                if warning not in warnings:
+                    warnings.append(warning)
+                c.execute(f"UPDATE note_versions SET {field}='',warnings=? WHERE id=?",
+                          (encode(warnings), version_id))
+            sources[field] = None
+            self.update(c, key, current, {field: ''}, '永久删除来源'+LABELS[field], sources)
+            return len(versions)
+
+        with self.library.lock:
+            return self.db.submit(write).result()
 
     def preferences(self, track):
         found = self.library.query('SELECT value FROM copy_preferences WHERE track_id=?', (track,))

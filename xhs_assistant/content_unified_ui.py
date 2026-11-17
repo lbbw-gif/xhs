@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QSize, QRect, QPoint, QUr
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QSizePolicy,
     QSplitter,QPlainTextEdit,QLineEdit,QComboBox,QCheckBox,QMenu,QDialog,QFormLayout,
-    QSpinBox,QDialogButtonBox,QFileDialog,QTabWidget,QScrollArea)
+    QSpinBox,QDialogButtonBox,QFileDialog,QTabWidget,QScrollArea,QMessageBox)
 
 from .content_workspace import ContentWorkspace as LegacyFlow
 from .copywriting import FIELDS, LABELS
@@ -16,11 +16,12 @@ from .topic_ui import TopicEditor
 from .codex_jobs import CodexJobs
 from .codex_runtime import CodexRuntime, settings, validate_settings, DEFAULTS
 from .local_live import MOTIONS
-from .note_android_live import DEFAULT_MOTION, NoteAndroidLive
+from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, batch_profile
 from .mobile_distribution import MobileDistribution
 
 
 LIVE_STAGE = 4
+LIVE_MOTION_PREFERENCE = 'local_live_motion'
 
 
 def text(value):
@@ -100,9 +101,24 @@ class UnifiedPanel(QWidget):
         self.history=QComboBox();self.history.setMinimumContentsLength(10);self.history.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.history.setMaximumWidth(260);self.history.setAccessibleName('文案候选版本');self.history.currentIndexChanged.connect(self.choose_copy)
         grid=QGridLayout();self.copy_grid=grid;grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(10);box.addLayout(grid,1)
-        self.candidates={};self.scopes={}
+        self.candidates={};self.scopes={};self.source_actions={}
         for row,field in enumerate(FIELDS):
-            check=QCheckBox(LABELS[field]);check.setChecked(True);self.scopes[field]=check;grid.addWidget(check,row*2,0,1,2)
+            check=QCheckBox(LABELS[field]);check.setChecked(True);self.scopes[field]=check
+            if field == 'topics':
+                grid.addWidget(check,row*2,0,1,2)
+            else:
+                label_row=QHBoxLayout()
+                label_row.addWidget(check)
+                more_text=QPushButton('⋯')
+                more_text.setAccessibleName(LABELS[field]+'来源操作')
+                more_text.setToolTip(LABELS[field]+'来源操作')
+                source_menu=QMenu(more_text)
+                self.source_actions[field]=source_menu.addAction(
+                    '永久删除来源'+LABELS[field]+'…',lambda f=field:self.delete_source_text(f))
+                more_text.setMenu(source_menu)
+                label_row.addWidget(more_text)
+                label_row.addStretch()
+                grid.addLayout(label_row,row*2,0,1,2)
             check.toggled.connect(lambda value,f=field:self.ui.copy.fields[f].setChecked(value))
             current=self.ui.copy.editors[field]
             if field=='topics':
@@ -194,6 +210,41 @@ class UnifiedPanel(QWidget):
 
     def paint_later(self):
         if hasattr(self,'paint_timer'):self.paint_timer.start(0)
+
+    def delete_source_text(self, field):
+        copy=self.ui.copy
+        if not self.source_actions[field].isEnabled() or not copy.flush():
+            return
+        source=copy.state['sources'].get(field)
+        if not source or not source[field].strip():
+            return
+        key,track,revision=copy.key,copy.track,copy.current['revision']
+        label=LABELS[field]
+        prompt=QMessageBox(QMessageBox.Warning,'永久删除来源'+label,
+            '将从同一篇对标笔记的当前及历史版本中删除这段原文，并清空当前任务的'+label+'。\n'
+            '其他任务及文案版本中的副本会保留。此操作无法撤销。',parent=self)
+        prompt.setTextFormat(Qt.PlainText)
+        original=source[field]
+        preview=original if len(original)<=240 else original[:240]+'…'
+        prompt.setInformativeText('资料库原文\n'+preview)
+        prompt.setDetailedText(original)
+        remove=prompt.addButton('永久删除并清空',QMessageBox.DestructiveRole)
+        cancel=prompt.addButton('取消',QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel)
+        prompt.setEscapeButton(cancel)
+        prompt.exec()
+        if prompt.clickedButton()!=remove:
+            return
+        try:
+            count=copy.service.delete_source_text(track,key,revision,field,source['id'],original)
+        except Exception as exc:
+            QMessageBox.warning(self,'未删除',str(exc))
+            return
+        copy.switch_task()
+        self.ui.host.reload_edited_note(source['note_id'])
+        self.ui.update_task_title(key,copy.current['title'])
+        self.flow.refresh()
+        copy.save_status.setText(f'已从资料库删除来源{label}（{count} 个版本），当前{label}已清空')
 
     def toggle_copy_feedback(self,expanded):
         self.copy_feedback_panel.setVisible(expanded)
@@ -535,6 +586,11 @@ class UnifiedPanel(QWidget):
     def status(self):
         if not hasattr(self,'stop_button'):return
         busy=self.runtime.running or bool(self.queue);available=bool(self.ui.detail) and self.ui.host.future is None and not self.ui.copy.fill_locked and not self.ui.processing.running
+        copy=self.ui.copy
+        for field,command in self.source_actions.items():
+            source=copy.state['sources'].get(field) if copy.state else None
+            command.setEnabled(bool(available and not busy and copy.future is None
+                                    and copy.key==self.key and source and source[field].strip()))
         for control in (self.generate,self.confirm_generate,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button):control.setEnabled(available and not busy)
         stage=self.workflow_state()
         self.generate.setVisible(bool(self.ui.detail) and not busy)
@@ -666,7 +722,7 @@ class ContentWorkspace(LegacyFlow):
         motion_label = text('镜头动效')
         self.live_motion = QComboBox()
         self.live_motion.addItems(list(MOTIONS))
-        self.live_motion.setCurrentText(DEFAULT_MOTION)
+        self.live_motion.setCurrentText(self.preferred_live_motion())
         motion_label.setBuddy(self.live_motion)
         self.live_motion.setAccessibleName('镜头动效')
         self.live_motion.currentTextChanged.connect(self.live_motion_changed)
@@ -706,8 +762,13 @@ class ContentWorkspace(LegacyFlow):
         versions = tuple(slot['adopted_version_id'] for slot in ui.active_slots())
         return service, draft['track_id'], versions
 
-    def live_motion_changed(self, *_):
-        if self.ready:
+    def preferred_live_motion(self):
+        motion = self.ui.host.service.db.get(LIVE_MOTION_PREFERENCE)
+        return motion if motion in MOTIONS else DEFAULT_MOTION
+
+    def live_motion_changed(self, motion):
+        if self.ready and motion in MOTIONS:
+            self.ui.host.service.db.set(LIVE_MOTION_PREFERENCE, motion)
             self.refresh()
 
     def current_live_files(self, *, verify=False):
@@ -717,10 +778,13 @@ class ContentWorkspace(LegacyFlow):
         service, _, versions = context
         if self.live_note != service.output:
             self.live_note = service.output
-            signature = service.saved_batch().get('signature')
+            # Keep a finished batch playable even when the default for new batches changes.
+            files = service.current_files(versions, verify=verify)
+            signature = service.saved_batch().get('signature') if files else None
             saved_motion = signature.get('motion') if isinstance(signature, dict) else None
             with QSignalBlocker(self.live_motion):
-                self.live_motion.setCurrentText(saved_motion if saved_motion in MOTIONS else DEFAULT_MOTION)
+                self.live_motion.setCurrentText(saved_motion if saved_motion in MOTIONS else self.preferred_live_motion())
+            return files
         return service.current_files(versions, self.live_motion.currentText(), verify=verify)
 
     def refresh_live_result(self, files):
@@ -888,7 +952,7 @@ class ContentWorkspace(LegacyFlow):
                 self.live_export.setText(f"一键生成安卓 Live（{state.get('total', 0)} 张）")
                 self.live_export.setEnabled(not self.live_running and ui.host.future is None and not busy)
                 self.message.setText('可选择图片播放实况，也可以进入成稿预览。' if live_done else
-                                     '选择镜头动效，再点击「一键生成安卓 Live」。')
+                                     '可直接点击「一键生成安卓 Live」，调整动效后会自动记住。')
             self.clean_hint.setText(f"已采用 {state.get('made',0)} / {state.get('total',0)} 张；本地处理与官方检测分别记录。原图和历史版本保留。")
             self.panel.refresh()
             if self.index==0 and self.panel.legacy_input_note:
@@ -936,7 +1000,8 @@ class ContentWorkspace(LegacyFlow):
         draft = ui.detail['draft']
         context = (draft['track_id'], draft['id'], self.live_motion.currentText())
         service = MobileDistribution(ui.host.service)
-        dialog = MobileDistributionDialog(ui, service, *context, ui.copy.values()['title'])
+        profile = batch_profile(NoteAndroidLive(ui.host.service, draft['id']).saved_batch())
+        dialog = MobileDistributionDialog(ui, service, ui.copy.values()['title'], profile)
         if dialog.exec() != QDialog.Accepted:
             return
         accounts = dialog.selected()

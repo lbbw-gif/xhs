@@ -1,12 +1,11 @@
 """Account settings and explicit selection for phone distribution."""
 
-from PySide6.QtCore import QDateTime, QSignalBlocker, Qt, QUrl
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
     QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
-
 
 from .mobile_distribution import LIVE_FORMATS, live_format
 
@@ -23,20 +22,20 @@ class MobileAccountsWidget(QWidget):
         super().__init__(parent)
         self.service = service
         layout = QVBoxLayout(self)
-        hint = QLabel('添加账号后，软件会在资料目录的「手机分发」下创建专属文件夹。请在微力同步中将该目录配对到对应手机。')
+        hint = QLabel('为每部手机设置同步目录，并绑定这部手机登录的小红书账号。请在微力同步中配对对应目录。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.accounts = QListWidget()
-        self.accounts.setAccessibleName('手机分发账号及目录')
+        self.accounts.setAccessibleName('登录手机、小红书账号及同步目录')
         layout.addWidget(self.accounts, 1)
         tools = QHBoxLayout()
         layout.addLayout(tools)
-        button(tools, '添加账号', lambda: self.edit())
-        button(tools, '修改所选账号', self.edit_selected)
+        button(tools, '添加手机', lambda: self.edit())
+        button(tools, '修改所选手机', self.edit_selected)
         button(tools, '设置 Live 格式', self.set_live_format)
         button(tools, '绑定小红书账号', self.bind_qianfan)
-        button(tools, '打开账号目录', self.open_folder)
-        button(tools, '移除账号', self.remove)
+        button(tools, '打开同步目录', self.open_folder)
+        button(tools, '移除手机', self.remove)
         tools.addStretch()
         self.tools = tools
         self.feedback = QLabel()
@@ -50,11 +49,13 @@ class MobileAccountsWidget(QWidget):
         if selected_id is None and current:
             selected_id = current['id']
         self.accounts.clear()
+        names = {row['account_id']: row['account_name'] for row in self.collected_accounts()}
         for account in self.service.accounts():
-            item = QListWidgetItem(f'{account["name"]}\n{account["folder"]}')
-            if account.get('platform_id'):
-                item.setText(item.text() + '\n小红书 ID ' + account['platform_id'])
-            item.setText(item.text() + "\nLive 格式：" + LIVE_FORMATS.get(live_format(account), "未识别"))
+            platform_id = account.get('platform_id')
+            platform = f"{names.get(platform_id, '')}（{platform_id}）" if platform_id in names else platform_id
+            item = QListWidgetItem(
+                f"登录手机：{account['name']}\n小红书账号：{platform or '未绑定'}"
+                f"\nLive 格式：{LIVE_FORMATS.get(live_format(account), '未识别')}\n同步目录：{account['folder']}")
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             self.accounts.addItem(item)
@@ -74,20 +75,24 @@ class MobileAccountsWidget(QWidget):
 
     def edit(self, account=None):
         account = account or {}
-        name, ok = QInputDialog.getText(self, '手机分发账号', '账号名称', text=account.get('name', ''))
+        name, ok = QInputDialog.getText(self, '手机设置', '登录手机名称', text=account.get('name', ''))
         if not ok:
             return
         folder = None
         if account:
-            folder = QFileDialog.getExistingDirectory(self, '选择此账号的同步文件夹', account['folder'])
+            folder = QFileDialog.getExistingDirectory(self, '选择此手机的同步文件夹', account['folder'])
             if not folder:
                 return
         try:
             saved = self.service.save_account(name, folder, account.get('id'))
             self.refresh(saved['id'])
-            self.feedback.setText('账号目录已保存。' if account else '已创建账号目录。')
+            self.feedback.setText('手机设置已保存。' if account else '已创建手机同步目录。')
         except (OSError, ValueError) as exc:
             self.feedback.setText(str(exc))
+
+    def collected_accounts(self):
+        return self.service.library.query('''SELECT account_id, MAX(account_name) AS account_name
+            FROM qianfan_notes GROUP BY account_id ORDER BY account_name''')
 
     def set_live_format(self):
         account = self.selected()
@@ -111,8 +116,7 @@ class MobileAccountsWidget(QWidget):
         account = self.selected()
         if not account:
             return
-        collected = self.service.library.query('''SELECT account_id, MAX(account_name) AS account_name
-            FROM qianfan_notes GROUP BY account_id ORDER BY account_name''')
+        collected = self.collected_accounts()
         labels = ['解除绑定'] + [f"{row['account_name']} · {row['account_id']}" for row in collected]
         label, ok = QInputDialog.getItem(self, '绑定小红书账号', '选择实际发布账号', labels, editable=False)
         if ok:
@@ -127,7 +131,7 @@ class MobileAccountsWidget(QWidget):
 
     def remove(self):
         account = self.selected()
-        if account and QMessageBox.question(self, '移除账号', f'移除「{account["name"]}」的目录绑定？') == QMessageBox.Yes:
+        if account and QMessageBox.question(self, '移除手机', f'移除「{account["name"]}」的目录绑定？') == QMessageBox.Yes:
             self.service.remove_account(account['id'])
             self.refresh()
             self.feedback.setText('目录绑定已移除。已分发文件仍可在原目录查看。')
@@ -136,7 +140,7 @@ class MobileAccountsWidget(QWidget):
 class MobileAccountsDialog(QDialog):
     def __init__(self, parent, service):
         super().__init__(parent)
-        self.setWindowTitle('手机分发账号')
+        self.setWindowTitle('手机设置')
         self.resize(620, 380)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -146,10 +150,10 @@ class MobileAccountsDialog(QDialog):
 
 
 class MobileDistributionDialog(QDialog):
-    def __init__(self, parent, service, track, key, motion, title):
+    def __init__(self, parent, service, title, profile=None):
         super().__init__(parent)
         self.service = service
-        self.context = (track, key, motion)
+        self.profile = profile
         self.setWindowTitle('分发到手机')
         self.resize(660, 415)
         layout = QVBoxLayout(self)
@@ -197,24 +201,23 @@ class MobileDistributionDialog(QDialog):
     def refresh(self):
         chosen = self.selected()
         self.accounts.clear()
-        records = self.service.account_status(*self.context)
-        history = self.service.last_dispatch(*self.context)
-        for account in self.service.accounts():
-            prior = records.get(account['id'], {})
-            status = '待分发'
-            if prior.get('folder') == account['folder']:
-                status = ('上次写入失败 · ' + prior.get('error', '') if prior['state'] == 'failed'
-                          else '已写入同步目录')
-            timestamp = history.get(account['id'], {}).get(account['folder'], '')
-            time = QDateTime.fromString(timestamp, Qt.ISODateWithMs)
-            last = time.toLocalTime().toString('yyyy-MM-dd HH:mm:ss') if time.isValid() else '暂无记录'
+        history = self.service.latest_account_dispatches()
+        accounts = sorted(self.service.accounts(), key=lambda a: (
+            history[a['id']].timestamp() if a['id'] in history else float('-inf')
+        ), reverse=True)
+        for account in accounts:
+            if self.profile and live_format(account) != self.profile:
+                continue
+            time = history.get(account['id'])
+            last = time.astimezone().strftime('%Y-%m-%d %H:%M:%S') if time else '暂无记录'
             format_label = LIVE_FORMATS.get(live_format(account), '未识别')
-            item = QListWidgetItem(f'{account["name"]} · {format_label} · {status}\n上次分发：{last}\n{account["folder"]}')
+            item = QListWidgetItem(f'{account["name"]} · {format_label}\n账号上次分发：{last}\n{account["folder"]}')
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if account in chosen else Qt.Unchecked)
             self.accounts.addItem(item)
         self.hint.setText('手机端接收进度可在微力同步查看。' if self.accounts.count()
-                          else '请先添加账号，软件会自动创建专属同步文件夹。')
+                          else f'请先添加使用{LIVE_FORMATS[self.profile]}的手机账号。' if self.profile
+                          else '请先添加手机，软件会自动创建专属同步文件夹。')
         self.update_button()

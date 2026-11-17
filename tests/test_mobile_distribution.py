@@ -25,7 +25,7 @@ def test_add_account_creates_and_selects_local_folder(scene, monkeypatch):
 
     monkeypatch.setattr(QFileDialog, 'getExistingDirectory', unexpected_picker)
     dialog = MobileAccountsWidget(None, distribution)
-    add = next(b for b in dialog.findChildren(QPushButton) if b.text() == '添加账号')
+    add = next(b for b in dialog.findChildren(QPushButton) if b.text() == '添加手机')
     root = library.root.resolve() / '手机分发'
     for display, folder in [('Sylux', 'Sylux'), ('耳饰:/店?', '耳饰店'),
                             ('耳饰店', '耳饰店 (2)'), ('NUL.txt', '_NUL.txt'), ('...', '账号')]:
@@ -42,6 +42,7 @@ def test_add_account_creates_and_selects_local_folder(scene, monkeypatch):
 
 
 def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monkeypatch):
+    from datetime import datetime
     _, library, production, processing, track, key, settings = scene
     processing.run(submit(scene), settings, runner=success_runner)
     output = live_ready(library, track, key)
@@ -86,6 +87,7 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     })).result()
     assert distribution.last_dispatch(*context)[a['id']][a['folder']] == legacy_time
     assert production.list_drafts(track)[0]['task_category'] == '已分发'
+    assert distribution.latest_account_dispatches() == {a['id']: datetime.fromisoformat(legacy_time)}
     with pytest.raises(ValueError, match='一个账号目录'):
         distribution.distribute(*context, [a, b])
 
@@ -98,12 +100,28 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
         first, = distribution.distribute(*context, [a])
         second, = distribution.distribute(*context, [b])
     assert [first['state'], second['state']] == ['written', 'failed']
+    from test_production_ui import APP
+    from PySide6.QtCore import Qt
+    from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
+    dialog = MobileDistributionDialog(None, distribution, '另一商品的笔记')
+    assert '账号上次分发：20' in dialog.accounts.item(0).text()
+    assert '账号上次分发：暂无记录' in dialog.accounts.item(1).text()
     assert not list(roots[1].iterdir()) and not list(roots[2].iterdir())
     existing, = distribution.distribute(*context, [a])
     retry, = distribution.distribute(*context, [b])
     assert [existing['state'], retry['state']] == ['existing', 'written']
     assert distribution.account_status(*context)[a['id']]['state'] == 'existing'
     assert distribution.last_dispatch(*context)[a['id']][a['folder']] == first['time']
+    assert distribution.latest_account_dispatches() == {
+        a['id']: datetime.fromisoformat(first['time']),
+        b['id']: datetime.fromisoformat(retry['time']),
+    }
+    dialog.refresh()
+    assert [dialog.accounts.item(i).data(Qt.UserRole)['id'] for i in range(3)] == [
+        b['id'], a['id'], c['id'],
+    ]
+    assert '账号上次分发：暂无记录' in dialog.accounts.item(2).text()
+    dialog.close()
     sent = Path(first['path'])
     assert sent != old_path and old_path.is_dir()
     assert not (old_path/'商品ID.txt').exists()
@@ -256,6 +274,17 @@ def test_huawei_distribution_repacks_once_and_preserves_motion(scene, monkeypatc
     repeated, = distribution.distribute(*context, [huawei])
     assert repeated['state'] == 'existing' and repeated['path'] == result['path']
     assert distribution.last_dispatch(*context)[huawei['id']][huawei['folder']] == result['time']
+
+    # An old Huawei package may be the only surviving local dispatch record.
+    current = library.db.submit(lambda c: distribution._confirmed(c, *context, verify=False)).result()
+    from xhs_assistant.mobile_distribution import dispatched_drafts
+    def clear_earlier_records(c):
+        c.execute('DELETE FROM app_meta WHERE key IN (?, ?)',
+                  ('mobile_last_dispatch:' + key, 'mobile_dispatch:' + current[3]))
+        return dispatched_drafts(c, track)
+    assert library.db.submit(clear_earlier_records).result() == {key}
+    assert distribution.last_dispatch(*context)[huawei['id']][huawei['folder']] == result['time']
+
     (path / '01_MP.jpg').write_bytes(b'changed')
     failed, = distribution.distribute(*context, [huawei])
     assert failed['state'] == 'failed'

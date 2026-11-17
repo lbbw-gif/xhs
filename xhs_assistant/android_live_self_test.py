@@ -9,7 +9,7 @@ from PySide6.QtCore import QEventLoop, QTimer
 from .content_progress import ContentProgress
 from .image_processing import ImageProcessing, default_settings
 from .importers import Candidate, ImageInput, sha
-from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, tool_paths
+from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, batch_profile, tool_paths
 from .mobile_distribution import MobileDistribution
 from .production import Production
 from .publication_plan import PublicationPlan
@@ -110,6 +110,8 @@ def run(library):
         folder = library.root / '手机分发' / '隔离账号'
         folder.mkdir(parents=True)
         account = distribution.save_account('隔离账号', str(folder))
+        distribution.set_live_format(account['id'], batch_profile(service.saved_batch()))
+        account, = distribution.accounts()
         if distribution.ready(track, key, DEFAULT_MOTION) or list(folder.iterdir()):
             raise ValueError('未确认的 Live 批次进入了分发流程。')
         review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'],

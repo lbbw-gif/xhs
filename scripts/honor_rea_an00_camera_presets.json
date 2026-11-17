@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "id": "01",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 640,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "02",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 320,
+        "ExposureTime": 0.01,
+        "ShutterSpeedValue": 0.0100059364166388,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "03",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 1600,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "04",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2000,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "05",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2000,
+        "ExposureTime": 0.0303030303,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "06",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2500,
+        "ExposureTime": 0.0303030303,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "07",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2500,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "08",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2500,
+        "ExposureTime": 0.01,
+        "ShutterSpeedValue": 0.0100059364166388,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "09",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2000,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "10",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2500,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "11",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 4000,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "12",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2500,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "13",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2000,
+        "ExposureTime": 0.0303030303,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "14",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 3200,
+        "ExposureTime": 0.0303030303,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "15",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 12800,
+        "ExposureTime": 0.04,
+        "ShutterSpeedValue": 0.0400237456665553,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "16",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 1600,
+        "ExposureTime": 0.01,
+        "ShutterSpeedValue": 0.0100059364166388,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "17",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 1600,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "18",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 640,
+        "ExposureTime": 0.02,
+        "ShutterSpeedValue": 0.0200118728332777,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "19",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 2500,
+        "ExposureTime": 0.0303030303,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    },
+    {
+      "id": "20",
+      "exif": {
+        "Make": "HONOR",
+        "Model": "REA-AN00",
+        "FNumber": 1.9,
+        "ApertureValue": 1.89868424190104,
+        "FocalLength": 6.12,
+        "FocalLengthIn35mmFormat": 27,
+        "ISO": 3200,
+        "ExposureTime": 0.0303030303,
+        "ShutterSpeedValue": 0.0300185894985462,
+        "ExposureCompensation": 0
+      }
+    }
+  ]
+}
