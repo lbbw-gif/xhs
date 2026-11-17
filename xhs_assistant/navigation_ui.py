@@ -44,7 +44,7 @@ class WorkspaceNavigation(QWidget):
         hint = QLabel('发布使用当前赛道所选窗口'); hint.setWordWrap(True); hint.setObjectName('muted'); side.addWidget(hint)
         body.addWidget(self.sidebar)
         content = QWidget(); cv = QVBoxLayout(content); cv.setContentsMargins(24, 20, 24, 12); cv.setSpacing(12)
-        row = QHBoxLayout(); self.page_row=row; self.title = QLabel(); self.title.setObjectName('pageTitle')
+        row = QHBoxLayout(); self.title = QLabel(); self.title.setObjectName('pageTitle')
         self.title.setFocusPolicy(Qt.StrongFocus); row.addWidget(self.title); row.addStretch()
         self.search_box = QWidget(); self.search_box.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed); sr = QHBoxLayout(self.search_box); sr.setContentsMargins(0, 0, 0, 0)
         sr.addWidget(QLabel('搜索')); host.search.setMaximumWidth(320); host.search.setMinimumWidth(180)
@@ -86,10 +86,7 @@ class WorkspaceNavigation(QWidget):
         if name == '账号管理': self.host.refresh_mobile_accounts()
         if name == '话题库': self.host.topic_library.refresh()
         if name == '窗口连接': self.host.refresh_account_panel()
-        self.search_box.setVisible(name in ('商品库', '对标笔记', '任务编排'))
-        if name == '任务编排':
-            self.host.production.layout().itemAt(0).layout().addWidget(self.search_box)
-        else: self.page_row.addWidget(self.search_box)
+        self.search_box.setVisible(name in ('商品库', '对标笔记'))
         if name == '商品笔记': self.host.qianfan.refresh()
         if name == '发布记录':self.host.publication_history.refresh()
         if name in ('执行日志', '操作日志'):

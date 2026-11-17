@@ -35,6 +35,35 @@ def seed(w, tmp_path):
     return track, other, product, photos
 
 
+def test_library_search_does_not_hide_tasks_or_change_selection(tmp_path):
+    window = MainWindow(Runtime(tmp_path/'data')); host = window.library; ui = host.production
+    try:
+        track, _, product, _ = seed(host, tmp_path)
+        keys = ui.service.create_plan(ui.service.preview(track, product, 'spread', 5, 2))
+        ui.reload(keys[0]); settle(host)
+        assert host.navigate('任务编排')
+        assert ui.tasks.count() == 2 and ui.copy.key == keys[0]
+
+        assert host.navigate('对标笔记')
+        host.search.setText('原文')
+        assert host.note_list.count() == 1
+        assert host.navigate('任务编排')
+        settle(host)
+        assert ui.search.text() == ''
+        assert ui.tasks.count() == 2 and ui.copy.key == keys[0]
+
+        ui.search.setText(keys[1]); settle(host)
+        assert ui.tasks.count() == 1 and ui.copy.key == keys[1]
+        assert host.navigate('对标笔记')
+        assert host.search.text() == '原文'
+        assert host.navigate('任务编排')
+        assert ui.search.text() == keys[1] and ui.tasks.count() == 1
+        ui.search.clear(); settle(host)
+        assert ui.tasks.count() == 2
+    finally:
+        window.close(); host.close_service()
+
+
 def test_delete_task_buttons_cancel_batch_and_product_cleanup(tmp_path,monkeypatch):
     from PySide6.QtWidgets import QMessageBox
     window=MainWindow(Runtime(tmp_path/'data'));w=window.library;ui=w.production
@@ -71,7 +100,7 @@ def test_plan_preview_import_single_replace_versions_and_switch(tmp_path, monkey
         form=w.plan_form;form.sync();form.quantity.setValue(2)
         form.preview();settle(w)
         assert ui.tasks.count() == 2 and ui.gallery.count() == 2
-        assert '未知' in ui.summary.text() and '商品 ID：00001' in ui.info.text()
+        assert '补采未完成' in ui.summary.text() and '商品 ID：00001' in ui.info.text()
         key = ui.detail['draft']['id']; original_slots = [s['id'] for s in ui.active_slots()]
         def import_exec(dialog):
             dialog.gallery.setCurrentRow(1); dialog.move(first=True)
@@ -110,7 +139,7 @@ def test_late_draft_detail_cannot_restore_filtered_result(tmp_path, monkeypatch)
             entered.set(); assert release.wait(5); return original(service, *args)
         monkeypatch.setattr(Production, 'detail', delayed)
         ui.show_task(); assert entered.wait(2)
-        w.search.setText('不存在的商品'); release.set(); settle(w)
+        ui.search.setText('不存在的商品'); release.set(); settle(w)
         assert ui.tasks.count() == 0 and ui.detail is None and ui.gallery.count() == 0
     finally: release.set(); settle(w); window.close(); w.close_service()
 

@@ -1,7 +1,7 @@
 """Layout for the real production workspace; business controllers remain shared."""
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget, QCheckBox)
+    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget, QCheckBox, QLineEdit)
 
 
 def build_workspace(ui):
@@ -22,6 +22,11 @@ def build_workspace(ui):
     ui.products.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed); top.addWidget(ui.products,1)
     if manual_notes.ENABLED: ui.products.hide()
     ui.new_note_button=button('新建笔记',ui.new_plan,top); top.addStretch()
+    top.addWidget(QLabel('搜索任务'))
+    ui.search = QLineEdit(); ui.search.setAccessibleName('搜索任务')
+    ui.search.setPlaceholderText('标题、名称或 ID'); ui.search.setClearButtonEnabled(True)
+    ui.search.setFixedWidth(180); top.addWidget(ui.search)
+    ui.search.textChanged.connect(ui.filter_product)
     ui.review_button = QPushButton(ui); ui.review_button.hide()
     ui.summary = QLabel(); ui.summary.setWordWrap(True); layout.addWidget(ui.summary)
 

@@ -418,8 +418,8 @@ class ContentWorkspace:
                 else:
                     ui.filter_product()
                 if remaining and not ui.tasks.count():
-                    with QSignalBlocker(ui.host.search), QSignalBlocker(ui.queue_only):
-                        ui.host.search.clear();ui.queue_only.setChecked(False)
+                    with QSignalBlocker(ui.search), QSignalBlocker(ui.queue_only):
+                        ui.search.clear();ui.queue_only.setChecked(False)
                     ui.filter_product()
             self.refresh(); self.message.setText('本篇成稿已确认并加入本次清单，尚未发布。')
         ui.host.busy(work, ready, lambda exc: self.message.setText('未完成确认：'+str(exc)), controls=ui.local_controls()+[ui.copy,self.primary])

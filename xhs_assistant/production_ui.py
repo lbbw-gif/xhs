@@ -437,7 +437,7 @@ class ProductionWidget(QWidget):
             with QSignalBlocker(self.task_filter):
                 self.task_filter.setCurrentIndex(self.task_filter.findData(current['task_category']))
             self.active_filter = current['task_category']
-        text = self.host.search.text().strip().casefold()
+        text = self.search.text().strip().casefold()
         wanted = [r for r in self.records if r['product_id'] == self.products.currentData() and self.matches_task_filter(r)
                   and (not text or text in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold())]
         if [r['id'] for r in wanted] == [self.tasks.item(i).data(Qt.UserRole)['id'] for i in range(self.tasks.count())]: return
@@ -565,7 +565,7 @@ class ProductionWidget(QWidget):
         self.active_queue_only = self.queue_only.isChecked()
         with QSignalBlocker(self.tasks):
             self.tasks.clear()
-            key = self.products.currentData(); text = self.host.search.text().strip().casefold()
+            key = self.products.currentData(); text = self.search.text().strip().casefold()
             for r in self.records:
                 mode = self.task_filter.currentData()
                 if not self.matches_task_filter(r): continue
@@ -581,7 +581,8 @@ class ProductionWidget(QWidget):
 
     def render_summary(self):
         self.empty_tasks.setVisible(self.tasks.count() == 0)
-        self.empty_tasks.setText('当前筛选下暂无笔记。\n可切换分类、取消“仅看本次清单”，或新建笔记。')
+        self.empty_tasks.setText('没有符合搜索条件的任务。\n可清空右上角的搜索词。' if self.search.text().strip()
+                                 else '当前筛选下暂无笔记。\n可切换分类、取消“仅看本次清单”，或新建笔记。')
         s = self.stats.get(self.products.currentData())
         if s:
             published = (f"已采集 {s['collected']} 篇，补采未完成" if s['published'] is None
@@ -616,8 +617,8 @@ class ProductionWidget(QWidget):
         self.host.plan_form.exec()
 
     def creation_finished(self, keys):
-        with QSignalBlocker(self.host.search), QSignalBlocker(self.task_filter):
-            self.host.search.clear()
+        with QSignalBlocker(self.search), QSignalBlocker(self.task_filter):
+            self.search.clear()
             self.task_filter.setCurrentIndex(self.task_filter.findData('制作中'))
         with QSignalBlocker(self.queue_only): self.queue_only.setChecked(False)
         self.active_filter='制作中'; self.active_queue_only=False
@@ -703,7 +704,7 @@ class ProductionWidget(QWidget):
 
     def local_controls(self):
         # Keep the current copy editor and images visible and usable during a save.
-        return [self.tasks, self.products, self.host.tracks, self.host.search, *self.host.navigation.controls,
+        return [self.tasks, self.products, self.host.tracks, self.search, *self.host.navigation.controls,
                 *self.image_pane.findChildren(QPushButton),
                 *self.image_file_tools.findChildren(QPushButton), *self.image_order_tools.findChildren(QPushButton),
                 self.version_dialog, self.restore_dialog, self.skill_workspace,

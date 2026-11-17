@@ -11,12 +11,12 @@ from xhs_assistant.importers import Candidate, ImageInput
 def test_direct_create_clears_filters_and_selects_first(tmp_path):
     w=MainWindow(Runtime(tmp_path/'data'));h=w.library;p=h.production
     try:
-        track,_,product,_=seed(h,tmp_path);h.search.setText('无匹配');p.task_filter.setCurrentIndex(p.task_filter.findData('已发布'))
+        track,_,product,_=seed(h,tmp_path);p.search.setText('无匹配');p.task_filter.setCurrentIndex(p.task_filter.findData('已发布'))
         form=h.plan_form;form.sync();form.quantity.setValue(3)
         form.preview();settle(h)
         keys=h.service.query('SELECT id FROM drafts ORDER BY rowid')
         assert p.copy.key==keys[0]['id'] and p.tasks.count()==3
-        assert not h.search.text() and p.task_filter.currentData()=='制作中'
+        assert not p.search.text() and p.task_filter.currentData()=='制作中'
         assert not p.queue_only.isChecked()
         assert p.queue_hint.text()=='已创建 3 篇笔记。'
         assert len(p.resample_button.menu().actions())==6

@@ -201,7 +201,6 @@ class LibraryWidget(QWidget):
         self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作与图文编排')
         from .operation_log_ui import OperationLogWidget
         self.operation_log=OperationLogWidget(self);self.tabs.addTab(self.operation_log,'操作日志')
-        self.search.textChanged.connect(self.production.filter_product)
         settings=QWidget();sv=QVBoxLayout(settings);self.path_label=QLabel();self.path_label.setWordWrap(True);sv.addWidget(self.path_label)
         sv.addWidget(QLabel('完整备份包含商品、笔记、图片及关联关系。恢复到新目录后可以切换使用。'))
         button('创建完整备份',self.backup,sv);button('从备份恢复到新目录',self.restore,sv);button('切换数据目录',self.switch_directory,sv);button('检查素材完整性',self.audit,sv);sv.addStretch();self.tabs.addTab(settings,'数据与备份')
