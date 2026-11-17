@@ -49,6 +49,43 @@ def package_version(version, profile):
     return sha256(encode([version, 'live-format-v1', profile]).encode('utf-8')).hexdigest()
 
 
+def distribution_versions(review, batch, product_id):
+    legacy = sha256(encode([review, batch]).encode('utf-8')).hexdigest()
+    versions = [legacy]
+    if product_id:
+        for format_name in ('商品ID.txt', '发布文案.txt+商品ID'):
+            versions.append(sha256(encode([legacy, format_name, product_id]).encode('utf-8')).hexdigest())
+    return versions
+
+
+def dispatched_drafts(c, track):
+    """Read successful local deliveries, including packages predating per-note history."""
+    sent = {key for (key,) in c.execute("""
+        SELECT d.id FROM drafts d WHERE d.track_id=? AND (
+            EXISTS (SELECT 1 FROM app_meta m WHERE m.key='mobile_last_dispatch:' || d.id
+                    AND m.value<>'{}')
+            OR EXISTS (SELECT 1 FROM qianfan_dispatch q WHERE q.draft_id=d.id))
+        """, (track,))}
+    for key, review, snapshot, batch in c.execute("""
+        SELECT d.id, r.id, r.snapshot, m.value FROM drafts d
+        JOIN reviews r ON r.draft_id=d.id
+        JOIN app_meta m ON m.key='mobile_live_review:' || r.id
+        WHERE d.track_id=?
+        """, (track,)):
+        if key in sent:
+            continue
+        snapshot = json.loads(snapshot)
+        product_id = (snapshot['product'].get('external_id') or '').strip()
+        if snapshot.get('publication_mode') == 'manual_no_product':
+            product_id = ''
+        for version in distribution_versions(review, json.loads(batch), product_id):
+            records = get_meta(c, 'mobile_dispatch:' + version, {})
+            if any(r.get('state') in ('written', 'existing') for r in records.values()):
+                sent.add(key)
+                break
+    return sent
+
+
 class MobileDistribution:
     def __init__(self, library):
         self.library = library
@@ -183,15 +220,10 @@ class MobileDistribution:
             return None
         if verify and Review(self.library).errors(snapshot):
             return None
-        legacy_version = sha256(encode([review, batch]).encode('utf-8')).hexdigest()
-        versions = [legacy_version]
         product_id = (snapshot['product'].get('external_id') or '').strip()
         if snapshot.get('publication_mode') == 'manual_no_product':
             product_id = ''
-        if product_id:
-            # Keep prior package formats available for history, but send the merged format.
-            versions.append(sha256(encode([legacy_version, '商品ID.txt', product_id]).encode('utf-8')).hexdigest())
-            versions.append(sha256(encode([legacy_version, '发布文案.txt+商品ID', product_id]).encode('utf-8')).hexdigest())
+        versions = distribution_versions(review, batch, product_id)
         return snapshot, files, batch['files'], versions[-1], product_id, versions
 
     def ready(self, track, key, motion):

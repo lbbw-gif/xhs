@@ -588,12 +588,11 @@ class ProductionWidget(QWidget):
             published = (f"已采集 {s['collected']} 篇，补采未完成" if s['published'] is None
                          else f"{s['published']} 篇（截至 {s['through']}）")
             records = [r for r in self.records if r['product_id'] == self.products.currentData()]
-            posted = sum(r.get('task_category') == '已发布' for r in records)
             queued = sum(bool(r.get('in_queue')) for r in records)
-            making = sum(r.get('task_category') == '制作中' for r in records)
-            ready = sum(r.get('task_category') == '待发布' for r in records)
-            uncertain = sum(r.get('task_category') == '待核实' for r in records)
-            self.summary.setText(f'历史发布：{published}　当前任务：制作中 {making} · 待发布 {ready} · 已发布 {posted} · 待核实 {uncertain}　｜　本次清单 {queued}')
+            from .task_status import TASK_FILTERS
+            counts = ' · '.join(f"{label} {sum(r.get('task_category') == value for r in records)}"
+                                for label, value in TASK_FILTERS if value != 'all')
+            self.summary.setText(f'历史发布：{published}　当前任务：{counts}　｜　本次清单 {queued}')
         else: self.summary.setText('先在商品库添加当前赛道的商品。')
 
     def new_plan(self):

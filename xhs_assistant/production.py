@@ -243,10 +243,14 @@ class Production:
             FROM drafts d JOIN products p ON p.id=d.product_id JOIN plan_items pi ON pi.id=d.item_id
             JOIN production_plans pl ON pl.id=pi.plan_id WHERE d.track_id=? ORDER BY d.rowid DESC''', (track,))
         from .content_audits import status
-        audits=self.db.submit(lambda c:{r['id']:status(c,r['id']) for r in records}).result()
+        from .mobile_distribution import dispatched_drafts
+        audits, sent = self.db.submit(
+            lambda c: ({r['id']: status(c, r['id']) for r in records}, dispatched_drafts(c, track))
+        ).result()
         for record in records:
             value=audits[record['id']]
-            record.update(copy_confirmed=value['copy'],images_confirmed=value['images'])
+            record.update(copy_confirmed=value['copy'], images_confirmed=value['images'],
+                          mobile_dispatched=record['id'] in sent)
             if record['review_state']=='可用成稿' and not all(value.values()):record['review_state']='待审核'
         return [decorate(record) for record in records]
 

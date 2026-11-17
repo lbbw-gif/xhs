@@ -69,6 +69,7 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     assert distribution.ready(*context)
     assert all(not list(root.iterdir()) for root in roots)
     assert not library.query('SELECT * FROM publication_queue')
+    assert production.list_drafts(track)[0]['task_category'] == '待发布'
 
     writer = MobileDistribution._write_note
     from hashlib import sha256
@@ -84,6 +85,7 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
         a['id']: dict(folder=a['folder'], state='written', time=legacy_time),
     })).result()
     assert distribution.last_dispatch(*context)[a['id']][a['folder']] == legacy_time
+    assert production.list_drafts(track)[0]['task_category'] == '已分发'
     with pytest.raises(ValueError, match='一个账号目录'):
         distribution.distribute(*context, [a, b])
 
@@ -126,6 +128,71 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     Copywriting(library).save(track, key, 1, {'title': '修改后的标题'})
     assert not distribution.ready(*new_context)
     assert not list(roots[2].iterdir())
+
+
+def test_task_list_moves_after_mobile_dispatch_and_recovers_after_restart(scene, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+    from uuid import uuid4
+    from test_production_ui import settle
+    from xhs_assistant.app import MainWindow
+    from xhs_assistant.library import now
+    from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
+    from xhs_assistant.storage import Runtime
+
+    runtime, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    live_ready(library, track, key)
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'], live_motion='缓慢放大')
+    phone = MobileDistribution(library).save_account('测试手机')
+    monkeypatch.setattr(MobileDistributionDialog, 'exec', lambda self: QDialog.Accepted)
+    monkeypatch.setattr(MobileDistributionDialog, 'selected', lambda self: [phone])
+
+    window = MainWindow(runtime)
+    host = window.library
+    ui = host.production
+    try:
+        settle(host)
+        assert host.navigate('任务编排')
+        ui.task_filter.setCurrentIndex(ui.task_filter.findData('待发布'))
+        settle(host)
+        assert ui.tasks.count() == 1 and ui.copy.key == key
+        ui.content_flow.switch(3)
+        assert ui.content_flow.state['mobile_confirmed']
+        with monkeypatch.context() as patch:
+            def fail_write(*args):
+                raise OSError('模拟写入失败')
+            patch.setattr(MobileDistribution, '_write_note', staticmethod(fail_write))
+            ui.content_flow.distribute_mobile()
+            settle(host)
+            assert ui.task_filter.currentText() == '待分发' and ui.tasks.count() == 1
+        ui.content_flow.distribute_mobile()
+        settle(host)
+        assert ui.task_filter.currentText() == '已分发' and ui.copy.key == key
+        assert '已分发 1' in ui.summary.text()
+        assert list(Path(phone['folder']).iterdir())
+    finally:
+        window.close()
+        host.close_service()
+
+    restarted = MainWindow(Runtime(runtime.root))
+    host = restarted.library
+    ui = host.production
+    try:
+        settle(host)
+        assert host.navigate('任务编排')
+        ui.task_filter.setCurrentIndex(ui.task_filter.findData('已分发'))
+        settle(host)
+        assert ui.tasks.count() == 1 and ui.copy.key == key
+        host.runtime.db.submit(lambda c: c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
+            (uuid4().hex, key, 'succeeded', '模拟确认', now()))).result()
+        ui.refresh_review_states()
+        assert ui.task_filter.currentText() == '已发布' and ui.copy.key == key
+        assert '已分发 0' in ui.summary.text()
+    finally:
+        restarted.close()
+        host.close_service()
 
 
 def test_reuses_legacy_live_files_without_writing_to_legacy_directory(scene):

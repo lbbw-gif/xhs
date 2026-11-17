@@ -36,7 +36,10 @@ def build_workspace(ui):
     tasks = QVBoxLayout(ui.task_pane); tasks.setContentsMargins(12,12,12,12);tasks.setSpacing(8)
     heading = QLabel('任务清单');heading.setObjectName('sectionHeading');tasks.addWidget(heading)
     ui.task_filter = QComboBox();ui.task_filter.setAccessibleName('任务状态筛选')
-    for label,value in [('制作中','制作中'),('待发布','待发布'),('已发布','已发布'),('待核实','待核实'),('全部','all')]:ui.task_filter.addItem(label,value)
+    from .task_status import TASK_FILTERS
+    for label, value in TASK_FILTERS:
+        ui.task_filter.addItem(label, value)
+    ui.task_filter.setToolTip('已分发表示至少一次成功写入手机同步目录。已发布以采集或网页发布结果为准。')
     tasks.addWidget(ui.task_filter)
     ui.queue_only = QCheckBox('仅看本次清单'); tasks.addWidget(ui.queue_only)
     ui.queue_only.setToolTip('与上方状态筛选同时生效；选择“全部”可查看本次清单中的所有笔记。')

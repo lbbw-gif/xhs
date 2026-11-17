@@ -1,6 +1,7 @@
 """Task rows keep selection separate from processing checkboxes."""
 from PySide6.QtCore import Qt, Signal, QSignalBlocker, QSize, QRect
 from PySide6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QStyledItemDelegate, QStyle, QStyleOptionViewItem
+from .task_status import TASK_LABELS
 
 
 class TaskTable(QTableWidget):
@@ -81,6 +82,7 @@ class TaskCardDelegate(QStyledItemDelegate):
         painter.setPen(QColor('#58677A'))
         mode='铺品' if record.get('mode')=='spread' else '怼款'
         status=record.get('task_category',record.get('publication_status','未发布'))
+        status=TASK_LABELS.get(status,status)
         lines=[f"{mode} · {status} · 成品 {record.get('result_count',0)}/{record.get('image_count',0)}",
                record.get('pending_step') or index.siblingAtColumn(6).data() or '未处理',
                ('本次清单 · ' if record.get('in_queue') else '')+(record.get('skill_status') or '任务 '+record.get('id','')[:8])]

@@ -942,7 +942,7 @@ class ContentWorkspace(LegacyFlow):
         accounts = dialog.selected()
 
         def done(results):
-            self.refresh()
+            ui.refresh_review_states()
             labels = {'written': '已写入同步目录', 'existing': '已有相同版本', 'failed': '写入失败'}
             self.message.setText('；'.join(f'{item["name"]} · {labels[item["state"]]}'
                                           for item in results))
