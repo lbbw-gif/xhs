@@ -94,9 +94,14 @@ def _app1(jpeg, payload):
 
 def without_motion_index(cover):
     """Remove the Google video index before appending a vendor-specific trailer."""
-    start, end, raw = _xmp_segment(cover)
+    segment = _xmp_segment(cover)
+    if segment is None:
+        return cover
+    start, end, raw = segment
     packet = ET.fromstring(raw)
     rdf = packet.find(f".//{RDF}RDF")
+    if rdf is None:
+        return cover
     for description in list(rdf):
         if f"{CAMERA}MotionPhoto" in description.attrib:
             rdf.remove(description)

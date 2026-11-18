@@ -16,7 +16,7 @@ from .topic_ui import TopicEditor
 from .codex_jobs import CodexJobs
 from .codex_runtime import CodexRuntime, settings, validate_settings, DEFAULTS
 from .local_live import MOTIONS
-from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, batch_profile
+from .note_android_live import DEFAULT_MOTION, NoteAndroidLive
 from .mobile_distribution import MobileDistribution
 from . import image_creative, manual_notes
 
@@ -222,6 +222,8 @@ class UnifiedPanel(QWidget):
         menu.addAction('直接使用当前文案（跳过 AI）',self.confirm_current_copy)
         menu.addAction('审核确认当前全部图片（导入 / 旧包）',self.confirm_current_images)
         menu.addAction('重新准备 Codex 任务包',self.new_batch)
+        self.restore_images_action=menu.addAction('恢复上一任务包的图片候选',self.restore_previous_images)
+        menu.aboutToShow.connect(self.update_restore_images_action)
         self.more=more
         self.splitter=QSplitter(Qt.Horizontal);self.splitter.setChildrenCollapsible(False)
         self.stage_scroll=QScrollArea();self.stage_scroll.setWidgetResizable(True);self.stage_scroll.setFrameShape(QScrollArea.NoFrame)
@@ -267,7 +269,6 @@ class UnifiedPanel(QWidget):
             grid.addWidget(current,row*2+1,0);grid.addWidget(candidate,row*2+1,1)
             self.candidates[field]=candidate;candidate.textChanged.connect(self.candidate_changed)
             current.textChanged.connect(self.paint_later)
-            current.textChanged.connect(self.current_changed)
         grid.setColumnStretch(0,1);grid.setColumnStretch(1,1);grid.setRowStretch(3,1)
         a=self.ui.copy.editors['body'].verticalScrollBar();b=self.candidates['body'].verticalScrollBar()
         def sync(source,target):
@@ -287,6 +288,7 @@ class UnifiedPanel(QWidget):
         self.copy_feedback_panel.hide();self.copy_feedback_toggle.toggled.connect(self.toggle_copy_feedback)
         buttons=QHBoxLayout();outer.addLayout(buttons)
         self.confirm_generate=action('确认文案并生成图片',self.generate_images,buttons)
+        self.confirm_edited=action('确认当前文案',self.confirm_current_copy,buttons)
         self.adopt_images_button=action('审核采用全部图片',self.adopt_images,buttons)
         self.generate=action('生成文案',self.generate_copy,buttons)
         buttons.addStretch();self.status_label=text('');buttons.addWidget(self.status_label,1)
@@ -433,12 +435,6 @@ class UnifiedPanel(QWidget):
     def candidate_changed(self):
         if self.loading or not self.candidate:return
         self.dirty=True;self.save_timer.start();self.paint();self.status()
-
-    def current_changed(self):
-        if self.ui.copy.loading:return
-        record=self.runtime.record
-        if record and record['kind']=='image' and self.ui.detail and self.jobs.batch(record['batch_id'])['draft_id']==self.ui.detail['draft']['id']:
-            self.queue=[];self.runtime.stop('当前文案已修改，图片处理停止；请重新审核文案。')
 
     def flush(self):
         self.save_timer.stop()
@@ -612,6 +608,13 @@ class UnifiedPanel(QWidget):
 
     def new_batch(self):self.execute(self.prepare)
 
+    def update_restore_images_action(self):
+        self.restore_images_action.setVisible(bool(self.batch and self.jobs.previous_image_batch(self.batch)))
+
+    def restore_previous_images(self):
+        if self.execute(lambda: self.jobs.restore_previous_images(self.batch['id'])):
+            self.flow.message.setText('已恢复上一任务包的图片候选和重做勾选。')
+
     def generate_copy(self):
         def start():
             key=self.ensure_batch();fields=[f for f,c in self.scopes.items() if c.isChecked()]
@@ -635,7 +638,13 @@ class UnifiedPanel(QWidget):
     def workflow_state(self):
         """Read persisted approvals and current candidate identities for UI and actions."""
         from .content_audits import status
-        audit=self.ui.host.service.db.submit(lambda c:status(c,self.key)).result() if self.ui.detail else {}
+        def read(c):
+            audit = status(c,self.key)
+            audit['previous_copy_confirmation'] = bool(c.execute(
+                'SELECT 1 FROM content_confirmations WHERE draft_id=? AND copy_revision IS NOT NULL',
+                (self.key,)).fetchone())
+            return audit
+        audit=self.ui.host.service.db.submit(read).result() if self.ui.detail else {}
         copies=self.jobs.copies(self.batch['id']) if self.batch else []
         candidate=next((v for v in copies if v['id']==self.candidate),None)
         reviewing=bool(candidate and (candidate['adopted_revision'] is None or self.dirty))
@@ -647,6 +656,7 @@ class UnifiedPanel(QWidget):
         pending=[s['id'] for s in self.slots if not ready(s)]
         missing=[s['id'] for s in self.slots if choices.get(s['id'],{}).get('selected_id') not in images]
         return dict(copy=bool(audit.get('copy') and not self.ui.copy.dirty),images=bool(audit.get('images')),
+                    previous_copy_confirmation=bool(audit.get('previous_copy_confirmation')),
                     reviewing=reviewing,pending=pending,missing=missing,ready=bool(self.slots) and not pending,
                     marked=sum(bool(choices.get(s['id'],{}).get('redo')) for s in self.slots))
 
@@ -741,18 +751,25 @@ class UnifiedPanel(QWidget):
             source=copy.state['sources'].get(field) if copy.state else None
             command.setEnabled(bool(available and not busy and copy.future is None
                                     and copy.key==self.key and source and source[field].strip()))
-        for control in (self.generate,self.confirm_generate,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button,self.creative_controls):control.setEnabled(available and not busy)
+        for control in (self.generate,self.confirm_generate,self.confirm_edited,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button,self.creative_controls):control.setEnabled(available and not busy)
         stage=self.workflow_state()
         self.generate.setVisible(bool(self.ui.detail) and not busy)
-        self.generate.setText('重新生成文案' if self.candidate or stage['copy'] else '生成文案')
+        self.generate.setText('重新生成文案' if self.candidate or stage['previous_copy_confirmation'] else '生成文案')
+        self.confirm_edited.setVisible(not busy and stage['previous_copy_confirmation'] and not stage['copy'])
         self.confirm_generate.setVisible(not busy and (stage['reviewing'] or (stage['copy'] and bool(stage['missing']))))
         self.confirm_generate.setText(('确认文案并生成图片' if stage['pending'] else '确认文案') if stage['reviewing'] else '生成图片')
-        self.adopt_images_button.setVisible(not busy and stage['copy'] and not stage['reviewing'] and stage['ready'] and not stage['images'])
+        self.adopt_images_button.setVisible(not busy and stage['ready'] and not stage['images'])
         primary = self.confirm_generate if not self.confirm_generate.isHidden() else (
+            self.confirm_edited if not self.confirm_edited.isHidden() else
             self.adopt_images_button if not self.adopt_images_button.isHidden() else self.generate
         )
-        for control in (self.confirm_generate, self.adopt_images_button, self.generate):
+        reviewed = stage['copy'] and stage['images']
+        if reviewed:
+            primary = None
+        for control in (self.confirm_generate, self.confirm_edited, self.adopt_images_button, self.generate):
             name = 'flowPrimary' if control is primary else ''
+            if reviewed and control is self.generate:
+                name = 'flowTextAction'
             if control.objectName() != name:
                 control.setObjectName(name)
                 control.style().unpolish(control)
@@ -1150,8 +1167,7 @@ class ContentWorkspace(LegacyFlow):
         draft = ui.detail['draft']
         context = (draft['track_id'], draft['id'], self.live_motion.currentText())
         service = MobileDistribution(ui.host.service)
-        profile = batch_profile(NoteAndroidLive(ui.host.service, draft['id']).saved_batch())
-        dialog = MobileDistributionDialog(ui, service, ui.copy.values()['title'], profile)
+        dialog = MobileDistributionDialog(ui, service, ui.copy.values()['title'])
         if dialog.exec() != QDialog.Accepted:
             return
         accounts = dialog.selected()
@@ -1159,7 +1175,7 @@ class ContentWorkspace(LegacyFlow):
         def done(results):
             ui.refresh_review_states()
             labels = {'written': '已写入同步目录', 'existing': '已有相同版本', 'failed': '写入失败'}
-            self.message.setText('；'.join(f'{item["name"]} · {labels[item["state"]]}'
+            self.message.setText('；'.join(f'{item["name"]} · {item.get("error") or labels[item["state"]]}'
                                           for item in results))
 
         ui.host.busy(lambda: service.distribute(*context, accounts), done,

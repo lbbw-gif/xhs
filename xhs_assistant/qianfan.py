@@ -12,6 +12,12 @@ BEIJING = timezone(timedelta(hours=8))
 NOTE_ID = re.compile(r'[0-9a-f]{24}')
 
 
+def misread_note_id(note_id, account_id, account_name):
+    """Identify the old parser's `笔记ID：<note_id>` misread."""
+    prefix = re.match(r'[0-9]+', note_id)
+    return account_name == '笔记' and prefix is not None and str(account_id) == prefix[0]
+
+
 def install(c):
     c.execute('''CREATE TABLE IF NOT EXISTS qianfan_notes (
         id TEXT PRIMARY KEY, account_id TEXT NOT NULL, account_name TEXT NOT NULL,
@@ -32,13 +38,48 @@ def install(c):
         PRIMARY KEY(draft_id, version, account_id))''')
 
 
-def day(value):
+def beijing_time(value):
     parsed = datetime.fromisoformat(value)
-    return (parsed.astimezone(BEIJING) if parsed.tzinfo else parsed).date()
+    return parsed.astimezone(BEIJING) if parsed.tzinfo else parsed.replace(tzinfo=BEIJING)
+
+
+def day(value):
+    return beijing_time(value).date()
 
 
 def title_key(title):
     return ' '.join(unicodedata.normalize('NFC', title).split())
+
+
+def collected_accounts(c):
+    accounts = {}
+    for note_id, account_id, name in c.execute('SELECT id,account_id,account_name FROM qianfan_notes'):
+        name = name.strip()
+        if not name or misread_note_id(note_id, account_id, name):
+            continue
+        identities = accounts.setdefault(name, set())
+        if account_id:
+            identities.add(account_id)
+    return accounts
+
+
+def nickname_key(name):
+    return 'nickname:' + name
+
+
+def matching_dispatches(c, note, accounts):
+    name = note['account_name'].strip()
+    known = accounts.get(name, set())
+    keys = set()
+    if note['account_id']:
+        keys.add(note['account_id'])
+    elif len(known) == 1:
+        keys.update(known)
+    if name and len(known) <= 1:
+        keys.add(nickname_key(name))
+    return [d for d in rows(c, '''SELECT d.* FROM qianfan_dispatch d JOIN qianfan_products p
+        ON p.product_id=d.product_id WHERE p.note_id=? ORDER BY d.sent_at DESC''', (note['id'],))
+        if d['account_id'] in keys]
 
 
 def yesterday():
@@ -87,14 +128,16 @@ def associate(c, note, draft, snapshot):
 def reconcile(c):
     matches = {}
     owners = {}
+    accounts = collected_accounts(c)
     for note in rows(c, 'SELECT * FROM qianfan_notes WHERE draft_id IS NULL'):
-        dispatches = rows(c, '''SELECT d.* FROM qianfan_dispatch d JOIN qianfan_products p
-            ON p.product_id=d.product_id WHERE p.note_id=? AND d.account_id=?''',
-                          (note['id'], note['account_id']))
+        if misread_note_id(note['id'], note['account_id'], note['account_name']):
+            continue
+        dispatches = matching_dispatches(c, note, accounts)
         for dispatch in dispatches:
-            if day(dispatch['sent_at']) != day(note['published_at']) or not title_key(dispatch['title']):
-                continue
-            if title_key(dispatch['title']) != title_key(note['title']):
+            sent = beijing_time(dispatch['sent_at'])
+            published = beijing_time(note['published_at'])
+            if (sent.date() != published.date() or sent > published or not title_key(dispatch['title'])
+                    or title_key(dispatch['title']) != title_key(note['title'])):
                 continue
             draft = dispatch['draft_id']
             matches.setdefault(note['id'], (note, {}))[1].setdefault(draft, {})[dispatch['version']] = dispatch
@@ -126,12 +169,15 @@ class Qianfan:
             for entry in entries:
                 note_id = entry['id']
                 products = set(entry['products'])
-                if not NOTE_ID.fullmatch(note_id) or not str(entry['account_id']).isdigit() or not products or any(
-                        not NOTE_ID.fullmatch(product) for product in products):
+                account_id = str(entry.get('account_id') or '')
+                account_name = entry['account_name'].strip()
+                if (not NOTE_ID.fullmatch(note_id) or not account_name or (account_id and not account_id.isdigit())
+                        or misread_note_id(note_id, account_id, account_name) or not products or any(
+                        not NOTE_ID.fullmatch(product) for product in products)):
                     raise ValueError('千帆结果缺少有效的笔记、账号或商品 ID。')
                 if day(entry['published_at']) != target_date:
                     continue
-                fields = (str(entry['account_id']), entry['account_name'], entry['title'], entry['published_at'])
+                fields = (account_id, account_name, entry['title'], entry['published_at'])
                 previous = checked.setdefault(note_id, (fields, set()))
                 if previous[0] != fields:
                     raise ValueError('同批笔记信息冲突。')
@@ -140,12 +186,23 @@ class Qianfan:
         def save(c):
             c.execute('BEGIN IMMEDIATE')
             for note_id, (fields, products) in checked.items():
-                previous = c.execute('SELECT account_id FROM qianfan_notes WHERE id=?', (note_id,)).fetchone()
-                if previous and previous[0] != fields[0]:
-                    raise ValueError('笔记所属账号与已有台账冲突。')
+                previous = c.execute('''SELECT account_id,account_name,published_at,draft_id
+                    FROM qianfan_notes WHERE id=?''', (note_id,)).fetchone()
+                account_id = fields[0]
+                if previous and previous[0]:
+                    mistaken = misread_note_id(note_id, previous[0], previous[1])
+                    if mistaken and previous[3]:
+                        # The manual association and its publication evidence take precedence.
+                        continue
+                    if mistaken and previous[2] != fields[3]:
+                        raise ValueError('旧账号记录与本次核验的信息不一致。')
+                    if not mistaken and account_id and previous[0] != account_id:
+                        raise ValueError('笔记所属账号与已有台账冲突。')
+                    if not mistaken:
+                        account_id = previous[0]
                 c.execute('''INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at)
-                    VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET account_name=excluded.account_name,
-                    title=excluded.title,published_at=excluded.published_at''', (note_id, *fields))
+                    VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET account_id=excluded.account_id,account_name=excluded.account_name,
+                    title=excluded.title,published_at=excluded.published_at''', (note_id, account_id, *fields[1:]))
                 c.executemany('INSERT OR IGNORE INTO qianfan_products VALUES (?,?)',
                               [(note_id, product) for product in products])
             c.execute('INSERT INTO qianfan_runs(target,actual,collected,state,count,reason) VALUES (?,?,?,?,?,?)',

@@ -86,11 +86,11 @@ class CodexJobs:
         return values
 
     @staticmethod
-    def guard(c,batch,idle=False,slot=None):
+    def guard(c,batch,idle=False,slot=None,copy_revision=None):
         """Repeat the package checkpoint inside the transaction that mutates it."""
         from .content_audits import product,media
         live=rows(c,'SELECT * FROM codex_batches WHERE id=?',(batch['id'],))
-        if not live or not live[0]['active'] or any(live[0][k]!=batch[k] for k in ('request_sha','copy_revision','media')):
+        if not live or not live[0]['active'] or any(live[0][k]!=batch[k] for k in ('request_sha','media')):
             raise ValueError('Codex 任务包已变化，请重新查看。')
         if product(c,batch['draft_id'])!=json.loads(batch['request'])['product']:
             raise ValueError('商品资料已变化，请重新准备任务包。')
@@ -98,12 +98,14 @@ class CodexJobs:
         matching_media(c,batch,current)
         if slot is not None and not any(s['id']==slot for s in current):
             raise ValueError('本轮目标图片已移除。')
-        copy=c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(batch['draft_id'],)).fetchone()
-        if not copy or copy[0]!=batch['copy_revision']:raise ValueError('当前文案已变化，请重新准备任务包。')
+        if copy_revision is not None:
+            current=c.execute('SELECT revision FROM copy_drafts WHERE draft_id=?',(batch['draft_id'],)).fetchone()
+            if not current or current[0]!=copy_revision:
+                raise ValueError('当前文案已变化，请核对当前文案后继续。')
         if idle and c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND state IN ('queued','running')",(batch['id'],)).fetchone():
             raise ValueError('Codex 仍在运行，请等待或停止后审核。')
 
-    def compatible(self, batch, *, copy=True):
+    def compatible(self, batch):
         if not batch['active']:
             raise ValueError('这是已归档的任务包，请使用当前任务包。')
         detail = self.production.detail(batch['track_id'], batch['draft_id'])
@@ -113,9 +115,46 @@ class CodexJobs:
         current = [s for s in detail['slots'] if s['active']]
         self.db.submit(lambda c: matching_media(c, batch, current)).result()
         current_copy = Copywriting(self.library).get(batch['track_id'], batch['draft_id'])['current']
-        if copy and current_copy['revision'] != batch['copy_revision']:
-            raise ValueError('当前文案已变化，请重新准备 Codex 任务包。')
         return detail, current_copy
+
+    def previous_image_batch(self, batch):
+        """Only offer recovery when the replacement package is still unused."""
+        previous = self.library.query('''SELECT * FROM codex_batches WHERE draft_id=? AND rowid<
+            (SELECT rowid FROM codex_batches WHERE id=?) ORDER BY rowid DESC LIMIT 1''',
+            (batch['draft_id'], batch['id']))
+        if not previous or not self.images(previous[0]['id']) or self.rounds(batch['id']) or self.choices(batch['id']):
+            return None
+        old = previous[0]
+        inputs = lambda item: {k: v for k, v in json.loads(item['request']).items() if k not in ('batch_id', 'original')}
+        if old['active'] or old['media'] != batch['media'] or inputs(old) != inputs(batch):
+            return None
+        return old
+
+    def restore_previous_images(self, key):
+        from .skill_jobs import safe_path, verify_image
+        with self.library.lock:
+            batch = self.batch(key)
+            old = self.previous_image_batch(batch)
+            if not old:
+                raise ValueError('没有与当前空任务包素材一致的上一批图片可恢复。')
+            root = self.directory(old['id'])
+            if sha(root/'request.json') != old['request_sha']:
+                raise ValueError('上一任务包输入清单已变化。')
+            request = json.loads(old['request'])
+            for item in request['references'] + request['targets']:
+                verify_image(safe_path(root,item['path']),item['sha256'])
+            for value in self.images(old['id']):
+                verify_image(safe_path(self.library.root,value['path']),value['sha256'])
+            def save(c):
+                c.execute('BEGIN IMMEDIATE')
+                self.guard(c,batch,idle=True)
+                if c.execute('SELECT 1 FROM codex_rounds WHERE batch_id=? UNION ALL SELECT 1 FROM codex_image_choices WHERE batch_id=?', (key,key)).fetchone():
+                    raise ValueError('当前任务包已有操作记录，无法恢复上一包。')
+                c.execute('UPDATE codex_batches SET active=0 WHERE id=?',(key,))
+                c.execute("""UPDATE codex_batches SET active=1,state='awaiting_review',
+                    message='已恢复上一任务包的图片候选和重做勾选。',updated=? WHERE id=?""",(now(),old['id']))
+                self.guard(c,old,idle=True)
+            self.db.submit(save).result()
 
     def original_target(self,slot,root,position,existing=None):
         from .skill_jobs import verify_image
@@ -184,10 +223,6 @@ class CodexJobs:
                 raise ValueError('任务包输入清单已变化。')
             if kind not in ('copy','image'):
                 raise ValueError('未知 Codex 阶段。')
-            if kind == 'image':
-                from .content_audits import status
-                if not self.db.submit(lambda c: status(c,batch['draft_id'])['copy']).result():
-                    raise ValueError('请先审核确认当前文案，再开始图片。')
             request = json.loads(batch['request'])
             active={s['id']:s for s in detail['slots'] if s['active']}
             targets=[t for t in request['targets'] if t['slot_id'] in active]
@@ -209,6 +244,8 @@ class CodexJobs:
                 product=request['product'], references=request['references'], target=target,
                 instructions=request['instructions'], prompts=request['prompts'], manual=request['manual'])
             payload['product_size'] = request['product_size']
+            if kind == 'copy':
+                payload['copy_revision'] = current['revision']
             if kind=='image' and not request['manual']:
                 payload['image_review_required']=True;payload['wearing_layout_policy']='reference_priority'
                 from . import image_creative
@@ -225,9 +262,12 @@ class CodexJobs:
             payload['request_sha256'] = payload_sha
             def save(c):
                 c.execute('BEGIN IMMEDIATE')
-                self.guard(c,batch,slot=target['slot_id'])
-                if kind=='image' and not status(c,batch['draft_id'])['copy']:
-                    raise ValueError('当前文案尚未审核，请重新确认。')
+                self.guard(c,batch,slot=target['slot_id'],copy_revision=payload.get('copy_revision'))
+                if kind == 'image':
+                    from .content_audits import status
+                    started = c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND kind='image'", (key,)).fetchone()
+                    if not started and not status(c,batch['draft_id'])['copy']:
+                        raise ValueError('请先审核确认当前文案，再开始图片。')
                 if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():
                     raise ValueError('已有 Codex 请求在处理，请等待或停止后再开始。')
                 from .codex_sessions import reserve
@@ -278,7 +318,6 @@ class CodexJobs:
 
     def recover_handoff(self,identity,result):
         from .codex_image_handoff import receive
-        from .content_audits import status
         record=self.round(identity);batch=self.batch(record['batch_id'])
         if record['kind']!='image' or record['state'] in ('queued','running'):raise ValueError('本轮尚未结束，不能恢复图片交接。')
         self.compatible(batch);receive(self,record,result)
@@ -289,7 +328,6 @@ class CodexJobs:
         def save(c):
             c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True,slot=record['slot_id'])
             if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():raise ValueError('请先等待当前请求结束。')
-            if not status(c,batch['draft_id'])['copy']:raise ValueError('文案审核已失效，不能接收旧图片。')
             existing=c.execute('SELECT id FROM codex_image_candidates WHERE round_id=?',(identity,)).fetchone()
             if existing:return existing[0]
             self.library.register(c,[asset]);candidate=uuid4().hex
@@ -342,12 +380,10 @@ class CodexJobs:
             if c.execute('SELECT state FROM codex_rounds WHERE id=?',(identity,)).fetchone()[0] not in ('queued','running'):
                 raise ValueError('本轮已结束。')
             if not error:
-                self.guard(c,batch,slot=request['target']['slot_id'])
+                copy_revision = request.get('copy_revision',batch['copy_revision']) if record['kind']=='copy' else None
+                self.guard(c,batch,slot=request['target']['slot_id'],copy_revision=copy_revision)
                 from .codex_sessions import mark_seeded
                 mark_seeded(c,batch['id'])
-                if record['kind']=='image':
-                    from .content_audits import status
-                    if not status(c,batch['draft_id'])['copy']:raise ValueError('文案审核已失效，图片仅保留日志。')
                 if asset:
                     self.library.register(c,[asset])
                     candidate = uuid4().hex
@@ -355,6 +391,7 @@ class CodexJobs:
                     c.execute('INSERT OR REPLACE INTO codex_image_choices VALUES (?,?,?,0,?)',(batch['id'],record['slot_id'],candidate,''))
                 else:
                     c.execute('INSERT INTO codex_copy_candidates VALUES (?,?,?,?,?,?,?)', (uuid4().hex,batch['id'],identity,encode(values),1,None,now()))
+                    c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?',(copy_revision,batch['id']))
             c.execute('UPDATE codex_rounds SET state=?,result=?,error=?,updated=? WHERE id=?',('succeeded' if not error else state,encode(result or {}),error,now(),identity))
             c.execute('UPDATE codex_batches SET state=?,message=?,updated=? WHERE id=?',('awaiting_review' if not error else state,'候选已返回，请审核' if not error else error,now(),batch['id']))
         with self.library.lock:
@@ -393,15 +430,31 @@ class CodexJobs:
                 raise ValueError('请填写正文与20字以内标题，再审核文案。')
             def save(c):
                 c.execute('BEGIN IMMEDIATE')
-                self.guard(c,batch,idle=True)
+                self.guard(c,batch,idle=True,copy_revision=current['revision'])
                 actual = Copywriting.require(c,batch['track_id'],batch['draft_id'])
-                if actual['revision'] != batch['copy_revision']:
-                    raise ValueError('当前文案已变化。')
                 if selected:
-                    live = rows(c,'SELECT * FROM codex_copy_candidates WHERE id=?',(candidate_id,))[0]
-                    if live['revision'] != selected['revision']:
+                    candidates = rows(c, '''SELECT a.revision,r.request FROM codex_copy_candidates a
+                        JOIN codex_rounds r ON r.id=a.round_id AND r.batch_id=a.batch_id AND r.kind='copy'
+                        WHERE a.id=? AND a.batch_id=?''', (candidate_id, key))
+                    if not candidates or candidates[0]['revision'] != selected['revision']:
                         raise ValueError('候选已变化。')
-                    revision = Copywriting.update(c,batch['draft_id'],actual,values,'采用 Codex 结果 '+candidate_id)
+                    request = json.loads(candidates[0]['request'])
+                    base_revision = request.get('copy_revision')
+                    if base_revision is None:
+                        inputs = request.get('values', {})
+                        revisions = [row[0] for row in c.execute('''SELECT revision FROM copy_history
+                            WHERE draft_id=? AND json_extract(snapshot,'$.title')=?
+                            AND json_extract(snapshot,'$.body')=? AND json_extract(snapshot,'$.topics')=?''',
+                            (batch['draft_id'], *(inputs.get(field) for field in FIELDS)))]
+                        if len(revisions) == 1:
+                            base_revision = revisions[0]
+                    reason = '采用 Codex 结果 '+candidate_id
+                    current_revision = actual['revision']
+                    if current_revision != base_revision and not c.execute('''SELECT 1 FROM copy_history
+                            WHERE draft_id=? AND revision=? AND reason=?''',
+                            (batch['draft_id'], current_revision, reason)).fetchone():
+                        raise ValueError('生成候选后当前文案已变化，请核对并确认当前文案，或重新改写候选。')
+                    revision = Copywriting.update(c,batch['draft_id'],actual,values,reason)
                     c.execute('UPDATE codex_copy_candidates SET adopted_revision=? WHERE id=?',(revision,candidate_id))
                 else:
                     revision = actual['revision']
@@ -457,8 +510,6 @@ class CodexJobs:
                 self.guard(c,batch,idle=True)
                 live_choices={v['slot_id']:v for v in rows(c,'SELECT * FROM codex_image_choices WHERE batch_id=?',(key,))}
                 if live_choices!=choices:raise ValueError('图片选择已变化，请重新审核。')
-                if not content_audits.status(c,batch['draft_id'])['copy']:
-                    raise ValueError('当前文案还未审核确认。')
                 for value in selected:
                     version = value['adopted_version']
                     if not version:

@@ -22,7 +22,7 @@ def reviewed(library,track,key,*,materialize=True):
     progress.confirm(track,key,'image',detail['draft']['revision'])
 
 
-def live_ready(library, track, key, motion='缓慢放大'):
+def live_ready(library, track, key, motion='缓慢放大', *, profile=None):
     """Supply a synthetic completed batch for tests of other production screens."""
     from io import BytesIO
     from PIL import Image
@@ -42,11 +42,13 @@ def live_ready(library, track, key, motion='缓慢放大'):
         buffer = BytesIO()
         with Image.open(library.root / slot['path']) as image:
             image.convert('RGB').save(buffer, 'JPEG')
-        write_motion_photo(service.output, f'{i:02d}', 'universal', buffer.getvalue(),
+        write_motion_photo(service.output, f'{i:02d}', profile or 'universal', buffer.getvalue(),
                            b'\x00\x00\x00\x08ftyp', 3, None)
         name = f'{i:02d}_MP.jpg'
         files[name] = sha(service.output / name)
-    write_json(service.receipt, {'signature': {'format': 1, 'motion': motion,
-               'images': [[row['id'], row['adopted_version_id'], row['sha256']] for row in slots]},
-               'files': files})
+    signature = {'format': 1, 'motion': motion,
+                 'images': [[row['id'], row['adopted_version_id'], row['sha256']] for row in slots]}
+    if profile:
+        signature['profile'] = profile
+    write_json(service.receipt, {'signature': signature, 'files': files})
     return service.output

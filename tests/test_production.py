@@ -96,7 +96,8 @@ def test_qianfan_coverage_zero_and_suggestions_are_distinct(setup, monkeypatch):
     assert s.statistics(track, product, 5)['suggested'] == 2
 
 
-def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch):
+@pytest.mark.parametrize('mode', ['id', 'historical_nickname', 'ambiguous_nickname'])
+def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch, mode):
     from datetime import date
     from xhs_assistant import qianfan
     lib, s, track, _, product, _ = setup
@@ -110,17 +111,85 @@ def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch):
         c.execute('UPDATE products SET external_id=? WHERE id=?', (external, product))
         c.execute('INSERT INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
                   (draft, 'v1', '123', external, title, published, json.dumps(snapshot)))
+        if mode != 'id':
+            c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                      ('c'*24, '123', 'Sylux', '历史笔记', published))
+        if mode == 'ambiguous_nickname':
+            c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                      ('d'*24, '456', 'Sylux', '同名账号的笔记', published))
     lib.db.submit(seed).result()
     ledger = qianfan.Qianfan(lib)
     entry = dict(id='b' * 24, account_id='123', account_name='Sylux', title=title,
                  published_at=published, products=[external])
+    if mode != 'id':
+        del entry['account_id']
     for _ in range(2):
         ledger.ingest('2026-11-13', '2026-11-13', [entry], verified=True)
+    if mode == 'ambiguous_nickname':
+        assert not lib.query('SELECT * FROM publication_records')
+        return
     assert len(lib.query('SELECT * FROM publication_records')) == 1
     assert s.statistics(track, product, 5)['suggested'] == 4
     s.delete_tasks(track, [draft])
-    assert lib.query('SELECT draft_id FROM qianfan_notes') == [{'draft_id': None}]
+    assert lib.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (entry['id'],)) == [{'draft_id': None}]
     assert s.statistics(track, product, 5)['published'] == 1
+
+
+def test_qianfan_recollect_repairs_only_legacy_misread_account(setup, monkeypatch):
+    from datetime import date
+    from xhs_assistant import qianfan
+    lib, *_ = setup
+    target = '2026-11-17'
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date.fromisoformat(target))
+    note = '6a' * 12
+    published = target + 'T15:02:33'
+    lib.db.submit(lambda c: c.execute(
+        'INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)', (note, '6', '笔记', '标题', published))).result()
+    ledger = qianfan.Qianfan(lib)
+    entry = dict(id=note, account_id='18483756605', account_name='测试作者', title='标题',
+                 published_at=published, products=['c'*24])
+    with pytest.raises(ValueError, match='缺少有效'):
+        ledger.ingest(target, target, [dict(entry, account_id='6', account_name='笔记')], verified=True)
+    without_account_id = {key: value for key, value in entry.items() if key != 'account_id'}
+    assert ledger.ingest(target, target, [without_account_id], verified=True) == 1
+    assert lib.query('SELECT account_id,account_name FROM qianfan_notes') == [
+        {'account_id': '', 'account_name': entry['account_name']}]
+    for _ in range(2):
+        assert ledger.ingest(target, target, [entry], verified=True) == 1
+    with pytest.raises(ValueError, match='账号与已有台账冲突'):
+        ledger.ingest(target, target, [dict(entry, account_id='94578757869')], verified=True)
+    assert ledger.ingest(target, target, [without_account_id], verified=True) == 1
+    assert lib.query('SELECT account_id,account_name FROM qianfan_notes') == [
+        {'account_id': entry['account_id'], 'account_name': entry['account_name']}]
+
+
+def test_qianfan_recollect_keeps_linked_legacy_row_and_saves_other_notes(setup, monkeypatch):
+    from datetime import date
+    from xhs_assistant import qianfan
+
+    lib, production, track, _, product, _ = setup
+    draft, = create(production, track, product)
+    target = '2026-11-17'
+    published = target + 'T15:02:33'
+    legacy_note = '6a'*12
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date.fromisoformat(target))
+
+    def seed(c):
+        c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                  (legacy_note, '6', '笔记', '旧笔记', published))
+        qianfan.associate(c, dict(id=legacy_note, account_id='6', account_name='笔记',
+                                  published_at=published, draft_id=None), draft, {'copy': {'title': '旧笔记'}})
+    lib.db.submit(seed).result()
+    evidence = lib.query('SELECT * FROM publication_records')
+    entries = [
+        dict(id='b'*24, account_name='新作者', title='新笔记', published_at=published, products=['c'*24]),
+        dict(id=legacy_note, account_name='已识别作者', title='旧笔记', published_at=published, products=['c'*24]),
+    ]
+    assert qianfan.Qianfan(lib).ingest(target, target, entries, verified=True) == 2
+    assert lib.query('SELECT state,count FROM qianfan_runs') == [{'state': 'complete', 'count': 2}]
+    assert lib.query('SELECT account_name,draft_id FROM qianfan_notes ORDER BY id') == [
+        {'account_name': '笔记', 'draft_id': draft}, {'account_name': '新作者', 'draft_id': None}]
+    assert lib.query('SELECT * FROM publication_records') == evidence
 
 
 def test_thirty_tasks_reuse_references_and_no_publication_capacity(setup):

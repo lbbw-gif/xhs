@@ -64,11 +64,14 @@ def test_initial_generation_review_image_approval_and_invalidated_copy(workspace
     p.adopt_images_button.click();APP.processEvents()
     assert p.flow.state['copy'] and p.flow.state['images'] and p.flow.primary.isEnabled()
     assert p.adopt_images_button.isHidden()
+    assert p.generate.isEnabled() and p.generate.objectName() == 'flowTextAction'
+    assert p.flow.primary.text() == '进入去暗水印' and p.flow.primary.objectName() == 'flowPrimary'
     QTest.mouseClick(p.flow.primary, Qt.LeftButton)
     assert p.flow.index == 2
     p.flow.switch(0)
     ui.copy.editors['body'].setPlainText('手动改稿后需要重新确认');ui.copy.flush();p.flow.refresh()
     assert not p.workflow_state()['copy'] and p.confirm_generate.isHidden()
+    assert p.confirm_edited.objectName() == 'flowPrimary'
     count=len(p.jobs.rounds(p.batch['id']));p.generate_images()
     assert len(p.jobs.rounds(p.batch['id']))==count and not p.runtime.running
 
@@ -82,6 +85,60 @@ def test_explicit_use_current_copy_is_the_only_skip_path(workspace):
     p.confirm_generate.click();finish_images(p)
     rounds=p.jobs.rounds(p.batch['id'])
     assert len(rounds)==2 and all(r['kind']=='image' for r in rounds)
+
+
+def test_edit_during_redo_keeps_queue_and_requires_only_copy_reconfirmation(workspace):
+    _, _, ui, p = workspace
+    p.generate.click()
+    wait(p.runtime)
+    p.confirm_generate.click()
+    finish_images(p)
+    batch = p.batch['id']
+    first, second = [s['id'] for s in p.slots]
+    prior = {v['slot_id']: v['selected_id'] for v in p.jobs.choices(batch)}
+    p.jobs.select_image(batch, first, redo=True)
+    p.jobs.select_image(batch, second, redo=True)
+    p.redo_images()
+    assert p.runtime.running and p.queue == [second]
+    body = '手动修正原有文案'
+    ui.copy.editors['body'].setPlainText(body)
+    assert ui.copy.flush() and p.runtime.running and p.queue == [second]
+    finish_images(p)
+    assert p.batch['id'] == batch
+    assert [r['kind'] for r in p.jobs.rounds(batch)] == ['copy', 'image', 'image', 'image', 'image']
+    assert all(r['state']=='succeeded' for r in p.jobs.rounds(batch))
+    assert all(not v['redo'] and v['selected_id'] != prior[v['slot_id']] for v in p.jobs.choices(batch))
+    assert ui.copy.values()['body'] == body and not p.flow.primary.isEnabled()
+    p.adopt_images_button.click()
+    assert p.workflow_state()['images'] and not p.flow.primary.isEnabled()
+    assert p.confirm_edited.isVisible()
+    p.confirm_edited.click()
+    assert p.flow.primary.isEnabled() and ui.copy.values()['body'] == body
+
+
+def test_recover_empty_replacement_preserves_previous_candidates_and_targeted_redo(workspace):
+    _, _, ui, p = workspace
+    p.confirm_current_copy()
+    p.confirm_generate.click()
+    finish_images(p)
+    old = p.batch['id']
+    first, second = [s['id'] for s in p.slots]
+    p.jobs.select_image(old, second, redo=True, feedback='只重做这一张')
+    choices = {v['slot_id']: v for v in p.jobs.choices(old)}
+    ui.copy.editors['title'].setPlainText('手动改过的标题')
+    p.new_batch()
+    assert p.batch['id'] != old and not p.jobs.images(p.batch['id'])
+    p.update_restore_images_action()
+    assert p.restore_images_action.isVisible()
+    p.restore_images_action.trigger()
+    assert p.batch['id'] == old and ui.copy.values()['title'] == '手动改过的标题'
+    assert {v['slot_id']: v for v in p.jobs.choices(old)} == choices
+    p.redo_images()
+    finish_images(p)
+    after = {v['slot_id']: v for v in p.jobs.choices(old)}
+    assert after[first] == choices[first]
+    assert after[second]['selected_id'] != choices[second]['selected_id']
+    assert p.jobs.rounds(old)[-1]['slot_id'] == second
 
 
 @pytest.mark.parametrize('already_adopted', [False, True])

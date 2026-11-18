@@ -9,8 +9,10 @@ function exact(root, value, selector = 'button, label, span, div, td') {
 }
 
 function panel() {
-  for (let node = exact(document, '笔记列表'); node; node = node.parentElement) {
-    if (exact(node, '笔记信息') && exact(node, '关联商品')) return node;
+  for (const heading of ['商品笔记列表', '笔记列表']) {
+    for (let node = exact(document, heading); node; node = node.parentElement) {
+      if (exact(node, '笔记信息') && exact(node, '关联商品')) return node;
+    }
   }
   return null;
 }
@@ -110,6 +112,16 @@ function noteGrids(root) {
       cell.classList.contains('d-th') && text(cell) === '笔记信息'));
 }
 
+function accountName(lines, noteId) {
+  const noteLabel = lines.findIndex(line => /^笔记\s*ID\s*[:：]\s*[0-9a-f]{24}$/.test(line)
+    && line.endsWith(noteId));
+  if (noteLabel >= 2) return lines[noteLabel - 1];
+
+  const names = lines.slice(1).map(line => /^(.+?)\s*ID\s*[:：]/.exec(line)?.[1].trim())
+    .filter(name => name && !/^(笔记|商品|账号)$/.test(name));
+  if (names.length === 1) return names[0];
+  throw Error('无法唯一核验发布账号昵称。');
+}
 function readPage(root, target) {
   const info = text(root);
   const pagination = info.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/);
@@ -155,16 +167,17 @@ function readPage(root, target) {
     }
     if (!published) throw Error('发布时间无法核验。');
     if (target && !published[0].startsWith(target + ' ')) continue;
-    const account = text(anchor).match(/([^\n]+?)\s*ID\s*[:：]\s*(\d+)/);
-    const title = text(anchor).split('\n').map(value => value.trim()).filter(Boolean)[0];
+    const lines = text(anchor).split('\n').map(value => value.trim()).filter(Boolean);
+    const title = lines[0];
     const products = [...productLinks].map(a =>
       a.pathname.match(/^\/app-datacenter\/good-data\/detail\/([0-9a-f]{24})\/goods\/holder$/)?.[1]);
-    if (!account || !title || !products.length || products.some(product => !product))
-      throw Error('标题、账号、发布时间或商品 ID 无法核验。');
-    entries.push({id, account_id: account[2], account_name: account[1].trim(), title,
+    if (!title || !products.length || products.some(product => !product))
+      throw Error('标题、发布时间或商品 ID 无法核验。');
+    const account_name = accountName(lines, id);
+    entries.push({id, account_name, title,
       published_at: published[0].replace(' ', 'T'), products});
   }
-  return {entries, pagination, info, rowCount: ids.size};
+  return {entries, pagination, info, ids: [...ids], rowCount: ids.size};
 }
 
 async function collect(job) {
@@ -227,14 +240,14 @@ async function collect(job) {
   const hasScope = () => publishScope() === scope && Boolean(exact(document, '全部自营账号'));
   if (!scope || statDate() !== actual || !hasScope())
     return {actual, reason: '无法核验笔记列表的发布时间和账号范围。'};
-  const first = readPage(panel());
-  if (!first.pagination && !first.entries.length && /暂无数据|暂无笔记/.test(first.info))
+  const first = readPage(panel(), job.target);
+  if (!first.pagination && !first.rowCount && /暂无数据|暂无笔记/.test(first.info))
     return {actual, entries: [], verified: true, publishScope: scope, diagnostics};
   if (!first.pagination) return {actual, entries: first.entries, reason: '列表总数未核验。'};
   const total = Number(first.pagination[1]);
   const pages = Number(first.pagination[2]);
   const entries = [...first.entries];
-  const ids = new Set(entries.map(entry => entry.id));
+  const ids = new Set(first.ids);
   for (let number = 2; number <= pages; number++) {
     const root = panel();
     const next = root.querySelector('[title="下一页"], [aria-label="下一页"]') ||
@@ -253,8 +266,8 @@ async function collect(job) {
     for (let retry = 0; retry < 16; retry++) {
       await pause(350);
       check(job);
-      const current = readPage(panel());
-      if (current.entries.length && current.entries.every(entry => !ids.has(entry.id))) {
+      const current = readPage(panel(), job.target);
+      if (current.ids.length && current.ids.every(id => !ids.has(id))) {
         fresh = current;
         break;
       }
@@ -262,13 +275,14 @@ async function collect(job) {
     if (!fresh || fresh.pagination?.[1] !== first.pagination[1] ||
         fresh.pagination?.[2] !== first.pagination[2] || statDate() !== actual || !hasScope())
       return {actual, entries, reason: '分页读取中断或数据范围变化。'};
-    for (const entry of fresh.entries) ids.add(entry.id);
+    for (const id of fresh.ids) ids.add(id);
     entries.push(...fresh.entries);
   }
-  if (entries.length !== total || ids.size !== total)
+  if (ids.size !== total)
     return {actual, entries, reason: '分页条数和页面总数不一致。'};
-  const publishedOnTarget = entries.filter(entry => entry.published_at.startsWith(job.target + 'T'));
-  return {actual, entries: publishedOnTarget, verified: true, publishScope: scope, diagnostics};
+  check(job);
+  if (statDate() !== actual || !hasScope()) return {actual, entries, reason: '采集期间数据范围变化。'};
+  return {actual, entries, verified: true, publishScope: scope, diagnostics};
 }
 
 chrome.runtime.onMessage.addListener((job, sender, send) => {

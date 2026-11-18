@@ -154,7 +154,7 @@ def prompt(payload, root):
             from .content_policies import TOPIC_POLICY
             policy+='\n'+TOPIC_POLICY+'\n'
     else:
-        policy += '''用户已在软件中确认 values 文案，原样返回 title/body/topics。仅调用原生 image_gen/image_generation 一次。
+        policy += '''values 是本轮的文案快照，原样返回 title/body/topics。仅按本轮图片要求处理图片，仅调用原生 image_gen/image_generation 一次。
 以 target 原图为编辑基础，按 instructions 和 feedback 修改；商品参考图决定商品外观与结构。
 无商品的手动笔记按指令编辑 target。不得用绘图代码代替，不重试或二次调用。
 成功 image_status=generated，image_tool 填实际工具名；image_path 仅在工具明确返回真实路径时填写，否则填 null，禁止猜测或手写随机文件名。

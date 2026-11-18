@@ -237,6 +237,35 @@ def test_current_changes_empty_scope_late_result_and_offline_gate(sample,tmp_pat
     assert not jobs.copies(batch['id'])
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_adoption_uses_selected_round_revision(sample, legacy):
+    _, library, track, draft = sample
+    jobs = CodexJobs(library)
+    batch = jobs.prepare(track, draft, settings(library))['id']
+    old_round = jobs.start_round(batch, 'copy', fields=['title'])
+    jobs.finish_round(old_round['id'], result(jobs, old_round, title='旧标题候选'))
+    old = jobs.copies(batch)[0]['id']
+    if legacy:
+        request = json.loads(old_round['request'])
+        del request['copy_revision']
+        library.db.submit(lambda c: c.execute('UPDATE codex_rounds SET request=? WHERE id=?',
+            (json.dumps(request), old_round['id']))).result()
+    copy = Copywriting(library)
+    copy.save(track, draft, 1, {'body': '保留的手改正文'})
+    fresh_round = jobs.start_round(batch, 'copy', fields=['title'])
+    jobs.finish_round(fresh_round['id'], result(jobs, fresh_round, title='新标题候选'))
+    fresh = jobs.copies(batch)[0]
+    with pytest.raises(ValueError, match='生成候选后当前文案已变化'):
+        jobs.adopt_copy(batch, old)
+    assert copy.get(track, draft)['current']['body'] == '保留的手改正文'
+    jobs.adopt_copy(batch, fresh['id'])
+    values = json.loads(fresh['values_json'])
+    values['title'] = '再次编辑的候选'
+    jobs.save_copy(fresh['id'], fresh['revision'], values)
+    jobs.adopt_copy(batch, fresh['id'])
+    assert copy.get(track, draft)['current']['title'] == values['title']
+
+
 def test_cli_exact_resume_and_no_image_before_confirmation(tmp_path):
     session='11111111-1111-4111-8111-111111111111'
     args=command(dict(codex='codex.exe',model='test',effort='low'),tmp_path,tmp_path,session,[tmp_path/'ref.png'],False)

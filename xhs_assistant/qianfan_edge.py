@@ -145,19 +145,16 @@ def host():
     return 0
 
 
-def due(c, moment):
+def due(c, moment, retry_after=None):
+    """Use the current app session's cooldown and the ledger's completed runs."""
     moment = moment.astimezone(BEIJING)
     refresh = datetime.combine(moment.date(), time(12), tzinfo=BEIJING)
-    if moment < refresh:
+    if moment < refresh or (retry_after is not None and moment < retry_after):
         return None
 
     yesterday = moment.date() - timedelta(days=1)
-    runs = c.execute('SELECT collected, state FROM qianfan_runs WHERE target=?', (yesterday.isoformat(),))
-    attempts = [(datetime.fromisoformat(stamp), state) for stamp, state in runs]
-    if any(stamp >= refresh and state == 'complete' for stamp, state in attempts):
-        return None
-    latest = max((stamp for stamp, _ in attempts), default=refresh - RETRY_INTERVAL)
-    if latest >= refresh and moment - latest < RETRY_INTERVAL:
+    completed = c.execute("SELECT collected FROM qianfan_runs WHERE target=? AND state='complete'", (yesterday.isoformat(),))
+    if any(datetime.fromisoformat(stamp) >= refresh for stamp, in completed):
         return None
     return yesterday
 

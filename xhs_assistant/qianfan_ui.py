@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .qianfan import BEIJING, START, Qianfan, missing, note_identity, yesterday
+from .qianfan import BEIJING, START, Qianfan, collected_accounts, matching_dispatches, missing, note_identity, yesterday
 from . import qianfan_edge as edge
 
 
@@ -30,8 +30,8 @@ class QianfanWidget(QWidget):
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
         layout.addWidget(self.status)
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(['标题', '笔记 ID', '发布账号', '账号 ID', '关联商品 ID', '发布时间', '本地成稿'])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(['标题', '笔记 ID', '发布账号', '关联商品 ID', '发布时间', '本地成稿'])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         layout.addWidget(self.table, 1)
@@ -79,7 +79,7 @@ class QianfanWidget(QWidget):
         settings['enabled'] = True
         settings['accepted'] = True
         self.host.service.db.set('qianfan_edge', json.dumps(settings))
-        self.status.setText('昨日自动采集已启用。北京时间 12:00 起检查，核验未通过时隔 30 分钟再试。')
+        self.status.setText('昨日自动采集已启用。北京时间 12:00 起检查，午后启动时立即检查。')
 
     def backfill(self):
         value, ok = QInputDialog.getText(self, '补采指定日期', '统计日期（YYYY-MM-DD）',
@@ -141,6 +141,9 @@ class QianfanWidget(QWidget):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.status.setText(str(exc))
             finally:
+                finished = datetime.now(BEIJING)
+                if job['accepted'] and finished.hour >= 12 and job['target'] == yesterday().isoformat():
+                    self.auto_retry_after = finished + edge.RETRY_INTERVAL
                 self.cancel()
                 result_path.unlink(missing_ok=True)
             return
@@ -150,9 +153,8 @@ class QianfanWidget(QWidget):
                 self.status.setText('千帆自动采集等待重新配置 Edge 用户目录绑定码。')
                 return
             moment = datetime.now(BEIJING)
-            if self.auto_retry_after and moment < self.auto_retry_after:
-                return
-            target = self.host.service.db.submit(lambda c: edge.due(c, moment)).result()
+            retry_after = self.auto_retry_after
+            target = self.host.service.db.submit(lambda c: edge.due(c, moment, retry_after)).result()
             if target:
                 # A launch or result-processing error may leave no database run.
                 self.auto_retry_after = moment + edge.RETRY_INTERVAL
@@ -161,7 +163,7 @@ class QianfanWidget(QWidget):
     def show_preview(self, entries):
         self.table.setRowCount(len(entries))
         for index, row in enumerate(entries):
-            values = (row['title'], row['id'], row['account_name'], row['account_id'],
+            values = (row['title'], row['id'], row['account_name'],
                       '、'.join(row['products']), row['published_at'], '采集预览')
             for column, value in enumerate(values):
                 self.table.setItem(index, column, QTableWidgetItem(value))
@@ -178,7 +180,7 @@ class QianfanWidget(QWidget):
         ledger = [row for row in ledger if all(term in ' '.join(str(v) for v in row.values()).casefold() for term in terms)]
         self.table.setRowCount(len(ledger))
         for index, row in enumerate(ledger):
-            for col, key in enumerate(('title', 'id', 'account_name', 'account_id', 'products', 'published_at', 'draft_id')):
+            for col, key in enumerate(('title', 'id', 'account_name', 'products', 'published_at', 'draft_id')):
                 self.table.setItem(index, col, QTableWidgetItem(str(row[key] or '')))
         self.status.setText(f'{len(ledger)} 篇 · 欠采 {len(absent)} 天' +
                             (f' · 最早欠采 {absent[0]}' if absent else ''))
@@ -186,7 +188,7 @@ class QianfanWidget(QWidget):
     def copy_ids(self):
         row = self.table.currentRow()
         if row >= 0:
-            QApplication.clipboard().setText(self.table.item(row, 1).text() + '\n' + self.table.item(row, 4).text())
+            QApplication.clipboard().setText(self.table.item(row, 1).text() + '\n' + self.table.item(row, 3).text())
 
     def associate(self):
         row = self.table.currentRow()
@@ -202,10 +204,8 @@ class QianfanWidget(QWidget):
         if not choices:
             self.status.setText('找不到同商品的已确认本地成稿。')
             return
-        dispatches = self.host.service.query("""SELECT d.* FROM qianfan_dispatch d
-            JOIN qianfan_notes n ON n.account_id=d.account_id AND n.id=?
-            JOIN qianfan_products p ON p.note_id=n.id AND p.product_id=d.product_id
-            ORDER BY d.sent_at DESC""", (note,))
+        account = self.host.service.query('SELECT id,account_name,account_id FROM qianfan_notes WHERE id=?', (note,))[0]
+        dispatches = self.host.service.db.submit(lambda c: matching_dispatches(c, account, collected_accounts(c))).result()
         sent = {}
         for dispatch in dispatches:
             sent.setdefault(dispatch['draft_id'], dispatch)
@@ -218,7 +218,7 @@ class QianfanWidget(QWidget):
             title = dispatch['title'] if dispatch else snapshot['copy']['title']
             stamp = f"分发 {day(dispatch['sent_at'])}" if dispatch else '无匹配分发记录'
             labels.append(f"{title} · {stamp} · {item['id']}")
-        summary = ' · '.join(self.table.item(row, col).text() for col in (0, 2, 4, 5))
+        summary = ' · '.join(self.table.item(row, col).text() for col in (0, 2, 3, 4))
         label, ok = QInputDialog.getItem(self, '确认关联成稿', summary, labels, editable=False)
         if not ok:
             return

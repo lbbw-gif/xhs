@@ -289,3 +289,112 @@ def test_huawei_distribution_repacks_once_and_preserves_motion(scene, monkeypatc
     failed, = distribution.distribute(*context, [huawei])
     assert failed['state'] == 'failed'
     assert (path / '01_MP.jpg').read_bytes() == b'changed'
+
+
+def test_huawei_base_can_be_distributed_to_any_phone_after_account_selection(scene):
+    from test_production_ui import APP
+    from xhs_assistant.android_motion import split_motion_photo
+    from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
+
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    output = live_ready(library, track, key, profile='huawei')
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'])
+    service = MobileDistribution(library)
+    huawei, xiaomi, redmi = [service.save_account(name) for name in ('华为', '小米', '红米')]
+    service.set_live_format(huawei['id'], 'huawei')
+    library.db.submit(lambda c: c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+        ('f'*24, '', '账号昵称', '上一篇', '2026-11-17T15:02:33'))).result()
+    service.bind_qianfan(xiaomi['id'], nickname='账号昵称')
+    huawei, xiaomi, redmi = service.accounts()
+    dialog = MobileDistributionDialog(None, service, '准备分发')
+    try:
+        assert dialog.accounts.count() == 3
+        assert '账号上次发布：2026-11-17 15:02:33' in dialog.accounts.item(1).text()
+    finally:
+        dialog.close()
+    original = (output/'01_MP.jpg').read_bytes()
+    context = (track, key, '缓慢放大')
+    direct, = service.distribute(*context, [huawei])
+    converted, = service.distribute(*context, [xiaomi])
+    assert direct['state'] == converted['state'] == 'written'
+    universal = (Path(converted['path'])/'01_MP.jpg').read_bytes()
+    assert split_motion_photo(universal)[1] == split_motion_photo(original)[1]
+    assert b'GCamera:MotionPhoto=' in universal
+    assert (Path(direct['path'])/'01_MP.jpg').read_bytes() == original == (output/'01_MP.jpg').read_bytes()
+    assert service.distribute(*context, [xiaomi])[0]['state'] == 'existing'
+
+
+def test_latest_publication_uses_unambiguous_aliases_of_bound_id(scene):
+    from datetime import datetime
+
+    _, library, *_ = scene
+    service = MobileDistribution(library)
+    phone = service.save_account('测试手机')
+
+    def seed(c):
+        c.executemany('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)', [
+            ('a'*24, '123', '原昵称', '旧笔记', '2026-11-15T12:00:00'),
+            ('b'*24, '123', '新昵称', '已确认账号的笔记', '2026-11-15T13:00:00'),
+            ('c'*24, '', '新昵称', '刚采集的笔记', '2026-11-16T12:30:00'),
+            ('d'*24, '123', '冲突昵称', '另一条历史笔记', '2026-11-15T14:00:00'),
+            ('e'*24, '456', '冲突昵称', '同名账号', '2026-11-17T12:00:00'),
+            ('f'*24, '', '冲突昵称', '身份未确认', '2026-11-17T13:00:00'),
+        ])
+    library.db.submit(seed).result()
+    service.bind_qianfan(phone['id'], '123')
+    assert service.latest_account_publications()[phone['id']] == datetime.fromisoformat('2026-11-16T12:30:00+08:00')
+
+
+@pytest.mark.parametrize('receipts', ['legacy', 'legacy_two_formats', 'legacy_reused_format', 'new'])
+def test_nickname_binding_keeps_stable_identity_and_recovers_version_receipt(scene, receipts, monkeypatch):
+    from xhs_assistant.qianfan import reconcile
+
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    live_ready(library, track, key)
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'])
+    service = MobileDistribution(library)
+    phone = service.save_account('测试手机')
+    context = (track, key, '缓慢放大')
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: '2026-11-17T12:00:00+08:00')
+    library.db.submit(lambda c: c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+        ('a'*24, '123', '原昵称', '历史标题', '2026-11-16T15:00:00'))).result()
+    if receipts == 'new':
+        service.bind_qianfan(phone['id'], nickname='原昵称')
+        phone, = service.accounts()
+    if receipts in ('legacy_two_formats', 'legacy_reused_format'):
+        service.set_live_format(phone['id'], 'huawei')
+        phone, = service.accounts()
+        assert service.distribute(*context, [phone])[0]['state'] == 'written'
+        service.set_live_format(phone['id'], 'universal')
+        phone, = service.accounts()
+        monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: '2026-11-17T07:00:00+00:00')
+    delivered, = service.distribute(*context, [phone])
+    assert delivered['state'] == 'written'
+    if receipts == 'legacy_reused_format':
+        service.set_live_format(phone['id'], 'huawei')
+        phone, = service.accounts()
+        monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: '2026-11-17T16:00:00+08:00')
+        reused, = service.distribute(*context, [phone])
+        assert reused['state'] == 'existing'
+        assert reused['time'] == '2026-11-17T12:00:00+08:00'
+        assert service.last_dispatch(*context)[phone['id']][phone['folder']] == delivered['time']
+    if receipts != 'new':
+        library.db.submit(lambda c: c.execute('DELETE FROM app_meta WHERE key=?',
+            ('mobile_last_dispatch:' + key,))).result()
+        service.bind_qianfan(phone['id'], nickname='原昵称')
+    assert library.query('SELECT account_id,sent_at FROM qianfan_dispatch WHERE draft_id=?', (key,)) == [
+        {'account_id': '123', 'sent_at': '2026-11-17T12:00:00+08:00'}]
+    note = 'b'*24
+    def renamed(c):
+        c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                  (note, '123', '改后的昵称', snapshot['copy']['title'], '2026-11-17T12:01:00'))
+        c.execute('INSERT INTO qianfan_products VALUES (?,?)', (note, snapshot['product']['external_id']))
+        reconcile(c)
+    library.db.submit(renamed).result()
+    assert library.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (note,)) == [{'draft_id': key}]

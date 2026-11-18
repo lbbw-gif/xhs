@@ -462,6 +462,9 @@ QWidget#contentWorkspace QPushButton:focus { border:2px solid #246e60; }
 QWidget#contentWorkspace QPushButton#flowPrimary { background:#246e60; color:white; border-color:#246e60; font-weight:600; }
 QWidget#contentWorkspace QPushButton:disabled { background:#f2f4f2; color:#7a8780; }
 QWidget#contentWorkspace QPushButton#flowPrimary:disabled { background:#f2f4f2; color:#7a8780; border-color:#dce5df; }
+QWidget#contentWorkspace QPushButton#flowTextAction { background:transparent; border-color:transparent; }
+QWidget#contentWorkspace QPushButton#flowTextAction:hover:enabled { text-decoration:underline; }
+QWidget#contentWorkspace QPushButton#flowTextAction:focus { border:2px solid #246e60; }
 QWidget#contentWorkspace QPushButton#flowStep { border-color:transparent; background:transparent; text-align:left; padding:9px 16px; }
 QWidget#contentWorkspace QPushButton#flowStep[complete=true] { color:#246e60; }
 QWidget#contentWorkspace QPushButton#flowStep:checked { background:#eaf3ee; border-color:#b9d5c6; color:#246e60; }

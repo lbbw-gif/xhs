@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .android_motion import FORMATS, split_motion_photo, without_motion_index, write_motion_photo
 from .library import encode, now, sha
+from .local_live import DURATION
 from .note_android_live import NoteAndroidLive, batch_profile
 from .review import Review
 from .topics import parse_topics
@@ -177,17 +178,51 @@ class MobileDistribution:
                         pass
                 raise
 
-    def bind_qianfan(self, identity, platform_id):
+    def bind_qianfan(self, identity, platform_id='', *, nickname=''):
+        from .qianfan import collected_accounts, nickname_key, reconcile
+
         def save(c):
             c.execute('BEGIN IMMEDIATE')
             accounts = get_meta(c, ACCOUNTS, [])
             account = next((item for item in accounts if item['id'] == identity), None)
-            if account is None or (platform_id and not c.execute(
-                    'SELECT 1 FROM qianfan_notes WHERE account_id=?', (platform_id,)).fetchone()):
+            names = collected_accounts(c)
+            if account is None or (platform_id and not any(platform_id in ids for ids in names.values())):
                 raise ValueError('手机账号或千帆账号不存在。')
-            account['platform_id'] = platform_id
+            if nickname and (nickname not in names or len(names[nickname]) > 1):
+                raise ValueError('该昵称无法唯一对应发布账号，请重新选择。')
+            was_bound = account.get('platform_id') or account.get('platform_name') or account.get('qianfan_bound_before')
+            account['platform_id'] = platform_id or (next(iter(names[nickname]), '') if nickname else '')
+            if nickname and not was_bound:
+                self._register_existing_dispatches(c, account, account['platform_id'] or nickname_key(nickname))
+            account['platform_name'] = nickname
+            account['qianfan_bound_before'] = bool(was_bound or platform_id or nickname)
             set_meta(c, ACCOUNTS, accounts)
+            reconcile(c)
         self.db.submit(save).result()
+
+    @staticmethod
+    def _register_existing_dispatches(c, account, author):
+        from .qianfan import beijing_time
+
+        for draft, review, raw_snapshot, raw_batch in c.execute('''SELECT r.draft_id,r.id,r.snapshot,m.value
+            FROM reviews r JOIN app_meta m ON m.key='mobile_live_review:' || r.id
+            WHERE r.valid=1'''):
+            snapshot = json.loads(raw_snapshot)
+            product = (snapshot['product'].get('external_id') or '').strip()
+            if not product or snapshot.get('publication_mode') == 'manual_no_product':
+                continue
+            versions = distribution_versions(review, json.loads(raw_batch), product)
+            for version in versions:
+                times = []
+                for records in dispatch_records(c, (version,)):
+                    receipt = records.get(account['id'], {})
+                    if (receipt.get('state') in ('written', 'existing') and receipt.get('time')
+                            and receipt.get('folder') == account['folder']):
+                        times.append(receipt['time'])
+                if times:
+                    earliest = min(times, key=beijing_time)
+                    c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
+                              (draft, version, author, product, snapshot['copy']['title'], earliest, raw_snapshot))
 
     def set_live_format(self, identity, profile):
         if profile not in LIVE_FORMATS:
@@ -291,7 +326,35 @@ class MobileDistribution:
             return latest
         return self.db.submit(read).result()
 
+    def latest_account_publications(self):
+        from .qianfan import beijing_time, collected_accounts
+
+        def read(c):
+            names = collected_accounts(c)
+            notes = c.execute('SELECT account_id,account_name,published_at FROM qianfan_notes').fetchall()
+            latest = {}
+            for account in get_meta(c, ACCOUNTS, []):
+                platform_id = account.get('platform_id')
+                nickname = account.get('platform_name')
+                dates = []
+                for note_account, note_name, published_at in notes:
+                    note_name = note_name.strip()
+                    known_ids = names.get(note_name, set())
+                    id_matches = platform_id and note_account == platform_id
+                    if platform_id:
+                        name_matches = not note_account and (
+                            known_ids == {platform_id} or (not known_ids and nickname == note_name))
+                    else:
+                        name_matches = nickname == note_name and len(known_ids) <= 1
+                    if id_matches or name_matches:
+                        dates.append(beijing_time(published_at))
+                if dates:
+                    latest[account['id']] = max(dates)
+            return latest
+        return self.db.submit(read).result()
+
     def distribute(self, track, key, motion, selected):
+        from .qianfan import nickname_key
         if len(selected) != 1:
             raise ValueError('每次分发请选择一个账号目录。')
 
@@ -309,8 +372,7 @@ class MobileDistribution:
             profile = live_format(account)
             if profile not in LIVE_FORMATS:
                 raise ValueError('手机设置中的 Live 格式无效。')
-            if assigned and profile != assigned:
-                raise ValueError(f'当前笔记使用{LIVE_FORMATS[assigned]}，请选择相同 Live 格式的账号。')
+            conversion = profile if profile != (assigned or 'universal') else None
             delivery_version = package_version(version, profile)
             record_key = 'mobile_dispatch:' + delivery_version
             records = get_meta(c, record_key, {})
@@ -325,8 +387,8 @@ class MobileDistribution:
                     if folder != Path(account['folder']):
                         raise ValueError('账号目录的实际位置已变化，请重新绑定。')
                     args = (folder, key, snapshot['copy'], files, hashes, delivery_version, product_id)
-                    if profile == 'huawei' and not assigned:
-                        target, reused = self._write_note(*args, huawei=True, cached_hashes=cached_hashes)
+                    if conversion:
+                        target, reused = self._write_note(*args, target_format=conversion, cached_hashes=cached_hashes)
                         result['media_hashes'] = {name: sha(target / name) for name in hashes}
                     else:
                         target, reused = self._write_note(*args)
@@ -335,16 +397,23 @@ class MobileDistribution:
                     if not reused:
                         times[account['folder']] = result['time']
                     else:
+                        original_time = None
                         if cached.get('folder') == account['folder'] and cached.get('state') in ('written', 'existing'):
-                            result['time'] = cached.get('time') or result['time']
-                        result['time'] = times.setdefault(account['folder'], result['time'])
-                    if account.get('platform_id') and product_id and not reused:
+                            original_time = cached.get('time')
+                        if original_time:
+                            result['time'] = original_time
+                            times.setdefault(account['folder'], original_time)
+                        else:
+                            result['time'] = times.setdefault(account['folder'], result['time'])
+                    nickname = account.get('platform_name')
+                    author = account.get('platform_id') or (nickname_key(nickname) if nickname else '')
+                    if author and product_id and not reused:
                         c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
-                                  (key, version, account['platform_id'], product_id, snapshot['copy']['title'],
+                                  (key, version, author, product_id, snapshot['copy']['title'],
                                    result['time'], encode(snapshot)))
                 except (OSError, ValueError) as exc:
                     result.update(state='failed', error=str(exc))
-                    if profile == 'huawei' and cached_hashes:
+                    if conversion and cached_hashes:
                         result['media_hashes'] = cached_hashes
                 records[account['id']] = result
                 results.append(result)
@@ -356,7 +425,7 @@ class MobileDistribution:
             return self.db.submit(deliver).result()
 
     @staticmethod
-    def _write_note(folder, key, copy, files, hashes, version, product_id, *, huawei=False, cached_hashes=None):
+    def _write_note(folder, key, copy, files, hashes, version, product_id, *, target_format=None, cached_hashes=None):
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', copy['title']).strip(' .')[:36] or '笔记'
         target = folder / f'{title}_{key[:8]}_{version[:12]}'
         topics = ' '.join('#' + topic for topic in parse_topics(copy['topics']))
@@ -371,7 +440,7 @@ class MobileDistribution:
                 for name, digest in expected.items()
             )
 
-        known_hashes = cached_hashes if huawei else hashes
+        known_hashes = cached_hashes if target_format else hashes
         if target.exists() and known_hashes:
             if target.is_dir() and complete(target, known_hashes):
                 return target, True
@@ -381,14 +450,14 @@ class MobileDistribution:
             staged = Path(work) / target.name
             staged.mkdir()
             for file in files:
-                if huawei:
+                if target_format:
                     cover, video = split_motion_photo(file.read_bytes())
-                    write_motion_photo(staged, file.stem.removesuffix('_MP'), 'huawei',
-                                       without_motion_index(cover), video, 0, None)
+                    write_motion_photo(staged, file.stem.removesuffix('_MP'), target_format,
+                                       without_motion_index(cover), video, DURATION, None)
                 else:
                     copyfile(file, staged / file.name)
             (staged / '发布文案.txt').write_bytes(content)
-            media_hashes = {name: sha(staged / name) for name in hashes} if huawei else hashes
+            media_hashes = {name: sha(staged / name) for name in hashes} if target_format else hashes
             if not complete(staged, media_hashes):
                 raise ValueError('写入校验失败，请重试。')
             if target.exists():
