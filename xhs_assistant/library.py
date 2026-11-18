@@ -171,6 +171,7 @@ class Library:
             UNION SELECT j.value FROM note_versions, json_each(note_versions.images) j
             UNION SELECT j.value FROM skill_preferences, json_each(skill_preferences.value, '$.product_assets') j
             UNION SELECT j.value FROM skill_preferences, json_each(skill_preferences.value, '$.wearing_assets') j
+            UNION SELECT json_extract(value, '$.model_asset') FROM app_meta WHERE key GLOB 'image_creative:*'
         ''')}
         removable = []
         retained = len(candidates & shared)

@@ -174,7 +174,8 @@ class CodexJobs:
             self.db.submit(save).result()
             return self.batch(key)
 
-    def start_round(self, key, kind, fields=None, feedback='', candidate=None, slot=None,session_config=None):
+    def start_round(self, key, kind, fields=None, feedback='', candidate=None, slot=None,session_config=None,
+                    creative=None):
         from .storage import write_json
         with self.library.lock:
             batch = self.batch(key)
@@ -210,6 +211,15 @@ class CodexJobs:
             payload['product_size'] = request['product_size']
             if kind=='image' and not request['manual']:
                 payload['image_review_required']=True;payload['wearing_layout_policy']='reference_priority'
+                from . import image_creative
+                options = (image_creative.snapshot(self.library, batch['draft_id'])
+                           if creative is None else image_creative.normalize(creative))
+                if image_creative.changed(options):
+                    payload['image_creative'] = {key: options[key] for key in ('camera', 'background', 'person')}
+                    payload['source_display_size'] = image_creative.display_size(self.directory(key) / target['path'])
+                    if options['person'] == 'uploaded':
+                        model = image_creative.freeze_model(self.library, self.directory(key), options)
+                        payload['references'] = [*payload['references'], model]
             if kind=='image':payload['image_handoff_required']=True
             payload_sha = __import__('hashlib').sha256(encode(payload).encode('utf-8')).hexdigest()
             payload['request_sha256'] = payload_sha

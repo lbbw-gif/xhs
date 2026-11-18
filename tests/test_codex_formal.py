@@ -88,6 +88,14 @@ if request['kind']=='image':
     if mode=='foreign_path':r['image_path']='Z:/should-not-be-read/elsewhere.png'
     if mode=='no_tool':r['image_tool']=None
     if mode=='invalid_image':path.write_bytes(b'not an image')
+if request['kind']=='image' and mode.startswith('round_'):
+    previous=d.parent/(f'{request["round_no"]-1:04d}-image')/'request.json'
+    r['round_id']=json.loads(previous.read_text(encoding='utf-8'))['round_id'] if previous.is_file() else 'old-round'
+    if mode=='round_wrong_slot':r['slot_id']='wrong'
+    if mode=='round_wrong_path':r['image_path']=str(path.with_name('other.png').resolve())
+    if 'null_path' in mode:r['image_path']=None
+    if mode=='round_ambiguous':Image.new('RGB',(96,128),'red').save(path.with_name('other.png'))
+    if not mode.startswith('round_incomplete'):print(json.dumps(dict(type='turn.completed')),flush=True)
 if mode!='reconnect_no_result':(d/'result.json').write_text(json.dumps(r),encoding='utf-8')
 if mode.startswith('reconnect') and mode!='reconnect_no_completion':
     print(json.dumps(dict(type='turn.completed',usage=dict(input_tokens=100,output_tokens=10))),end='' if mode=='reconnect_no_newline' else '\\n',flush=True)

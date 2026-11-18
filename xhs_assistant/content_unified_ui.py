@@ -4,7 +4,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QSize, QRect, QPoint, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QSizePolicy,
     QSplitter,QPlainTextEdit,QLineEdit,QComboBox,QCheckBox,QMenu,QDialog,QFormLayout,
     QSpinBox,QDialogButtonBox,QFileDialog,QTabWidget,QScrollArea,QMessageBox)
@@ -18,6 +18,7 @@ from .codex_runtime import CodexRuntime, settings, validate_settings, DEFAULTS
 from .local_live import MOTIONS
 from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, batch_profile
 from .mobile_distribution import MobileDistribution
+from . import image_creative, manual_notes
 
 
 LIVE_STAGE = 4
@@ -69,11 +70,144 @@ class CodexSettings(QDialog):
         except Exception as exc:self.error.setText(str(exc))
 
 
+class ImageCreativeChoice(QComboBox):
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class ImageCreativeControls(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.context = None
+        self.value = image_creative.DEFAULT.copy()
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(4)
+        form = QGridLayout()
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
+        box.addLayout(form)
+        self.choices = {}
+        for key, title, options, row, column, span in (
+            ('camera', '拍摄', image_creative.LEVELS.items(), 0, 0, 1),
+            ('background', '背景', image_creative.LEVELS.items(), 0, 2, 1),
+            ('person', '人物', image_creative.PEOPLE.items(), 1, 0, 3),
+        ):
+            control = ImageCreativeChoice()
+            control.setFocusPolicy(Qt.StrongFocus)
+            for value, label in options:
+                control.addItem(label, value)
+            control.setAccessibleName(title)
+            label = text(title)
+            label.setBuddy(control)
+            form.addWidget(label, row, column)
+            form.addWidget(control, row, column + 1, 1, span)
+            self.choices[key] = control
+        self.model_panel = QWidget()
+        model_box = QHBoxLayout(self.model_panel)
+        model_box.setContentsMargins(0, 0, 0, 0)
+        self.preview = text('未上传模特图')
+        self.preview.setAccessibleName('指定模特图')
+        self.preview.setAlignment(Qt.AlignCenter)
+        model_box.addWidget(self.preview, 1)
+        self.upload_model = action('上传模特图…', self.pick, model_box)
+        self.remove_model = action('移除', self.remove, model_box)
+        box.addWidget(self.model_panel)
+        self.error = text('')
+        box.addWidget(self.error)
+        self.error.hide()
+        for key in ('camera', 'background'):
+            self.choices[key].setToolTip('所有笔记共用，修改后自动保存')
+            self.choices[key].currentIndexChanged.connect(self.save_levels)
+        self.choices['person'].setToolTip('按当前笔记保存')
+        self.choices['person'].currentIndexChanged.connect(self.save_person)
+        self.refresh_model()
+
+    def set_draft(self, library, draft):
+        context = (library, draft['track_id'], draft['id']) if draft else None
+        if context == self.context:
+            return
+        self.context = context
+        self.value = image_creative.preferences(library, context[2]) if context else image_creative.DEFAULT.copy()
+        self.error.hide()
+        self.show_saved_values()
+
+    def show_saved_values(self):
+        for key, control in self.choices.items():
+            with QSignalBlocker(control):
+                control.setCurrentIndex(control.findData(self.value[key]))
+        self.refresh_model()
+
+    def refresh_model(self):
+        self.model_panel.setVisible(bool(self.context) and self.value['person'] == 'uploaded')
+        has_model = bool(self.value['model_asset'])
+        self.remove_model.setEnabled(has_model)
+        self.upload_model.setText('替换模特图…' if has_model else '上传模特图…')
+        if self.model_panel.isHidden():
+            return
+        if not has_model:
+            self.preview.setText('未上传模特图')
+            return
+        try:
+            path = image_creative.model_path(self.context[0], self.value)
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            image = reader.read()
+            if image.isNull():
+                raise ValueError('模特图无法预览')
+            self.preview.setPixmap(QPixmap.fromImage(image).scaled(56, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except (ValueError, OSError):
+            self.preview.setText('模特图无法读取，请重新上传')
+
+    def save_levels(self, _index):
+        if not self.context:
+            return
+        camera = self.choices['camera'].currentData()
+        background = self.choices['background'].currentData()
+        try:
+            image_creative.save_levels(self.context[0], camera, background)
+            self.value.update(camera=camera, background=background)
+            self.error.hide()
+        except Exception as exc:
+            self.show_save_error(exc)
+
+    def pick(self):
+        context = self.context
+        path,_ = QFileDialog.getOpenFileName(self, '选择指定模特图', '', '图片 (*.jpg *.jpeg *.png *.webp *.bmp)')
+        if path and context == self.context and self.isEnabled():
+            self.save_person(upload=Path(path))
+
+    def remove(self):
+        self.save_person(remove=True)
+
+    def save_person(self, _index=None, *, upload=None, remove=False):
+        if not self.context:
+            return
+        try:
+            value = {**self.value, 'person': self.choices['person'].currentData()}
+            if remove:
+                value['model_asset'] = None
+            image_creative.save(*self.context, value, upload)
+            self.value = image_creative.preferences(self.context[0], self.context[2])
+            self.show_saved_values()
+            self.error.hide()
+        except Exception as exc:
+            self.show_save_error(exc)
+
+    def show_save_error(self, error):
+        self.show_saved_values()
+        self.error.setText('未能保存图片设置：'+str(error))
+        self.error.show()
+
+
 class UnifiedPanel(QWidget):
     def __init__(self,flow):
         super().__init__();self.flow=flow;self.ui=flow.ui;self.loading=True;self.batch=None;self.key=None
         self.candidate=None;self.dirty=False;self.candidate_revision=None;self.slots=[];self.queue=[];self.queue_batch=None;self.image_signature=None;self.image_views={};self.legacy_input_note='';self.legacy_input_signature=None
-        self.action_error='';self.pending_image=None;self.recovery_signature=None
+        self.action_error='';self.pending_image=None;self.recovery_signature=None;self.queue_creative=None
         self.runtime=CodexRuntime(self.ui.host.service,self)
         self.runtime.changed.connect(self.status);self.runtime.completed.connect(self.completed)
         outer=QVBoxLayout(self);outer.setContentsMargins(12,8,12,8);outer.setSpacing(8)
@@ -178,6 +312,9 @@ class UnifiedPanel(QWidget):
         from .content_filmstrip import Filmstrip
         right=QWidget();right.setMinimumWidth(255);box=QVBoxLayout(right);box.setContentsMargins(8,0,0,0);box.setSpacing(6)
         self.image_heading=text('图片 · 默认成品，按住看原图');box.addWidget(self.image_heading)
+        self.creative_controls=ImageCreativeControls()
+        self.creative_controls.setVisible(not manual_notes.ENABLED)
+        box.addWidget(self.creative_controls)
         self.photo=ImagePreview();self.photo.setMinimumHeight(140);box.addWidget(self.photo,1)
         self.image_quality=text('');self.image_quality.hide();box.addWidget(self.image_quality)
         self.recover_image=action('恢复已有图片（不重新生成）',self.recover_pending_image,box);self.recover_image.hide()
@@ -328,6 +465,8 @@ class UnifiedPanel(QWidget):
             for e in self.candidates.values():e.setPlainText('')
             self.loading=False
         else:self.batch=batch
+        if not manual_notes.ENABLED:
+            self.creative_controls.set_draft(self.ui.host.service, detail['draft'] if detail else None)
         self.refresh_pending_image()
         rounds=self.jobs.rounds(batch_id) if batch and batch['state']=='failed' else []
         last=rounds[-1] if rounds else None
@@ -432,15 +571,19 @@ class UnifiedPanel(QWidget):
 
     def show_photo(self):
         slot=self.selected_slot()
-        self.image_quality.clear();self.image_quality.hide()
+        self.image_quality.clear();self.image_quality.setToolTip('');self.image_quality.hide()
         if not slot:self.photo.display();return
         view=self.image_views[slot['id']];before=view['before'];after=view['after'];selected=bool(view['candidate_id'])
         review=view['review']
         if review and review.get('state')=='needs_review':
-            detail='；'.join(review.get('checks',{}).values())
+            issues = review.get('issues', [])
+            detail = '\n'.join([*issues, *review.get('checks', {}).values()])
             planned='expected_count' in review;before_count=review.get('expected_count') if planned else review.get('target_count');after_count=review.get('result_count')
             count_note=f"耳饰件数：{'预期' if planned else '原图'} {before_count if before_count is not None else '未知'}，成品 {after_count if after_count is not None else '未知'}。" if before_count!=after_count else ''
-            self.image_quality.setText(count_note+'生成后自检待复核，请对照原图与参考图检查后再审核。');self.image_quality.setToolTip(detail);self.image_quality.show()
+            summary = count_note+'生成后自检待复核，请对照原图与参考图检查后再审核。'
+            self.image_quality.setText('\n'.join([summary, *issues]))
+            self.image_quality.setToolTip(detail)
+            self.image_quality.show()
         if before is None or (not selected and not slot['adopted_version_id']) or Path(before).resolve()==Path(after).resolve():self.photo.display(after)
         else:self.photo.set_comparison(before,after)
         caption='按住看最初原图' if self.photo.comparison else '最初原图不可用' if before is None else '当前图片' if selected or slot['adopted_version_id'] else '当前原图'
@@ -513,6 +656,8 @@ class UnifiedPanel(QWidget):
             stage=self.workflow_state()
             if not(stage['reviewing'] or stage['copy']):
                 raise ValueError('请先生成并检查文案；如不使用 AI，请从“更多处理方式”选择“直接使用当前文案（跳过 AI）”。')
+            self.queue_creative = (image_creative.snapshot(self.ui.host.service, self.key)
+                                   if stage['pending'] and not manual_notes.ENABLED else None)
             key=self.ensure_batch();self.paint();self.jobs.adopt_copy(key,self.candidate if stage['reviewing'] else None)
             self.ui.copy.switch_task();self.batch=self.jobs.batch(key)
             self.queue_batch=key
@@ -527,7 +672,7 @@ class UnifiedPanel(QWidget):
         if not self.queue:return
         slot=self.queue.pop(0)
         choices={c['slot_id']:c for c in self.jobs.choices(self.queue_batch)}
-        try:self.runtime.start(self.queue_batch,'image',slot=slot,feedback=choices.get(slot,{}).get('feedback',''))
+        try:self.runtime.start(self.queue_batch,'image',slot=slot,feedback=choices.get(slot,{}).get('feedback',''),creative=self.queue_creative)
         except Exception as exc:
             self.queue=[];self.action_error='图片未启动：'+str(exc);self.flow.refresh()
 
@@ -538,6 +683,11 @@ class UnifiedPanel(QWidget):
             marked={c['slot_id'] for c in self.jobs.choices(self.batch['id']) if c['redo']}
             self.queue=[s['id'] for s in self.slots if s['id'] in marked]
             if not self.queue:raise ValueError('请先勾选需要重做的图片。')
+            try:
+                self.queue_creative = None if manual_notes.ENABLED else image_creative.snapshot(self.ui.host.service,self.key)
+            except Exception:
+                self.queue=[]
+                raise
             self.next_image()
         self.execute(start)
 
@@ -591,7 +741,7 @@ class UnifiedPanel(QWidget):
             source=copy.state['sources'].get(field) if copy.state else None
             command.setEnabled(bool(available and not busy and copy.future is None
                                     and copy.key==self.key and source and source[field].strip()))
-        for control in (self.generate,self.confirm_generate,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button):control.setEnabled(available and not busy)
+        for control in (self.generate,self.confirm_generate,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button,self.creative_controls):control.setEnabled(available and not busy)
         stage=self.workflow_state()
         self.generate.setVisible(bool(self.ui.detail) and not busy)
         self.generate.setText('重新生成文案' if self.candidate or stage['copy'] else '生成文案')

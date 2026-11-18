@@ -79,7 +79,7 @@ def publish(root,batch,receipt):
     write_json(manifest,value)
 
 
-def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch):
+def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch,corrected_round=False):
     batch=jobs.batch(record['batch_id']);root=jobs.directory(batch['id']);request=json.loads(record['request'])
     if sha(root/'request.json')!=batch['request_sha']:raise ValueError('任务包请求哈希变化，停止交接。')
     session=batch['session_id'];allowed=(generated_root/session).resolve()
@@ -93,6 +93,14 @@ def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch):
     if len(candidates)!=1:
         raise ValueError('本轮没有可接收的新图片；已停止后续生成，未自动重试。' if not candidates else '本轮发现多张新图片，无法唯一归属；已保留文件，未自动选择或重试。')
     source=candidates[0];info=image_info(source);digest=sha(source)
+    declared=result.get('image_path')
+    matches_source = isinstance(declared, str) and (
+        os.path.normcase(os.path.normpath(declared)) == os.path.normcase(os.path.normpath(source))
+    )
+    if corrected_round:
+        if (not started_epoch <= source.stat().st_mtime <= ended_epoch
+                or (declared is not None and not matches_source)):
+            raise ValueError('返回身份不匹配：round_id，无法确认模型声明的成图属于本轮。')
     if not (root/'output').resolve().is_relative_to(root.resolve()):raise ValueError('任务输出目录越界。')
     attempt_no=sum(1 for r in jobs.rounds(batch['id']) if r['kind']=='image' and r['slot_id']==record['slot_id'] and r['ordinal']<=record['ordinal'])
     extension={'PNG':'.png','JPEG':'.jpg','WEBP':'.webp','BMP':'.bmp','TIFF':'.tiff','GIF':'.gif'}.get(info['format'])
@@ -112,13 +120,19 @@ def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch):
         finally:
             if created:temp.unlink(missing_ok=True)
     corrected=dict(result)
-    declared=result.get('image_path')
     corrected.update(image_status='generated',image_path=str(source),saved_image=str(output),image_sha256=digest)
     if not result.get('image_tool'):corrected['image_tool']='unknown'
-    mismatch=not isinstance(declared,str) or os.path.normcase(os.path.normpath(declared))!=os.path.normcase(str(source))
-    if mismatch or result.get('image_status')!='generated':
+    if not matches_source or result.get('image_status')!='generated':
         corrected['recovery_note']='图片按本轮实际文件交接；模型路径或状态仅保留为原始说明，未重新生成。'
-    review=corrected.get('image_review') or {}
+    review=dict(corrected.get('image_review') or {})
+    if request.get('source_display_size'):
+        from .image_creative import display_size
+        width,height=display_size(output)
+        source_width,source_height=request['source_display_size']
+        if width*source_height!=height*source_width:
+            issue=f'成片画幅 {width}×{height} 与原图 {source_width}×{source_height} 比例不同。'
+            review.update(state='needs_review',issues=[*review.get('issues',[]),issue])
+            corrected['image_review']=review
     status='needs_review' if review.get('state')=='needs_review' else 'ready'
     issues=list(review.get('issues',[]))
     receipt=dict(contract=CONTRACT,protocol_version=1,batch_id=batch['id'],draft_id=batch['draft_id'],

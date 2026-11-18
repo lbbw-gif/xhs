@@ -89,6 +89,13 @@ def attached_images(payload):
     return payload['references']+([payload['target']] if payload['target'] else [])
 
 
+_IMAGE_ROLES = {'product':'商品参考图','wearing':'佩戴参考图','model':'指定模特图（仅人物外观）'}
+_IMAGE_ROUND_FLOW = '''看完本轮附图，把商品替换、保留项和获准的变化直接写入同一次图像工具调用。
+方案只写进工具指令，不另外发送进度消息、方案草稿或附图复述。
+看到成图后对照原图和参考做一次视觉自检，直接返回规定的 JSON。visual_observations 每张写一句与本次编辑相关的观察；image_review 保留各项检查，合格项简写，发现偏差时写清位置和问题。缺少视觉依据就如实标记待复核。
+'''
+
+
 def schema(image_count=None,kind=None):
     props = {f:dict(type='string') for f in ('batch_id','round_id','request_sha256','kind','title','body','topics','feedback_applied')}
     props['slot_id'] = dict(type=['string','null'])
@@ -134,7 +141,7 @@ def prompt(payload, root):
     attached=attached_images(payload)
     policy+=f'本轮实际附图共 {len(attached)} 张，visual_observations 必须恰好 {len(attached)} 条，按下面编号一一对应，不得把商品图和佩戴图合并成一条。\n'
     for i,item in enumerate(attached,1):
-        role={'product':'商品参考图','wearing':'佩戴参考图'}.get(item.get('role'),'当前目标原图')
+        role=_IMAGE_ROLES.get(item.get('role'),'当前目标原图')
         policy+=f'附图 {i}：{role}，文件 {item["path"]}；只在 visual_observations 第 {i} 条写这张图的观察。\n'
     if payload['kind'] == 'copy':
         from .content_policies import COPY_POLICY
@@ -149,19 +156,22 @@ def prompt(payload, root):
     else:
         policy += '''用户已在软件中确认 values 文案，原样返回 title/body/topics。仅调用原生 image_gen/image_generation 一次。
 以 target 原图为编辑基础，按 instructions 和 feedback 修改；商品参考图决定商品外观与结构。
-保留原图人物、姿态、服装、背景、构图和光照，只修改目标商品及必要局部衔接，并清理可见水印和品牌标识。
 无商品的手动笔记按指令编辑 target。不得用绘图代码代替，不重试或二次调用。
 成功 image_status=generated，image_tool 填实际工具名；image_path 仅在工具明确返回真实路径时填写，否则填 null，禁止猜测或手写随机文件名。
 无工具用 unavailable，失败用 failed 并说明 image_error，不编造路径。允许的隔离参考文件如下：
 '''
+        if not payload.get('image_creative'):
+            policy+='保留原图人物、姿态、服装、背景、构图和光照，只修改目标商品及必要局部衔接，并清理可见水印和品牌标识。\n'
         policy+='本轮 target 是未经本应用 AI 修改的最初底图。重做仍从该原图结合参考和 feedback 重新编辑，不在先前 AI 成品上累计修改。即使会话历史中有成品，也不能把它作为编辑底图；图像工具支持文件路径引用时，明确使用本轮 target 和 references 的路径，不用最近生成图代替。\n'
         policy += '''调用 image_gen 后必须把返回值传给 generatedImage(result) 展示工具结果，再读取真实路径。
 不要假设工具返回值一定有 content 或 structuredContent；不要把 generatedImage 放在判断 content 的循环或悬空 else 里。
 本轮工具只调用一次；如果工具输出没有路径，保留真实工具名并说明缺失，由软件核验本轮会话的新文件，不得重试。
 '''
         if not payload.get('manual'):
-            from .content_policies import IMAGE_POLICY
-            policy+='\n'+IMAGE_POLICY+'\n'
+            from .content_policies import IMAGE_POLICY, creative_image_policy
+            options=payload.get('image_creative')
+            policy+='\n'+(creative_image_policy(options,payload['source_display_size']) if options else IMAGE_POLICY)+'\n'
+        policy+='\n'+_IMAGE_ROUND_FLOW
         policy += '\n'.join(str(root/item['path']) for item in payload['references']+[payload['target']])
     return policy+'\n本轮输入：\n'+json.dumps(payload,ensure_ascii=False,indent=2)
 
@@ -173,6 +183,7 @@ def session_prompt(payload,root,include_rules):
         sections=[]
         for kind in ('copy','image'):
             sample={**payload,'kind':kind,'fields':['title','body','topics']}
+            sample.pop('image_creative',None)
             rules=prompt(sample,root).split('\n本轮输入：\n',1)[0]
             # Attachment counts, IDs and file paths belong only to this round's message.
             rules='\n'.join(line for line in rules.splitlines() if not (
@@ -187,12 +198,21 @@ def session_prompt(payload,root,include_rules):
     if payload['kind']=='copy':
         from .content_policies import COPY_POLICY
         phase+='\n'+COPY_POLICY
+    elif not payload.get('manual'):
+        options=payload.get('image_creative')
+        if options:
+            from .content_policies import creative_image_policy
+            phase+='\n'+creative_image_policy(options,payload['source_display_size'])
+        else:
+            phase+='\n本轮按商品和佩戴参考确认替换位置后直接编辑，仅处理商品、必要衔接和可见标识清理。原图人物、姿态、背景、取景和光线保持，历史轮次创作设置不适用于本轮。'
+    if payload['kind']=='image' and not include_rules:
+        phase+='\n'+_IMAGE_ROUND_FLOW
     note=('继续本会话的共用规则。现在只处理下面这个任务包与轮次；相同 batch_id 为反馈/后续轮次，'
           '不同 batch_id 是独立任务，商品和图片必须重新以本轮输入为准。\n'+phase+'\n')
     attached=attached_images(payload)
     note+=f'本轮实际附图共 {len(attached)} 张；visual_observations 恰好 {len(attached)} 条，按编号逐张对应。\n'
     for i,item in enumerate(attached,1):
-        role={'product':'商品参考图','wearing':'佩戴参考图'}.get(item.get('role'),'当前目标原图')
+        role=_IMAGE_ROLES.get(item.get('role'),'当前目标原图')
         note+=f'附图 {i}：{role}，绝对路径 {root/item["path"]}\n'
     return prefix+note+'\n本轮输入：\n'+json.dumps(current,ensure_ascii=False,indent=2)
 
@@ -349,17 +369,36 @@ class CodexRuntime(QObject):
         if self.process: self.process.kill()
 
     def validate(self, result):
-        if not self.observed or len(set(self.observed)) != 1: raise ValueError('缺少本轮会话事件。')
+        batch = self.jobs.batch(self.record['batch_id'])
+        if not self.observed or set(self.observed) != {batch['session_id']}:
+            raise ValueError('缺少本轮会话事件。')
         observations=result.get('visual_observations')
         if not isinstance(observations,list) or len(observations)!=len(self.attached) or any(not isinstance(v,str) or not v.strip() for v in observations):
             count=len(observations) if isinstance(observations,list) else 0
             detail=f'AI 附图说明不完整：本轮提供 {len(self.attached)} 张参考／目标图，返回 {count} 条说明，要求每张各一条非空说明。'
             stage='文案结果尚未接收为候选；本轮不生成图片。' if self.record['kind']=='copy' else '图片结果尚未接收为候选。'
             if self.record['kind']=='copy':raise ValueError(detail+stage+'原始返回已保留，未自动重试。')
-        batch = self.jobs.batch(self.record['batch_id'])
         request = json.loads(self.record['request'])
-        for field in ('batch_id','round_id','request_sha256','kind','slot_id'):
+        for field in ('batch_id','request_sha256','kind','slot_id'):
             if result.get(field)!=request[field]:raise ValueError('返回身份不匹配：'+field)
+        reported_round = result.get('round_id')
+        wrong_round = reported_round != request['round_id']
+        if wrong_round:
+            if (self.record['kind'] != 'image' or not self.turn_completed
+                    or result.get('image_status') != 'generated'
+                    or not isinstance(reported_round, str) or not reported_round.strip()):
+                raise ValueError('返回身份不匹配：round_id')
+            checkpoint_path = self.directory / 'image-checkpoint.json'
+            if not checkpoint_path.is_file():
+                raise ValueError('返回身份不匹配：round_id，缺少本轮文件检查点。')
+            checkpoint = json.loads(checkpoint_path.read_text(encoding='utf-8'))
+            expected = dict(round_id=self.record['id'], batch_id=batch['id'],
+                            request_sha256=self.record['request_sha'], started_epoch=self.started_epoch)
+            if (any(checkpoint.get(key) != value for key, value in expected.items())
+                    or not isinstance(checkpoint.get('before'), list)
+                    or set(checkpoint['before']) != self.before
+                    or checkpoint.get('session_before') not in (None, batch['session_id'])):
+                raise ValueError('本轮文件检查点身份变化。')
         for item in json.loads(batch['request'])['references']+json.loads(batch['request'])['targets']+request['references']+([request['target']] if request['target'] else []):
             from .skill_jobs import safe_path, verify_image
             verify_image(safe_path(self.root,item['path']),item['sha256'])
@@ -374,6 +413,10 @@ class CodexRuntime(QObject):
                     and isinstance(result.get('image_error'),str) and result['image_error'].strip() and not new):
                 raise ImageNeedsInput(result['image_error'].strip())
             issues=[]
+            if wrong_round:
+                issues.append('Codex 回填的轮次编号有误，程序按本轮执行记录核对成图，请人工复核。')
+                result['reported_round_id'] = reported_round
+                result['round_id'] = request['round_id']
             if result.get('image_status')!='generated':issues.append('模型未确认生成成功，但本轮有真实文件，需人工核对。')
             if not isinstance(observations,list) or len(observations)!=len(self.attached) or any(not isinstance(v,str) or not v.strip() for v in observations):
                 issues.append('附图观察说明不完整，请人工逐张核对。')
@@ -397,7 +440,7 @@ class CodexRuntime(QObject):
                 review['issues']=issues;result['image_review']=review
             elif issues:result['image_review']=dict(state='needs_review',issues=issues)
             from .codex_image_handoff import collect
-            checked=collect(self.jobs,self.record,result,self.generated_root,self.before,self.started_epoch,getattr(self,'ended_epoch',time.time()))
+            checked=collect(self.jobs,self.record,result,self.generated_root,self.before,self.started_epoch,getattr(self,'ended_epoch',time.time()),wrong_round)
             result.clear();result.update(checked)
 
     def finish(self, code, status):
@@ -492,6 +535,7 @@ class CodexRuntime(QObject):
                 checker.record=record;checker.root=root;checker.directory=directory
                 checker.before=set(checkpoint.get('before',[]));checker.started_epoch=started
                 checker.ended_epoch=started+process['elapsed_seconds'];checker.observed=[batch['session_id']]
+                checker.turn_completed=True
                 checker.attached=attached_images(json.loads(record['request']))
                 result=json.loads((directory/'result.json').read_text(encoding='utf-8'))
                 try:checker.validate(result)

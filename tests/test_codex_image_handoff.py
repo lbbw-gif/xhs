@@ -51,13 +51,45 @@ def test_old_declared_file_is_ignored_and_attempt_history_is_append_only(sample,
     assert checked['image_path']!=raw['image_path'] and 'recovery_note' in checked
 
 
-@pytest.mark.parametrize('mode',['ambiguous','stale','invalid_image','identity'])
+@pytest.mark.parametrize('mode',['ambiguous','stale','invalid_image','identity','round_ambiguous','round_wrong_slot','round_wrong_path'])
 def test_ambiguous_old_corrupt_or_wrong_identity_never_publish_candidates(sample,tmp_path,mode):
     _,_,_,jobs,batch,runner,slot=setup(sample,tmp_path,mode)
     runner.start(batch['id'],'image',slot=slot);wait(runner)
     assert jobs.rounds(batch['id'])[0]['state']=='failed'
     assert not jobs.images(batch['id']) and not (jobs.directory(batch['id'])/'image-result.json').exists()
     assert len(jobs.rounds(batch['id']))==1
+
+
+@pytest.mark.parametrize('mode',['round_previous','round_null_path'])
+def test_stale_round_number_accepts_only_the_current_image(sample,tmp_path,mode):
+    _,_,_,jobs,batch,runner,slot=setup(sample,tmp_path)
+    runner.start(batch['id'],'image',slot=slot);wait(runner)
+    runner.override,_=fake(tmp_path,mode)
+    runner.start(batch['id'],'image',slot=slot);wait(runner)
+    first,second=jobs.rounds(batch['id'])
+    assert second['state']=='succeeded',second['error']
+    root=jobs.directory(batch['id'])
+    raw=json.loads((root/'rounds/0002-image/result.json').read_text(encoding='utf-8'))
+    checked=json.loads(second['result'])
+    assert raw['round_id']==checked['reported_round_id']==first['id']
+    if mode=='round_null_path':
+        assert raw['image_path'] is None and Path(checked['saved_image']).is_file()
+    assert checked['round_id']==second['id'] and checked['image_review']['state']=='needs_review'
+    assert len(jobs.images(batch['id']))==2
+
+
+def test_existing_wrong_round_can_be_recovered_without_a_new_request(sample,tmp_path):
+    _,_,_,jobs,batch,runner,slot=setup(sample,tmp_path,'round_incomplete_null_path')
+    runner.start(batch['id'],'image',slot=slot);wait(runner)
+    record=jobs.rounds(batch['id'])[0]
+    assert record['state']=='failed' and 'round_id' in record['error']
+    directory=jobs.directory(batch['id'])/'rounds/0001-image'
+    with (directory/'events.jsonl').open('a',encoding='utf-8') as stream:
+        stream.write(json.dumps(dict(type='turn.completed'))+'\n')
+    runner.override=lambda *args:pytest.fail('Local recovery cannot generate')
+    assert runner.recover_handoff(record['id'])
+    assert jobs.round(record['id'])==record
+    assert jobs.images(batch['id'])[0]['image_review']['state']=='needs_review'
 
 
 def test_manifest_write_failure_resumes_local_receipt_without_generator_and_without_rewriting_old_failure(sample,tmp_path,monkeypatch):
