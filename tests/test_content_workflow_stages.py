@@ -29,6 +29,27 @@ def finish_images(p):
     APP.processEvents();assert not p.queue and not p.runtime.running
 
 
+def test_title_line_cannot_scroll_out_of_view_after_preparing_new_package(workspace):
+    _, _, ui, panel = workspace
+    title = ui.copy.editors['title']
+    expected = '申请成为你的新耳钉'
+    title.setPlainText(expected)
+    assert ui.copy.flush()
+    panel.new_batch()
+    old_package = panel.batch['id']
+    panel.new_batch()
+    APP.processEvents()
+    assert panel.batch['id'] != old_package
+    assert ui.copy.service.get(ui.copy.track, ui.copy.key)['current']['title'] == expected
+    assert title.toPlainText() == expected
+    assert '标题 9/20' in ui.copy.title_count.text()
+    # A hidden scrollbar still responds to wheel/trackpad scrolling.
+    scroll = title.verticalScrollBar()
+    scroll.setValue(scroll.maximum())
+    assert title.firstVisibleBlock().text() == expected
+    assert scroll.maximum() == 0
+
+
 def test_initial_generation_review_image_approval_and_invalidated_copy(workspace):
     w,h,ui,p=workspace
     w.resize(1180, 800)

@@ -43,6 +43,25 @@ def beijing_time(value):
     return parsed.astimezone(BEIJING) if parsed.tzinfo else parsed.replace(tzinfo=BEIJING)
 
 
+def install_dispatch_days(c):
+    c.execute('''CREATE TABLE IF NOT EXISTS qianfan_dispatch_days (
+        draft_id TEXT NOT NULL, version TEXT NOT NULL, account_id TEXT NOT NULL,
+        sent_day TEXT NOT NULL, sent_at TEXT NOT NULL,
+        PRIMARY KEY(draft_id, version, account_id, sent_day),
+        FOREIGN KEY(draft_id, version, account_id)
+            REFERENCES qianfan_dispatch(draft_id, version, account_id) ON DELETE CASCADE)''')
+
+
+def record_dispatch(c, draft, version, author, product, title, sent_at, snapshot):
+    c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
+              (draft, version, author, product, title, sent_at, snapshot))
+    sent = beijing_time(sent_at)
+    c.execute('''INSERT INTO qianfan_dispatch_days VALUES (?,?,?,?,?)
+        ON CONFLICT(draft_id, version, account_id, sent_day) DO UPDATE SET sent_at=excluded.sent_at
+        WHERE excluded.sent_at < qianfan_dispatch_days.sent_at''',
+        (draft, version, author, sent.date().isoformat(), sent.isoformat(timespec='microseconds')))
+
+
 def day(value):
     return beijing_time(value).date()
 
@@ -77,8 +96,15 @@ def matching_dispatches(c, note, accounts):
         keys.update(known)
     if name and len(known) <= 1:
         keys.add(nickname_key(name))
-    return [d for d in rows(c, '''SELECT d.* FROM qianfan_dispatch d JOIN qianfan_products p
-        ON p.product_id=d.product_id WHERE p.note_id=? ORDER BY d.sent_at DESC''', (note['id'],))
+    return [d for d in rows(c, '''WITH deliveries AS (
+        SELECT d.* FROM qianfan_dispatch d JOIN qianfan_products p
+        ON p.product_id=d.product_id WHERE p.note_id=?
+    )
+    SELECT * FROM deliveries
+    UNION ALL
+    SELECT d.draft_id,d.version,d.account_id,d.product_id,d.title,dd.sent_at,d.snapshot
+    FROM deliveries d JOIN qianfan_dispatch_days dd USING (draft_id,version,account_id)
+    WHERE dd.sent_day=? ORDER BY sent_at DESC''', (note['id'], day(note['published_at']).isoformat()))
         if d['account_id'] in keys]
 
 

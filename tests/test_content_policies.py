@@ -68,3 +68,56 @@ def test_image_review_issue_is_visible_and_never_counts_as_user_approval(workspa
     assert '对照原图与参考图' in p.image_quality.text()
     assert not p.workflow_state()['images'] and not p.flow.primary.isEnabled()
     assert len(p.jobs.rounds(p.batch['id']))==3 # One copy and one call for each target, no automatic correction.
+    p.redo.click()
+    assert '从 2 件调整为预期的 1 件' in p.image_feedback.text()
+
+
+def test_marking_redo_uses_selected_candidate_review_and_keeps_user_edits(workspace, tmp_path):
+    _, _, _, panel = workspace
+    panel.generate.click()
+    wait(panel.runtime)
+    panel.runtime.override, panel.runtime.generated_root = fake(tmp_path, 'review_feedback')
+    panel.confirm_generate.click()
+    finish_images(panel)
+    panel.gallery.setCurrentRow(1)
+    assert '自检通过' in panel.image_quality.text()
+    panel.redo.click()
+    assert panel.image_feedback.text() == ''
+    panel.redo.click()
+    # Older saved candidates only have the merged review state.
+    round_id = panel.jobs.images(panel.batch['id'])[-1]['round_id']
+
+    def save_legacy_review(connection):
+        result, = connection.execute('SELECT result FROM codex_rounds WHERE id=?', (round_id,)).fetchone()
+        saved = json.loads(result)
+        saved['image_review'].pop('model_state')
+        saved['image_review']['issues'].append('成片画幅 96×128 与原图 120×150 比例不同。')
+        connection.execute('UPDATE codex_rounds SET result=? WHERE id=?', (json.dumps(saved), round_id))
+
+    panel.jobs.db.submit(save_legacy_review).result()
+    panel.image_signature = None
+    panel.refresh()
+    panel.gallery.setCurrentRow(0)
+    assert '待复核' in panel.image_quality.text()
+    assert panel.image_feedback.text() == ''
+    slot = panel.selected_slot()['id']
+    candidate = panel.versions.currentData()
+    panel.redo.click()
+    suggestion = panel.image_feedback.text()
+    assert '耳环右侧轮廓与商品参考不一致' in suggestion
+    assert '保持最初原图的画幅比例' in suggestion
+    assert len(panel.jobs.rounds(panel.batch['id'])) == 3
+    panel.versions.setCurrentIndex(0)
+    assert panel.image_feedback.text() == ''
+    panel.versions.setCurrentIndex(panel.versions.findData(candidate))
+    assert panel.image_feedback.text() == suggestion
+    panel.image_feedback.setText('按商品参考调整右侧轮廓，背景保持原样')
+    panel.save_image_feedback()
+    panel.redo.click()
+    panel.redo.click()
+    assert panel.image_feedback.text() == '按商品参考调整右侧轮廓，背景保持原样'
+    panel.redo_images()
+    finish_images(panel)
+    *_, redo = panel.jobs.rounds(panel.batch['id'])
+    assert redo['slot_id'] == slot
+    assert json.loads(redo['request'])['feedback'] == '按商品参考调整右侧轮廓，背景保持原样'

@@ -204,7 +204,8 @@ class QianfanWidget(QWidget):
         if not choices:
             self.status.setText('找不到同商品的已确认本地成稿。')
             return
-        account = self.host.service.query('SELECT id,account_name,account_id FROM qianfan_notes WHERE id=?', (note,))[0]
+        account = self.host.service.query(
+            'SELECT id,account_name,account_id,published_at FROM qianfan_notes WHERE id=?', (note,))[0]
         dispatches = self.host.service.db.submit(lambda c: matching_dispatches(c, account, collected_accounts(c))).result()
         sent = {}
         for dispatch in dispatches:

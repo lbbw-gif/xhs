@@ -436,7 +436,8 @@ class CodexRuntime(QObject):
                 expected=review.get('expected_count') if request.get('wearing_layout_policy')=='reference_priority' else review.get('target_count')
                 if expected is None or review.get('result_count') is None or expected!=review['result_count']:
                     issues.append('结果件数需人工确认。')
-                review['state']='needs_review' if issues or review.get('state')=='needs_review' else 'ready'
+                review['model_state'] = review.get('state')
+                review['state']='needs_review' if issues or review['model_state']=='needs_review' else 'ready'
                 review['issues']=issues;result['image_review']=review
             elif issues:result['image_review']=dict(state='needs_review',issues=issues)
             from .codex_image_handoff import collect

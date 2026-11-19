@@ -43,6 +43,13 @@ def verify_tunnel_program():
 
 
 def receive_page(pickup, nonce):
+    copy = '\n\n'.join(part for part in (pickup.title, pickup.body) if part)
+    product = ''
+    if pickup.product_id:
+        product = f'''<section>
+<label for="product">商品 ID</label><input id="product" type="text" readonly value="{escape(pickup.product_id)}">
+<button type="button" data-copy="product">复制商品 ID</button>
+</section>'''
     images = ''.join(
         f'<figure><img src="preview/{index}" loading="lazy" alt="第 {index} 张成稿图片">'
         f'<a href="download/{index}" download>下载第 {index} 张</a></figure>'
@@ -57,8 +64,8 @@ body {{ background: #f2f5f3; color: #172b24; font: 16px/1.55 system-ui, sans-ser
   max-width: 580px; padding: 20px 16px 32px; margin: auto; }}
 h1 {{ font-size: 1.4rem; overflow-wrap: anywhere; }}
 section, figure {{ margin: 0 0 12px; padding: 12px; border-radius: 10px; background: white; }}
-label, textarea {{ display: block; }}
-textarea {{ box-sizing: border-box; width: 100%; padding: 8px; font: inherit;
+label, textarea, input {{ display: block; }}
+textarea, input {{ box-sizing: border-box; width: 100%; padding: 8px; font: inherit;
   border: 1px solid #687b71; border-radius: 6px; }}
 a, button {{ display: grid; place-items: center; box-sizing: border-box; width: 100%;
   min-height: 44px; margin-top: 8px; border: 0; border-radius: 8px;
@@ -72,13 +79,10 @@ img {{ display: block; width: 100%; aspect-ratio: 3 / 4; object-fit: contain; }}
 <p id="downloadStatus" role="status">浏览器若询问是否允许下载多个文件，请选择允许。</p>
 <div class="images">{images}</div>
 <section>
-<label for="title">标题</label><textarea id="title" rows="2" readonly>{escape(pickup.title)}</textarea>
-<button type="button" data-copy="title">复制标题</button>
+<label for="copy">标题、正文和话题</label><textarea id="copy" rows="9" readonly>{escape(copy)}</textarea>
+<button type="button" data-copy="copy">复制文案</button>
 </section>
-<section>
-<label for="body">正文和话题</label><textarea id="body" rows="7" readonly>{escape(pickup.body)}</textarea>
-<button type="button" data-copy="body">复制正文和话题</button>
-</section>
+{product}
 <p id="copyStatus" role="status"></p>
 <script nonce="{nonce}">
 const downloadAll = document.querySelector('#downloadAll');

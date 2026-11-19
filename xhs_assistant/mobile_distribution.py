@@ -27,13 +27,16 @@ RESERVED_FOLDER_NAMES = re.compile(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT
 @dataclass(frozen=True)
 class MobilePickup:
     directory: TemporaryDirectory
+    id: str
     context: tuple
     version: str
     account_id: str
     account_name: str
+    account_folder: str
     profile: str
     title: str
     body: str
+    product_id: str
     files: tuple[Path, ...]
 
     def close(self):
@@ -98,7 +101,9 @@ def distribution_versions(review, batch, product_id):
 def dispatch_records(c, versions):
     for version in versions:
         for profile in LIVE_FORMATS:
-            yield get_meta(c, 'mobile_dispatch:' + package_version(version, profile), {})
+            delivery_version = package_version(version, profile)
+            yield get_meta(c, 'mobile_dispatch:' + delivery_version, {})
+            yield get_meta(c, 'mobile_pickup_dispatch:' + delivery_version, {})
 
 
 def dispatched_drafts(c, track):
@@ -237,7 +242,7 @@ class MobileDistribution:
 
     @staticmethod
     def _register_existing_dispatches(c, account, author):
-        from .qianfan import beijing_time
+        from .qianfan import beijing_time, record_dispatch
 
         for draft, review, raw_snapshot, raw_batch in c.execute('''SELECT r.draft_id,r.id,r.snapshot,m.value
             FROM reviews r JOIN app_meta m ON m.key='mobile_live_review:' || r.id
@@ -253,11 +258,11 @@ class MobileDistribution:
                     receipt = records.get(account['id'], {})
                     if (receipt.get('state') in ('written', 'existing') and receipt.get('time')
                             and receipt.get('folder') == account['folder']):
-                        times.append(receipt['time'])
-                if times:
-                    earliest = min(times, key=beijing_time)
-                    c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
-                              (draft, version, author, product, snapshot['copy']['title'], earliest, raw_snapshot))
+                        times.extend((receipt.get('first_time', receipt['time']), receipt['time']))
+                        times.extend(receipt.get('times_by_day', {}).values())
+                for sent_at in sorted(set(times), key=beijing_time):
+                    record_dispatch(c, draft, version, author, product, snapshot['copy']['title'],
+                                    sent_at, raw_snapshot)
 
     def set_live_format(self, identity, profile):
         if profile not in LIVE_FORMATS:
@@ -316,7 +321,7 @@ class MobileDistribution:
             profile = live_format(account)
             if profile not in LIVE_FORMATS:
                 raise ValueError('手机设置中的 Live 格式无效。')
-            snapshot, files, hashes, version, _, _, assigned = current
+            snapshot, files, hashes, version, product_id, _, assigned = current
             directory = TemporaryDirectory(prefix='xhs-mobile-pickup-')
             try:
                 staged = Path(directory.name)
@@ -327,8 +332,9 @@ class MobileDistribution:
                     raise ValueError('领取图片校验失败，请重试。')
                 copy = snapshot['copy']
                 body = '\n\n'.join(part for part in (copy['body'], publication_topics(copy)) if part)
-                return MobilePickup(directory, (track, key, motion), version, account['id'],
-                                    account['name'], profile, copy['title'], body, paths)
+                return MobilePickup(directory, uuid4().hex, (track, key, motion), version, account['id'],
+                                    account['name'], account['folder'], profile, copy['title'], body,
+                                    product_id, paths)
             except BaseException:
                 directory.cleanup()
                 raise
@@ -339,11 +345,60 @@ class MobileDistribution:
     def pickup_current(self, pickup, *, verify=True):
         def check(c):
             current = self._confirmed(c, *pickup.context, verify=verify)
-            return bool(current and current[3] == pickup.version and any(
-                account['id'] == pickup.account_id and live_format(account) == pickup.profile
-                for account in get_meta(c, ACCOUNTS, [])
-            ))
+            return bool(current and current[3] == pickup.version and self._pickup_account(c, pickup))
         return self.db.submit(check).result()
+
+    @staticmethod
+    def _pickup_account(c, pickup):
+        return next((account for account in get_meta(c, ACCOUNTS, [])
+                     if account['id'] == pickup.account_id and account['folder'] == pickup.account_folder
+                     and live_format(account) == pickup.profile), None)
+
+    def confirm_pickup(self, pickup):
+        from .qianfan import beijing_time, day
+
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            current = self._confirmed(c, *pickup.context, verify=True)
+            account = self._pickup_account(c, pickup)
+            if not current or current[3] != pickup.version or account is None:
+                raise ValueError('成稿或手机设置已变化，请关闭后重新选择。')
+            key = pickup.context[1]
+            snapshot, _, _, version, product_id, _, _ = current
+            record_key = 'mobile_pickup_dispatch:' + package_version(version, pickup.profile)
+            records = get_meta(c, record_key, {})
+            previous = records.get(account['id'], {})
+            if previous.get('pickup_id') == pickup.id:
+                return
+            timestamp = now()
+            folder = account['folder']
+            times_by_day = {}
+            if previous.get('folder') == folder:
+                times_by_day.update(previous.get('times_by_day', {}))
+                for sent_at in (previous.get('first_time', previous['time']), previous['time']):
+                    times_by_day.setdefault(day(sent_at).isoformat(), sent_at)
+            sent_day = day(timestamp).isoformat()
+            times_by_day[sent_day] = min(timestamp, times_by_day.get(sent_day, timestamp), key=beijing_time)
+            history = self._last_dispatch(c, key, current)
+            history.setdefault(account['id'], {})[folder] = timestamp
+            records[account['id']] = dict(state='written', folder=folder, time=timestamp,
+                                          times_by_day=times_by_day, pickup_id=pickup.id)
+            set_meta(c, record_key, records)
+            set_meta(c, 'mobile_last_dispatch:' + key, history)
+            self._record_qianfan_dispatch(c, key, version, account, product_id, snapshot, timestamp)
+
+        with self.library.lock:
+            self.db.submit(save).result()
+
+    @staticmethod
+    def _record_qianfan_dispatch(c, key, version, account, product_id, snapshot, timestamp):
+        from .qianfan import nickname_key, record_dispatch
+
+        nickname = account.get('platform_name')
+        author = account.get('platform_id') or (nickname_key(nickname) if nickname else '')
+        if author and product_id:
+            record_dispatch(c, key, version, author, product_id, snapshot['copy']['title'],
+                            timestamp, encode(snapshot))
 
     def account_status(self, track, key, motion):
         def read(c):
@@ -428,7 +483,6 @@ class MobileDistribution:
         return self.db.submit(read).result()
 
     def distribute(self, track, key, motion, selected):
-        from .qianfan import nickname_key
         if len(selected) != 1:
             raise ValueError('每次分发请选择一个账号目录。')
 
@@ -479,12 +533,8 @@ class MobileDistribution:
                             times.setdefault(account['folder'], original_time)
                         else:
                             result['time'] = times.setdefault(account['folder'], result['time'])
-                    nickname = account.get('platform_name')
-                    author = account.get('platform_id') or (nickname_key(nickname) if nickname else '')
-                    if author and product_id and not reused:
-                        c.execute('INSERT OR IGNORE INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
-                                  (key, version, author, product_id, snapshot['copy']['title'],
-                                   result['time'], encode(snapshot)))
+                    if not reused:
+                        self._record_qianfan_dispatch(c, key, version, account, product_id, snapshot, result['time'])
                 except (OSError, ValueError) as exc:
                     result.update(state='failed', error=str(exc))
                     if conversion and cached_hashes:

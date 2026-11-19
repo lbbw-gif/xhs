@@ -33,6 +33,27 @@ def action(caption, callback, layout):
     item=QPushButton(caption);item.clicked.connect(callback);layout.addWidget(item);return item
 
 
+def image_redo_suggestion(review):
+    if not review or review.get('state') != 'needs_review':
+        return ''
+    notes = []
+    expected = review.get('expected_count', review.get('target_count'))
+    actual = review.get('result_count')
+    if type(expected) is int and type(actual) is int and expected != actual:
+        notes.append(f'按原图和商品参考核对位置，将成品耳饰件数从 {actual} 件调整为预期的 {expected} 件。')
+    issues = review.get('issues', [])
+    if any(issue.startswith('成片画幅 ') for issue in issues):
+        notes.append('保持最初原图的画幅比例。')
+    if review.get('model_state') == 'needs_review' or 'model_state' not in review:
+        checks = list(dict.fromkeys(
+            ' '.join(value.split()) for value in review.get('checks', {}).values()
+            if value.strip() and value.strip() != '未提供，需人工核对'
+        ))
+        if checks:
+            notes.append('对照上一版自检记录核对并修正其中的偏差，保留符合要求的部分。自检记录：' + '；'.join(checks))
+    return ' '.join(notes)
+
+
 class CodexSettings(QDialog):
     def __init__(self,panel):
         super().__init__(panel);self.panel=panel;self.setWindowTitle('Codex 与改写要求');self.resize(700,600)
@@ -264,7 +285,10 @@ class UnifiedPanel(QWidget):
                 candidate=QPlainTextEdit();candidate.setTabChangesFocus(True)
                 if field=='title':
                     for edit in (current,candidate):
-                        edit.setFixedHeight(44);edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff);edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                        # Leave room for one full line plus the editor and stylesheet padding.
+                        edit.setFixedHeight(52)
+                        edit.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+                        edit.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
                 else:current.setMinimumHeight(110);candidate.setMinimumHeight(110)
             grid.addWidget(current,row*2+1,0);grid.addWidget(candidate,row*2+1,1)
             self.candidates[field]=candidate;candidate.textChanged.connect(self.candidate_changed)
@@ -341,6 +365,7 @@ class UnifiedPanel(QWidget):
         self.redo=QCheckBox('这一张需要重做');self.redo.toggled.connect(self.mark_redo);details.addWidget(self.redo)
         label=text('重做意见（始终从最初原图生成）');details.addWidget(label)
         self.image_feedback=QLineEdit();self.image_feedback.setPlaceholderText('例如：按佩戴参考调整耳垂位置，保留发丝');label.setBuddy(self.image_feedback)
+        self.image_feedback.textChanged.connect(self.image_feedback.setToolTip)
         self.image_feedback.editingFinished.connect(self.save_image_feedback);details.addWidget(self.image_feedback)
         self.redo_button=action('只重做已勾选图片',self.redo_images,details)
         box.addWidget(self.image_feedback_panel);self.image_feedback_panel.hide();self.image_feedback_toggle.toggled.connect(self.toggle_image_feedback)
@@ -563,6 +588,7 @@ class UnifiedPanel(QWidget):
             for i,value in enumerate(values):self.versions.addItem(f"Codex 候选 {len(values)-i} · {value['created'][:19]}",value['id'])
             self.versions.setCurrentIndex(max(0,self.versions.findData(choice.get('selected_id'))))
             self.redo.setChecked(bool(choice.get('redo')));self.image_feedback.setText(choice.get('feedback',''))
+        self.image_feedback.setToolTip(self.image_feedback.text())
         self.show_photo();self.status()
 
     def show_photo(self):
@@ -579,6 +605,9 @@ class UnifiedPanel(QWidget):
             summary = count_note+'生成后自检待复核，请对照原图与参考图检查后再审核。'
             self.image_quality.setText('\n'.join([summary, *issues]))
             self.image_quality.setToolTip(detail)
+            self.image_quality.show()
+        elif review and review.get('state')=='ready':
+            self.image_quality.setText('生成后自检通过，请核对后审核。')
             self.image_quality.show()
         if before is None or (not selected and not slot['adopted_version_id']) or Path(before).resolve()==Path(after).resolve():self.photo.display(after)
         else:self.photo.set_comparison(before,after)
@@ -715,13 +744,25 @@ class UnifiedPanel(QWidget):
     def choose_image(self,*_):
         slot=self.selected_slot();candidate=self.versions.currentData()
         if self.batch and slot:
-            self.execute(lambda:self.jobs.select_image(self.batch['id'],slot['id'],candidate_id=candidate,clear=candidate is None))
+            previous = self.image_views.get(slot['id'], {})
+            feedback = self.image_feedback.text()
+            if not feedback.strip() or feedback == image_redo_suggestion(previous.get('review')):
+                selected = next((item for item in self.jobs.images(self.batch['id'])
+                                 if item['id'] == candidate), {})
+                feedback = image_redo_suggestion(selected.get('image_review')) if self.redo.isChecked() else ''
+            self.execute(lambda:self.jobs.select_image(self.batch['id'],slot['id'],candidate_id=candidate,
+                                                      clear=candidate is None,feedback=feedback))
         self.show_photo()
 
     def mark_redo(self,value):
         slot=self.selected_slot()
         if slot:
             expanded=self.image_feedback_toggle.isChecked();feedback=self.image_feedback.text()
+            suggestion = image_redo_suggestion(self.image_views.get(slot['id'], {}).get('review'))
+            if value and not feedback.strip():
+                feedback = suggestion
+            elif not value and feedback == suggestion:
+                feedback = ''
             self.execute(lambda:self.jobs.select_image(self.ensure_batch(),slot['id'],redo=value,feedback=feedback))
             self.select_slot()
             if expanded:self.image_feedback_toggle.setChecked(True)
@@ -1181,6 +1222,9 @@ class ContentWorkspace(LegacyFlow):
                     window = MobilePickupDialog(ui, service, pickup)
                     window.start()
                     window.exec()
+                    if window.delivery_confirmed:
+                        ui.refresh_review_states()
+                        self.message.setText('已记录扫码分发。')
                 finally:
                     if window is None:
                         pickup.close()

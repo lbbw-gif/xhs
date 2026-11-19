@@ -67,6 +67,9 @@ if request['kind']=='image' and mode not in ('needs_input','reconnect_needs_inpu
     r.update(image_status='generated',image_path=str(path.resolve()),image_tool='synthetic-test')
     r['image_review']=dict(state='ready',target_count=1,expected_count=1,result_count=1,checks={f:'synthetic fixture: checked' for f in ('count_and_position','product_shape','scale_and_attachment','scene_preservation','marks_and_text')})
     if mode=='review_problem':r['image_review']['result_count']=2
+    if mode=='review_feedback' and request['round_no']==2:
+        r['image_review']['state']='needs_review'
+        r['image_review']['checks']['product_shape']='耳环右侧轮廓与商品参考不一致'
     if mode=='reference_layout':r['image_review']['target_count']=6
     if mode=='missing_review':r.pop('image_review')
 if request['kind']=='image' and mode in ('needs_input','reconnect_needs_input'):

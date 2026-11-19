@@ -80,6 +80,44 @@ def test_delete_tasks_refuses_active_jobs(setup,kind):
     assert len(s.list_drafts(track))==2
 
 
+def test_qianfan_daily_dispatch_migration_keeps_legacy_evidence(setup, tmp_path):
+    from contextlib import closing
+    from xhs_assistant.qianfan import matching_dispatches
+
+    library, production, track, _, product, _ = setup
+    draft, = create(production, track, product)
+    note_id = 'a' * 24
+    library.db.submit(lambda c: c.execute('INSERT INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
+        (draft, 'old-version', '123', '000123', '旧标题', '2026-11-19T11:00:00+08:00', '{}'))).result()
+    copied_root = tmp_path / 'legacy'
+    copied_root.mkdir()
+    def make_legacy_copy(c):
+        with closing(sqlite3.connect(copied_root / 'xhs.sqlite3')) as target:
+            c.backup(target)
+            with target:
+                target.execute('DROP TABLE qianfan_dispatch_days')
+                target.execute('PRAGMA user_version=22')
+
+    library.db.submit(make_legacy_copy).result()
+
+    runtime = Runtime(copied_root)
+    try:
+        def read(c):
+            c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                      (note_id, '123', '测试账号', '旧标题', '2026-11-19T13:00:00+08:00'))
+            c.execute('INSERT INTO qianfan_products VALUES (?,?)', (note_id, '000123'))
+            note = {'id': note_id, 'account_id': '123', 'account_name': '测试账号',
+                    'published_at': '2026-11-19T13:00:00+08:00'}
+            return matching_dispatches(c, note, {'测试账号': {'123'}})
+
+        receipt, = runtime.db.submit(read).result()
+        assert receipt['draft_id'] == draft and receipt['sent_at'] == '2026-11-19T11:00:00+08:00'
+        assert runtime.db.health().result()['schema_version'] == SCHEMA_VERSION
+        assert len(list((copied_root / 'backups').glob('before-v23-*.sqlite3'))) == 1
+    finally:
+        runtime.close()
+
+
 def test_qianfan_coverage_zero_and_suggestions_are_distinct(setup, monkeypatch):
     from datetime import date
     from xhs_assistant import qianfan

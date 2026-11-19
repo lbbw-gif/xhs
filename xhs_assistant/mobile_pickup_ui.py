@@ -8,7 +8,7 @@ from time import monotonic
 import qrcode
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout
 
 from .mobile_distribution import LIVE_FORMATS
 from .mobile_pickup import PickupServer, TUNNEL_ADDRESS, tunnel_command
@@ -33,8 +33,9 @@ class MobilePickupDialog(QDialog):
         self.url = ''
         self.address = ''
         self.registered = False
+        self.delivery_confirmed = False
         self.setWindowTitle('扫码领取')
-        self.setMinimumWidth(400)
+        self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
         note = QLabel(pickup.title)
         note.setTextFormat(Qt.PlainText)
@@ -55,12 +56,18 @@ class MobilePickupDialog(QDialog):
         layout.addWidget(self.status)
         row = QHBoxLayout()
         layout.addLayout(row)
-        self.retry = QPushButton('重新连接')
+        self.retry = QPushButton('重新生成二维码')
         self.retry.clicked.connect(self.start)
         row.addWidget(self.retry)
         self.copy = QPushButton('复制链接')
+        self.copy.setEnabled(False)
         self.copy.clicked.connect(self.copy_link)
         row.addWidget(self.copy)
+        self.confirm = QPushButton('确认分发')
+        self.confirm.setEnabled(False)
+        self.confirm.setToolTip('手机领取完成后，点击记为已分发')
+        self.confirm.clicked.connect(self.confirm_delivery)
+        row.addWidget(self.confirm)
         stop = QPushButton('停止分享并关闭')
         stop.clicked.connect(self.reject)
         row.addWidget(stop)
@@ -70,10 +77,10 @@ class MobilePickupDialog(QDialog):
         QApplication.instance().aboutToQuit.connect(self.cleanup)
 
     def start(self):
-        if self.process is not None:
+        if self.pickup is None:
             return
         self.retry.setEnabled(False)
-        self.copy.setEnabled(False)
+        self.stop_connection()
         self.address = ''
         self.registered = False
         self.status.setText('正在建立 Cloudflare 临时连接…')
@@ -124,13 +131,18 @@ class MobilePickupDialog(QDialog):
                 self.fail(str(exc))
                 return
             self.copy.setEnabled(True)
+            self.retry.setEnabled(True)
+            self.confirm.setEnabled(not self.delivery_confirmed)
             self.tick()
 
     def tick(self):
         if self.origin is None:
             return
-        if self.origin.stopped.is_set() or not self.origin.remaining():
-            self.fail(self.origin.reason or '领取链接已过期，请关闭后重新生成二维码。', retry=False)
+        if not self.origin.remaining():
+            self.fail('领取链接已过期，可重新生成二维码。')
+            return
+        if self.origin.stopped.is_set():
+            self.fail(self.origin.reason or '领取链接已停止。', retry=False)
             return
         if not self.url:
             if monotonic() >= self.startup_deadline:
@@ -141,21 +153,42 @@ class MobilePickupDialog(QDialog):
             self.fail('成稿或手机实况格式已变化，请关闭后重新生成二维码。', retry=False)
             return
         minutes, seconds = divmod(ceil(self.origin.remaining()), 60)
-        self.status.setText(f'手机可用流量扫码。请保持窗口打开。\n剩余 {minutes:02d}:{seconds:02d}')
+        progress = '已记录分发。' if self.delivery_confirmed else '手机领取完成后，请点击确认分发。'
+        self.status.setText(f'{progress}\n链接剩余 {minutes:02d}:{seconds:02d}')
 
     def copy_link(self):
         if self.url:
             QApplication.clipboard().setText(self.url)
 
+    def confirm_delivery(self):
+        if not self.confirm.isEnabled() or self.delivery_confirmed:
+            return
+        try:
+            self.service.confirm_pickup(self.pickup)
+        except ValueError as exc:
+            self.fail(str(exc), retry=False)
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, '分发记录保存失败', str(exc))
+            return
+        self.delivery_confirmed = True
+        self.confirm.setEnabled(False)
+        self.confirm.setText('已确认分发')
+        if self.origin is not None:
+            self.tick()
+        else:
+            self.status.setText('已记录分发。可重新生成二维码。')
+
     def process_failed(self, process):
         if process is self.process:
-            message = ('Cloudflare 连接已中断，请重新连接。' if self.url else
+            message = ('Cloudflare 连接已中断，可重新生成二维码。' if self.url else
                        'Cloudflare 隧道启动失败。请确认程序目录完整、电脑联网后重试。')
             self.fail(message)
 
     def fail(self, message, *, retry=True):
         self.stop_connection()
         if not retry:
+            self.confirm.setEnabled(False)
             self.release_pickup()
         self.status.setText(message)
         self.retry.setEnabled(retry)
