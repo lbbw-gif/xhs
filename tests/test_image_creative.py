@@ -4,7 +4,7 @@ import pytest
 from PIL import Image
 
 from xhs_assistant import image_creative
-from xhs_assistant.codex_runtime import attached_images, session_prompt
+from xhs_assistant.codex_runtime import attached_images, prompt, session_prompt
 from xhs_assistant.content_unified_ui import ImageCreativeControls
 from test_codex_formal import sample, wait
 from test_codex_image_handoff import setup
@@ -54,6 +54,33 @@ def test_image_options_drive_current_round_and_keep_handoff(sample, tmp_path):
     rendered = session_prompt(payload, jobs.directory(batch['id']), False)
     assert '确认替换位置后直接编辑' in rendered and '本轮图片创作设置' not in rendered
     assert len(jobs.images(batch['id'])) == 2
+
+
+def test_medium_camera_and_background_keep_original_light_color_and_skin(workspace):
+    _, _, _, panel = workspace
+    for field in ('camera', 'background'):
+        control = panel.creative_controls.choices[field]
+        control.setCurrentIndex(control.findData(2))
+    panel.generate.click()
+    wait(panel.runtime)
+    panel.confirm_generate.click()
+    finish_images(panel)
+
+    batch_id = panel.batch['id']
+    record = panel.jobs.rounds(batch_id)[1]
+    payload = json.loads(record['request'])
+    directory = panel.jobs.directory(batch_id)
+    round_dir = directory / 'rounds' / f"{record['ordinal']:04d}-image"
+    sent_prompt = (round_dir / 'prompt.txt').read_text(encoding='utf-8')
+    assert payload['image_creative'] == dict(camera=2, background=2, person='keep')
+    for image_prompt in (sent_prompt, prompt(payload, directory), session_prompt(payload, directory, True)):
+        assert '明显重组姿势' in image_prompt and '调整景物布局' in image_prompt
+        assert '沿用原图的曝光、白平衡、反差、饱和度和主光方向及软硬' in image_prompt
+        assert '保留仍可见部位的毛孔、细纹、肤色起伏和发际碎发' in image_prompt
+        assert '不做全脸或全身磨皮、美颜' in image_prompt
+        assert '对照原图核对三项设置、画幅、光色和可见皮肤纹理' in image_prompt
+    only_replace_product = {k: v for k, v in payload.items() if k != 'image_creative'}
+    assert '不做全脸或全身磨皮' not in prompt(only_replace_product, directory)
 
 
 def test_inline_model_controls_preserve_note_and_missing_upload_blocks_round(sample, tmp_path):
