@@ -8,6 +8,20 @@ Push-Location $projectRoot
 try {
     & $pythonPath -m pytest -p no:cacheprovider
     if ($LASTEXITCODE -ne 0) { throw '测试失败，停止打包。' }
+    $cloudflareDir = New-Item -ItemType Directory -Force 'build\qr-receive-cloudflare'
+    $cloudflareExe = Join-Path $cloudflareDir.FullName 'cloudflared.exe'
+    $cloudflareLicense = Join-Path $cloudflareDir.FullName 'LICENSE-cloudflared.txt'
+    if (-not (Test-Path -LiteralPath $cloudflareExe)) {
+        $cloudflareDownload = Join-Path $cloudflareDir.FullName "cloudflared-$stamp.download"
+        Invoke-WebRequest 'https://github.com/cloudflare/cloudflared/releases/download/2026.11.1/cloudflared-windows-amd64.exe' -OutFile $cloudflareDownload
+        if ((Get-FileHash -LiteralPath $cloudflareDownload).Hash -ne '341DEDA3DB5EC498A0482254D6C38C0B7CF01A30C37BB5DD95D2216D08955E35') {
+            throw 'Cloudflare 隧道组件校验失败。'
+        }
+        Move-Item -LiteralPath $cloudflareDownload -Destination $cloudflareExe
+    }
+    if (-not (Test-Path -LiteralPath $cloudflareLicense)) {
+        Invoke-WebRequest 'https://raw.githubusercontent.com/cloudflare/cloudflared/2026.11.1/LICENSE' -OutFile $cloudflareLicense
+    }
     try {
         # Avoid collecting unrelated native libraries such as Poppler ICU from host PATH.
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;" + (Split-Path $pythonPath)

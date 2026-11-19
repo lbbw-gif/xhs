@@ -1,5 +1,6 @@
-"""Distribute an explicitly confirmed note to selected local sync folders."""
+"""Prepare explicitly confirmed notes for mobile distribution."""
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -21,6 +22,40 @@ ACCOUNTS = 'mobile_distribution_accounts'
 LIVE_FORMATS = {profile: FORMATS[profile] for profile in ('universal', 'huawei')}
 INVALID_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 RESERVED_FOLDER_NAMES = re.compile(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]', re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class MobilePickup:
+    directory: TemporaryDirectory
+    context: tuple
+    version: str
+    account_id: str
+    account_name: str
+    profile: str
+    title: str
+    body: str
+    files: tuple[Path, ...]
+
+    def close(self):
+        self.directory.cleanup()
+
+
+def publication_topics(copy):
+    return ' '.join('#' + topic for topic in parse_topics(copy['topics']))
+
+
+def stage_media(staged, files, hashes, target_format):
+    for file in files:
+        if target_format:
+            data = file.read_bytes()
+            if sha256(data).hexdigest() != hashes[file.name]:
+                raise ValueError('成稿图片已变化，请重新确认。')
+            cover, video = split_motion_photo(data)
+            write_motion_photo(staged, file.stem.removesuffix('_MP'), target_format,
+                               without_motion_index(cover), video, DURATION, None)
+        else:
+            copyfile(file, staged / file.name)
+    return {name: sha(staged / name) for name in hashes} if target_format else hashes
 
 
 def account_folder_name(name):
@@ -271,6 +306,45 @@ class MobileDistribution:
     def ready(self, track, key, motion):
         return self.db.submit(lambda c: bool(self._confirmed(c, track, key, motion, verify=False))).result()
 
+    def prepare_pickup(self, track, key, motion, account):
+        def prepare(c):
+            current = self._confirmed(c, track, key, motion, verify=True)
+            if not current:
+                raise ValueError('当前成稿或实况已变化，请核对后重新确认成稿。')
+            if account not in get_meta(c, ACCOUNTS, []):
+                raise ValueError('手机设置已变化，请重新选择。')
+            profile = live_format(account)
+            if profile not in LIVE_FORMATS:
+                raise ValueError('手机设置中的 Live 格式无效。')
+            snapshot, files, hashes, version, _, _, assigned = current
+            directory = TemporaryDirectory(prefix='xhs-mobile-pickup-')
+            try:
+                staged = Path(directory.name)
+                conversion = profile if profile != (assigned or 'universal') else None
+                expected = stage_media(staged, files, hashes, conversion)
+                paths = tuple(staged / source.name for source in files)
+                if not all(sha(path) == expected[path.name] for path in paths):
+                    raise ValueError('领取图片校验失败，请重试。')
+                copy = snapshot['copy']
+                body = '\n\n'.join(part for part in (copy['body'], publication_topics(copy)) if part)
+                return MobilePickup(directory, (track, key, motion), version, account['id'],
+                                    account['name'], profile, copy['title'], body, paths)
+            except BaseException:
+                directory.cleanup()
+                raise
+
+        with self.library.lock:
+            return self.db.submit(prepare).result()
+
+    def pickup_current(self, pickup, *, verify=True):
+        def check(c):
+            current = self._confirmed(c, *pickup.context, verify=verify)
+            return bool(current and current[3] == pickup.version and any(
+                account['id'] == pickup.account_id and live_format(account) == pickup.profile
+                for account in get_meta(c, ACCOUNTS, [])
+            ))
+        return self.db.submit(check).result()
+
     def account_status(self, track, key, motion):
         def read(c):
             current = self._confirmed(c, track, key, motion, verify=False)
@@ -428,7 +502,7 @@ class MobileDistribution:
     def _write_note(folder, key, copy, files, hashes, version, product_id, *, target_format=None, cached_hashes=None):
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', copy['title']).strip(' .')[:36] or '笔记'
         target = folder / f'{title}_{key[:8]}_{version[:12]}'
-        topics = ' '.join('#' + topic for topic in parse_topics(copy['topics']))
+        topics = publication_topics(copy)
         text = '\n\n'.join(part for part in (copy['title'], copy['body'], topics, product_id) if part) + '\n'
         content = text.encode('utf-8-sig')
         text_hash = sha256(content).hexdigest()
@@ -449,15 +523,8 @@ class MobileDistribution:
         with TemporaryDirectory(prefix='.xhs-dispatch-', dir=folder.parent) as work:
             staged = Path(work) / target.name
             staged.mkdir()
-            for file in files:
-                if target_format:
-                    cover, video = split_motion_photo(file.read_bytes())
-                    write_motion_photo(staged, file.stem.removesuffix('_MP'), target_format,
-                                       without_motion_index(cover), video, DURATION, None)
-                else:
-                    copyfile(file, staged / file.name)
+            media_hashes = stage_media(staged, files, hashes, target_format)
             (staged / '发布文案.txt').write_bytes(content)
-            media_hashes = {name: sha(staged / name) for name in hashes} if target_format else hashes
             if not complete(staged, media_hashes):
                 raise ValueError('写入校验失败，请重试。')
             if target.exists():

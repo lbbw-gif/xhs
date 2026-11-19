@@ -1172,6 +1172,27 @@ class ContentWorkspace(LegacyFlow):
             return
         accounts = dialog.selected()
 
+        if dialog.pickup_requested:
+            from .mobile_pickup_ui import MobilePickupDialog
+
+            def show_pickup(pickup):
+                window = None
+                try:
+                    window = MobilePickupDialog(ui, service, pickup)
+                    window.start()
+                    window.exec()
+                finally:
+                    if window is None:
+                        pickup.close()
+                    else:
+                        window.cleanup()
+                        window.deleteLater()
+
+            ui.host.busy(lambda: service.prepare_pickup(*context, accounts[0]), show_pickup,
+                         lambda exc: self.message.setText(str(exc)),
+                         controls=ui.local_controls() + [self.mobile_dispatch, self.web_queue])
+            return
+
         def done(results):
             ui.refresh_review_states()
             labels = {'written': '已写入同步目录', 'existing': '已有相同版本', 'failed': '写入失败'}

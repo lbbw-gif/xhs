@@ -159,6 +159,7 @@ class MobileDistributionDialog(QDialog):
     def __init__(self, parent, service, title):
         super().__init__(parent)
         self.service = service
+        self.pickup_requested = False
         self.setWindowTitle('分发到手机')
         self.resize(660, 415)
         layout = QVBoxLayout(self)
@@ -167,7 +168,7 @@ class MobileDistributionDialog(QDialog):
         caption.setObjectName('sectionHeading')
         caption.setWordWrap(True)
         layout.addWidget(caption)
-        layout.addWidget(QLabel('每次勾选一部手机，按所选手机的格式写入实况 JPG 和发布文案。'))
+        layout.addWidget(QLabel('选择一部手机，按所选手机的实况格式扫码领取或写入同步目录。'))
         self.accounts = QListWidget()
         self.accounts.setAccessibleName('选择要分发的账号')
         self.accounts.itemChanged.connect(self.update_button)
@@ -181,6 +182,8 @@ class MobileDistributionDialog(QDialog):
         tools.addStretch()
         box = QDialogButtonBox(QDialogButtonBox.Cancel)
         self.confirm = box.addButton('确认分发', QDialogButtonBox.AcceptRole)
+        self.pickup = box.addButton('生成领取二维码', QDialogButtonBox.ActionRole)
+        self.pickup.clicked.connect(self.request_pickup)
         box.accepted.connect(self.accept)
         box.rejected.connect(self.reject)
         tools.addWidget(box)
@@ -198,6 +201,12 @@ class MobileDistributionDialog(QDialog):
                     if item is not changed:
                         item.setCheckState(Qt.Unchecked)
         self.confirm.setEnabled(len(self.selected()) == 1)
+        self.pickup.setEnabled(self.confirm.isEnabled())
+
+    def request_pickup(self):
+        if len(self.selected()) == 1:
+            self.pickup_requested = True
+            self.accept()
 
     def manage(self):
         MobileAccountsDialog(self, self.service).exec()

@@ -1,0 +1,2 @@
+# Use a dedicated config to keep the trial independent of other tunnels.
+loglevel: info

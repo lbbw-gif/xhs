@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.request import build_opener, ProxyHandler
 
 from PIL import Image
 from PySide6.QtCore import QEventLoop, QTimer
@@ -61,7 +62,7 @@ def run(library):
     product = library.save_product(track, "1")
     files = []
     with TemporaryDirectory(prefix="样本-", dir=library.root) as directory:
-        for index, color in enumerate(("red", "green"), 1):
+        for index, color in enumerate(("red", "green", "purple"), 1):
             file = Path(directory) / f"原图{index}.jpg"
             Image.new("RGB", (120, 160), color).save(file)
             files.append(ImageInput(str(file)))
@@ -82,7 +83,7 @@ def run(library):
             for number, request in enumerate(requests):
                 path = Path(request["output_dir"]) / "done.png"
                 path.parent.mkdir(parents=True, exist_ok=True)
-                Image.new("RGB", (120, 160), ("blue", "yellow")[number]).save(path)
+                Image.new("RGB", (120, 160), ("blue", "yellow", "orange")[number]).save(path)
                 event({"event": "complete", "task_id": request["task_id"], "result": {
                     "task_status": "succeeded", "mode": "ctrlregen", "output_path": str(path),
                 }})
@@ -95,7 +96,7 @@ def run(library):
         assets = {row["path"]: row["sha256"] for row in library.query("SELECT path,sha256 FROM assets")}
         service = NoteAndroidLive(library, key)
         output, reused, count = service.generate(track, DEFAULT_MOTION, lambda *_: None)
-        if reused or count != 2 or review.preview(track, key)["snapshot"] != snapshot:
+        if reused or count != len(files) or review.preview(track, key)["snapshot"] != snapshot:
             raise ValueError("安卓实况自检的图片数量或成稿快照不一致。")
         if library.query("SELECT * FROM publication_queue") != before or not all(
                 sha(library.root / path) == digest for path, digest in assets.items()):
@@ -119,12 +120,41 @@ def run(library):
         if list(folder.iterdir()):
             raise ValueError('确认成稿时自动写入了同步目录。')
         delivered, = distribution.distribute(track, key, DEFAULT_MOTION, [account])
-        if delivered['state'] != 'written' or sorted(p.name for p in Path(delivered['path']).iterdir()) != [
-                '01_MP.jpg', '02_MP.jpg', '发布文案.txt']:
+        if delivered['state'] != 'written' or {p.name for p in Path(delivered['path']).iterdir()} != {
+                *(path.name for path in paths), '发布文案.txt'}:
             raise ValueError('手机分发自检写入失败。' + delivered.get('error', ''))
         if (Path(delivered['path']) / '发布文案.txt').read_text(encoding='utf-8-sig').splitlines()[-1] != '1':
             raise ValueError('分发商品 ID 与绑定商品不一致。')
         if not all(sha(path) == sha(Path(delivered['path']) / path.name) for path in paths):
             raise ValueError('分发图片与已确认的 Live 文件不一致。')
+        pickup_check = check_pickup(distribution, (track, key, DEFAULT_MOTION), account, paths)
         return {"output": str(output), "count": count, "receipt": service.saved_batch(),
-                "preview_frames": check_playback(output, paths), "mobile_delivery": delivered}
+                "preview_frames": check_playback(output, paths), "mobile_delivery": delivered,
+                "mobile_pickup": pickup_check}
+
+
+def check_pickup(distribution, context, account, source):
+    from .mobile_pickup import PickupServer, verify_tunnel_program
+    from .mobile_pickup_ui import pickup_qr
+
+    if not verify_tunnel_program():
+        raise ValueError('扫码隧道组件 SHA-256 校验失败。')
+    pickup = distribution.prepare_pickup(*context, account)
+    origin = None
+    try:
+        origin = PickupServer(pickup, lambda: distribution.pickup_current(pickup))
+        url = f'http://127.0.0.1:{origin.port}{origin.prefix}'
+        qr = pickup_qr(url)
+        opener = build_opener(ProxyHandler({}))
+        with opener.open(url, timeout=4) as page:
+            if qr.isNull() or '一键下载全部' not in page.read().decode('utf-8'):
+                raise ValueError('扫码领取页或二维码生成失败。')
+        for index, path in enumerate(source, 1):
+            with opener.open(url + f'download/{index}', timeout=4) as response:
+                if response.read() != path.read_bytes():
+                    raise ValueError('扫码领取的文件字节不一致。')
+        return {'images': len(source), 'component_verified': True, 'qr_generated': True}
+    finally:
+        if origin is not None:
+            origin.close()
+        pickup.close()
