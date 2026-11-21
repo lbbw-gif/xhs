@@ -3,13 +3,14 @@ from dataclasses import replace
 from html import escape
 from pathlib import Path
 import socket
-import sys
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from PIL import Image
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog
 from prototypes import qr_receive_trial
@@ -23,7 +24,7 @@ from xhs_assistant.library import sha
 from xhs_assistant.mobile_distribution import MobileDistribution, dispatched_drafts
 from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
 from xhs_assistant.mobile_pickup import PickupServer, receive_page
-from xhs_assistant.mobile_pickup_ui import MobilePickupDialog
+from xhs_assistant.mobile_pickup_ui import MobilePickupDialog, NATAPP_SETTINGS
 from xhs_assistant.note_android_live import NoteAndroidLive
 from xhs_assistant.qianfan import reconcile
 from xhs_assistant.review import Review
@@ -79,6 +80,41 @@ def request(origin, path, method='GET'):
     return int(headers.split()[1]), headers, data
 
 
+def test_http_pickup_copies_both_fields(offline_test_boundary):
+    from playwright.sync_api import sync_playwright
+    from offline_browser import OfflineBrowser, launch_offline
+
+    pickup = SimpleNamespace(title='合成标题', body='正文\n#话题', product_id='001234', files=[])
+    url = 'http://pickup.test/note/synthetic/'
+    with socket.socket() as proxy, sync_playwright() as playwright:
+        proxy.bind(('127.0.0.1', 0))
+        browser = launch_offline(playwright, offline_test_boundary,
+                                 Path('C:/Program Files/Google/Chrome/Application/chrome.exe'),
+                                 proxy.getsockname()[1])
+        try:
+            context = OfflineBrowser(browser).new_context()
+            context.route(url, lambda route: route.fulfill(content_type='text/html',
+                                                           body=receive_page(pickup, 'test')))
+            page = context.new_page()
+            page.goto(url)
+            assert page.evaluate('!isSecureContext && navigator.clipboard === undefined')
+            page.evaluate("document.body.append(document.createElement('textarea'))")
+            paste_target = page.locator('body > textarea')
+            for field, expected in (('copy', '合成标题\n\n正文\n#话题'), ('product', '001234')):
+                page.locator(f'[data-copy="{field}"]').click()
+                assert page.locator('#copyStatus').inner_text() == '已复制'
+                paste_target.fill('')
+                paste_target.press('Control+v')
+                assert paste_target.input_value() == expected
+
+            page.evaluate('document.execCommand = () => false')
+            page.locator('[data-copy="product"]').click()
+            assert page.locator('#copyStatus').inner_text() == '请长按选中文字并复制。'
+            assert page.locator('#product').evaluate('field => field.selectionEnd - field.selectionStart') == 6
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize('profile', ['universal', 'huawei'])
 def test_download_preserves_selected_live_container(confirmed, profile):
     distribution, context, account, source = confirmed
@@ -96,7 +132,7 @@ def test_download_preserves_selected_live_container(confirmed, profile):
         assert b'data-copy="product"' not in receive_page(replace(pickup, product_id=''), 'test')
         assert b'Content-Security-Policy' in headers
         assert request(origin, '/note/invalid/download/1')[0] == 404
-        assert request(origin, origin.prefix + '../cloudflared.yml')[0] == 404
+        assert request(origin, origin.prefix + '../config.ini')[0] == 404
         status, headers, received = request(origin, origin.prefix + 'download/1')
         assert status == 200 and b'filename="01_MP.jpg"' in headers
         assert b'no-store, no-transform' in headers
@@ -296,41 +332,125 @@ def test_dialog_selection_retry_and_close(confirmed, monkeypatch):
     assert link.pickup_requested and link.result() == QDialog.Accepted
     pickup = distribution.prepare_pickup(*context, account)
     window = MobilePickupDialog(None, distribution, pickup)
+    address = 'http://test-note.natappfree.cc'
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    window.port.setValue(port)
+    window.address.setText(address)
 
     def wait_for_qr():
         for _ in range(50):
             if window.copy.isEnabled():
                 break
             QTest.qWait(20)
-        assert window.url.startswith('https://test-note.trycloudflare.com/note/')
+        assert window.url.startswith(address + '/note/')
         assert not window.qr.pixmap().isNull()
 
     try:
         window.start()
         assert '离线模式' in window.status.text() and window.origin is None
-        command = "import time; print('https://test-note.trycloudflare.com |', flush=True); print('Registered tunnel connection', flush=True); time.sleep(20)"
-        monkeypatch.setattr('xhs_assistant.mobile_pickup_ui.tunnel_command',
-                            lambda *_: (sys.executable, ['-c', command]))
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES')
+        matches = False
+
+        def probe(query):
+            assert query.url().toString() == address + window.origin.probe_path
+            assert query.attribute(QNetworkRequest.RedirectPolicyAttribute) == QNetworkRequest.ManualRedirectPolicy
+            assert window.origin.port == port
+            status, _, body = request(window.origin, window.origin.probe_path)
+            reply = Mock()
+            reply.error.return_value = QNetworkReply.NoError
+            reply.attribute.return_value = status
+            reply.readAll.return_value = body if matches else b'wrong-origin'
+            reply.finished.connect.side_effect = lambda finish: QTimer.singleShot(0, finish)
+            return reply
+
+        monkeypatch.setattr(window.network, 'get', probe)
+        window.retry.click()
+        QTest.qWait(40)
+        assert window.origin is None and '公网地址未连到' in window.status.text()
+        assert not distribution.db.get(NATAPP_SETTINGS)
+        matches = True
         window.retry.click()
         wait_for_qr()
-        first_link, first_origin, first_process = window.url, window.origin, window.process
+        first_link, first_origin = window.url, window.origin
+        assert address in distribution.db.get(NATAPP_SETTINGS)
+        with pytest.raises(OSError):
+            PickupServer(pickup, lambda: True, port=port)
         assert window.retry.isEnabled() and window.confirm.isEnabled()
         assert not distribution.last_dispatch(*context)
         window.retry.click()
-        assert first_process.state() == type(first_process).NotRunning
         wait_for_qr()
         assert window.url != first_link and first_origin.stopped.is_set()
+        assert request(window.origin, first_origin.prefix)[0] == 404
         window.origin.deadline = 0
         window.tick()
         assert window.retry.isEnabled() and not window.url and window.origin is None
         window.retry.click()
         wait_for_qr()
+        origin = window.origin
+        with monkeypatch.context() as patch:
+            warning = Mock()
+            patch.setattr('xhs_assistant.mobile_pickup_ui.QMessageBox.warning', warning)
+            patch.setattr(distribution, 'confirm_pickup', Mock(side_effect=OSError('fixture save failure')))
+            window.confirm.click()
+            warning.assert_called_once()
+            assert window.origin is origin and window.confirm.isEnabled()
+            assert not distribution.last_dispatch(*context)
         window.confirm.click()
         assert window.delivery_confirmed and not window.confirm.isEnabled()
+        assert window.result() == QDialog.Accepted
+        assert window.origin is None and not window.url and origin.stopped.is_set()
         assert distribution.last_dispatch(*context)[account['id']][account['folder']]
-        process = window.process
-        origin = window.origin
     finally:
         window.reject()
     assert not Path(pickup.directory.name).exists()
-    assert origin.stopped.is_set() and process.state() == type(process).NotRunning
+    assert origin.stopped.is_set()
+
+
+def test_managed_natapp_uses_local_config_and_stops_only_its_process(confirmed, monkeypatch, tmp_path):
+    distribution, context, account, _ = confirmed
+    pickup = distribution.prepare_pickup(*context, account)
+    window = MobilePickupDialog(None, distribution, pickup)
+    client = tmp_path / 'natapp.exe'
+    client.touch()
+    config = tmp_path / 'config.ini'
+    config.write_text('[default]\nauthtoken=test-placeholder\n', encoding='ascii')
+    window.client.setText(str(client))
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        window.port.setValue(listener.getsockname()[1])
+
+    from xhs_assistant import mobile_pickup_ui
+    process = Mock()
+    process.state.return_value = mobile_pickup_ui.QProcess.Running
+    process.readAllStandardOutput.side_effect = [
+        b'older=http://older.natappfree.cc\ncurrent=http://new.natapp',
+        b'free.cc\n',
+    ]
+    process_factory = Mock(return_value=process)
+    process_factory.NotRunning = mobile_pickup_ui.QProcess.NotRunning
+    process_factory.MergedChannels = mobile_pickup_ui.QProcess.MergedChannels
+    monkeypatch.setattr(mobile_pickup_ui, 'QProcess', process_factory)
+    check = Mock()
+    monkeypatch.setattr(window, 'check_tunnel', check)
+    try:
+        window.start()
+        process_factory.assert_not_called()
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES')
+        window.start()
+        process.start.assert_called_once_with(str(client), [f'-config={config}', '-log=stdout', '-loglevel=INFO'])
+        window.read_tunnel_address(process)
+        window.read_tunnel_address(process)
+        window.tick()
+        check.assert_called_once_with('http://new.natappfree.cc', window.port.value())
+        origin = window.origin
+        window.show()
+        assert window.close()
+        assert window.result() == QDialog.Rejected
+        assert origin.stopped.is_set()
+        assert not window.delivery_confirmed and not distribution.last_dispatch(*context)
+    finally:
+        window.cleanup()
+    process.kill.assert_called_once()
+    assert not Path(pickup.directory.name).exists()

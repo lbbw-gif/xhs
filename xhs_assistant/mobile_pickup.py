@@ -1,45 +1,16 @@
-"""Serve one confirmed note through an explicitly started temporary tunnel."""
+"""Serve one confirmed note through a loopback-only HTTP server."""
 
-from hashlib import sha256
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from secrets import token_urlsafe
+import socket
 from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import quote
-import os
-import re
-import sys
 
 
 PICKUP_SECONDS = 60 * 60
-TUNNEL_ADDRESS = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com(?=\s|$)')
-CLOUDFLARED_SHA256 = '341deda3db5ec498a0482254d6c38c0b7cf01a30c37bb5dd95d2216d08955e35'
-
-
-def tunnel_program():
-    if getattr(sys, 'frozen', False):
-        return Path(sys._MEIPASS) / 'cloudflare' / 'cloudflared.exe'
-    return Path(__file__).resolve().parent.parent / 'build/qr-receive-cloudflare/cloudflared.exe'
-
-
-def tunnel_command(directory, port):
-    if os.environ.get('XHS_OFFLINE_SERVICES') == '1':
-        raise ValueError('离线模式不能启动公网隧道。')
-    program = tunnel_program()
-    if not program.is_file():
-        raise ValueError('程序目录缺少 Cloudflare 隧道组件，请使用完整的程序目录。')
-    config = directory / 'cloudflared.yml'
-    config.write_text('loglevel: info\n', encoding='utf-8')
-    return str(program), ['tunnel', '--config', str(config), '--no-autoupdate',
-                          '--url', f'http://127.0.0.1:{port}']
-
-
-def verify_tunnel_program():
-    with tunnel_program().open('rb') as source:
-        from hashlib import file_digest
-        return file_digest(source, sha256).hexdigest() == CLOUDFLARED_SHA256
+NATAPP_PICKUP_PORT = 18765
 
 
 def receive_page(pickup, nonce):
@@ -101,27 +72,51 @@ for (const button of document.querySelectorAll('[data-copy]')) {{
   button.addEventListener('click', async () => {{
     const field = document.getElementById(button.dataset.copy);
     const status = document.querySelector('#copyStatus');
-    try {{
-      await navigator.clipboard.writeText(field.value);
-      status.textContent = '已复制';
-    }} catch {{
-      field.focus();
-      field.select();
-      status.textContent = '请长按选中文字并复制。';
+    if (navigator.clipboard?.writeText) {{
+      try {{
+        await navigator.clipboard.writeText(field.value);
+        status.textContent = '已复制';
+        return;
+      }} catch {{
+        // Try selection-based copy if clipboard access was denied.
+      }}
     }}
+    // NATAPP's free HTTP address does not expose the Clipboard API.
+    field.focus();
+    field.select();
+    field.setSelectionRange(0, field.value.length);
+    let copied = false;
+    try {{
+      copied = document.execCommand('copy');
+    }} catch {{
+      // Leave the text selected for manual copy.
+    }}
+    if (copied) button.focus();
+    status.textContent = copied ? '已复制' : '请长按选中文字并复制。';
   }});
 }}
 </script></body></html>'''.encode('utf-8')
 
 
+class _PickupHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            # Windows SO_REUSEADDR can let two programs bind the same listening port.
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 class PickupServer:
-    def __init__(self, pickup, is_current, *, clock=monotonic, lifetime=PICKUP_SECONDS):
+    def __init__(self, pickup, is_current, *, clock=monotonic, lifetime=PICKUP_SECONDS, port=0):
         self.clock = clock
         self.deadline = clock() + lifetime
         self.reason = ''
         self.stopped = Event()
         self.lock = Lock()
         self.prefix = '/note/' + token_urlsafe(24) + '/'
+        self.probe_path = '/probe/' + token_urlsafe(24)
+        self.probe_value = token_urlsafe(24).encode('ascii')
         nonce = token_urlsafe(18)
         page = receive_page(pickup, nonce)
         routes = {}
@@ -140,6 +135,20 @@ class PickupServer:
                 handler.respond(True)
 
             def respond(handler, send_body):
+                if handler.path == self.probe_path:
+                    if not self.remaining() or self.stopped.is_set():
+                        handler.send_error(410)
+                        return
+                    handler.send_response(200)
+                    handler.send_header('Cache-Control', 'no-store, no-transform')
+                    handler.send_header('Content-Length', str(len(self.probe_value)))
+                    handler.end_headers()
+                    if send_body:
+                        try:
+                            handler.wfile.write(self.probe_value)
+                        except OSError:
+                            pass
+                    return
                 entry = routes.get(handler.path)
                 if entry is None and handler.path != self.prefix:
                     handler.send_error(404)
@@ -181,7 +190,7 @@ class PickupServer:
                 except OSError:
                     pass  # The phone may cancel or retry a download.
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = _PickupHTTPServer(('127.0.0.1', port), Handler)
         Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True).start()
 
     @property

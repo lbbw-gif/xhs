@@ -9,6 +9,7 @@ from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
 from xhs_assistant.production import Production
 from xhs_assistant.publication_plan import PublicationPlan
+from xhs_assistant.qianfan import Qianfan
 from xhs_assistant.library import Library, now
 
 
@@ -40,9 +41,15 @@ def test_switch_keeps_page_enabled_and_discards_outgoing_detail(tmp_path, monkey
 def test_filters_and_persistent_queue_do_not_fabricate_publication(tmp_path,monkeypatch):
     window=MainWindow(Runtime(tmp_path/'data'));host=window.library;ui=host.production
     try:
-        track,_,product,_=seed(host,tmp_path)
+        external_id = 'a' * 24
+        track,_,product,_=seed(host,tmp_path,external_id=external_id)
         keys=ui.service.create_plan(ui.service.preview(track,product,'boost',None,3));ui.reload();settle(host)
-        ui.service.save_baseline(track,product,20,'2026-09-23')
+        target = '2026-11-13'
+        historical_note = dict(id='b' * 24, account_id='123', account_name='测试账号',
+                               title='历史笔记', published_at=f'{target}T12:00:00+08:00',
+                               products=[external_id])
+        assert Qianfan(host.service).ingest(target,target,[historical_note],verified=True)==1
+        assert ui.service.statistics(track,product)['collected']==1
         assert all(r['publication_status']=='未发布' for r in ui.service.list_drafts(track))
         host.service.db.submit(lambda c:c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',(uuid4().hex,keys[0],'succeeded','synthetic receipt',now()))).result()
         ui.reload();settle(host);assert ui.tasks.count()==2

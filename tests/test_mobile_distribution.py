@@ -148,7 +148,9 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     assert not list(roots[2].iterdir())
 
 
-def test_task_list_moves_after_mobile_dispatch_and_recovers_after_restart(scene, monkeypatch):
+@pytest.mark.parametrize(('has_remaining', 'scan'), [(False, False), (True, False), (True, True)])
+def test_task_list_updates_after_mobile_dispatch_and_recovers_after_restart(scene, monkeypatch, has_remaining, scan):
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QDialog
     from uuid import uuid4
     from test_production_ui import settle
@@ -157,15 +159,35 @@ def test_task_list_moves_after_mobile_dispatch_and_recovers_after_restart(scene,
     from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
     from xhs_assistant.storage import Runtime
 
-    runtime, library, _, processing, track, key, settings = scene
+    runtime, library, production, processing, track, key, settings = scene
     processing.run(submit(scene), settings, runner=success_runner)
     live_ready(library, track, key)
     review = Review(library)
     snapshot = review.preview(track, key)['snapshot']
     review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'], live_motion='缓慢放大')
+    if has_remaining:
+        product = snapshot['product']['id']
+        pending, = production.create_plan(production.preview(track, product, 'boost', None, 1))
+        processing.run(submit((runtime, library, production, processing, track, pending, settings)),
+                       settings, runner=success_runner)
+        live_ready(library, track, pending)
+        draft = review.preview(track, pending)['snapshot']
+        review.finish(track, pending, draft['image_revision'], draft['copy_revision'], live_motion='缓慢放大')
     phone = MobileDistribution(library).save_account('测试手机')
-    monkeypatch.setattr(MobileDistributionDialog, 'exec', lambda self: QDialog.Accepted)
+    def select_phone(dialog):
+        dialog.pickup_requested = scan
+        return QDialog.Accepted
+    monkeypatch.setattr(MobileDistributionDialog, 'exec', select_phone)
     monkeypatch.setattr(MobileDistributionDialog, 'selected', lambda self: [phone])
+    if scan:
+        from xhs_assistant.mobile_pickup_ui import MobilePickupDialog
+
+        def confirm_scan(dialog):
+            dialog.confirm.setEnabled(True)
+            dialog.confirm.click()
+            return dialog.result()
+        monkeypatch.setattr(MobilePickupDialog, 'start', lambda self: None)
+        monkeypatch.setattr(MobilePickupDialog, 'exec', confirm_scan)
 
     window = MainWindow(runtime)
     host = window.library
@@ -175,21 +197,30 @@ def test_task_list_moves_after_mobile_dispatch_and_recovers_after_restart(scene,
         assert host.navigate('任务编排')
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('待发布'))
         settle(host)
-        assert ui.tasks.count() == 1 and ui.copy.key == key
+        count = 2 if has_remaining else 1
+        assert ui.tasks.count() == count
+        ui.tasks.setCurrentRow(next(i for i in range(count) if ui.tasks.item(i).data(Qt.UserRole)['id'] == key))
+        settle(host)
+        assert ui.copy.key == key
         ui.content_flow.switch(3)
         assert ui.content_flow.state['mobile_confirmed']
-        with monkeypatch.context() as patch:
-            def fail_write(*args):
-                raise OSError('模拟写入失败')
-            patch.setattr(MobileDistribution, '_write_note', staticmethod(fail_write))
-            ui.content_flow.distribute_mobile()
-            settle(host)
-            assert ui.task_filter.currentText() == '待分发' and ui.tasks.count() == 1
+        if not scan:
+            with monkeypatch.context() as patch:
+                def fail_write(*args):
+                    raise OSError('模拟写入失败')
+                patch.setattr(MobileDistribution, '_write_note', staticmethod(fail_write))
+                ui.content_flow.distribute_mobile()
+                settle(host)
+                assert ui.task_filter.currentText() == '待分发' and ui.tasks.count() == count
         ui.content_flow.distribute_mobile()
         settle(host)
-        assert ui.task_filter.currentText() == '已分发' and ui.copy.key == key
+        assert ui.tasks.count() == 1
+        if has_remaining:
+            assert ui.task_filter.currentText() == '待分发' and ui.copy.key == pending
+        else:
+            assert ui.task_filter.currentText() == '已分发' and ui.copy.key == key
         assert '已分发 1' in ui.summary.text()
-        assert list(Path(phone['folder']).iterdir())
+        assert bool(list(Path(phone['folder']).iterdir())) == (not scan)
     finally:
         window.close()
         host.close_service()

@@ -23,13 +23,13 @@ def settle(w):
     APP.processEvents(); assert w.future is None
 
 
-def seed(w, tmp_path):
+def seed(w, tmp_path, *, external_id='00001'):
     settle(w)
     track = w.service.save_track('耳饰'); other = w.service.save_track('项链')
     photos = []
     for i, color in enumerate(['red', 'blue', 'green']):
         photo = tmp_path/f'图{i}.png'; Image.new('RGB', (70, 80), color).save(photo); photos.append(str(photo))
-    product = w.service.save_product(track, '00001', name='测试商品', images=[ImageInput(photos[0])])
+    product = w.service.save_product(track, external_id, name='测试商品', images=[ImageInput(photos[0])])
     w.service.import_items(track, [Candidate('note', 'n1', '参考笔记', '原文', images=[ImageInput(p) for p in photos[:2]], source_key='n1', fingerprint='v1')])
     w.refresh_all(track); settle(w)
     return track, other, product, photos

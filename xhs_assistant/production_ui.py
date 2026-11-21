@@ -426,20 +426,27 @@ class ProductionWidget(QWidget):
         mode = self.task_filter.currentData()
         return (mode == 'all' or record.get('task_category') == mode) and (not self.queue_only.isChecked() or record.get('in_queue'))
 
+    def visible_task_records(self):
+        product = self.products.currentData()
+        text = self.search.text().strip().casefold()
+        return [r for r in self.records if r['product_id'] == product and self.matches_task_filter(r)
+                and (not text or text in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold())]
+
     def sync_task_categories(self):
-        # Follow a changed current note without reloading its editor or candidates.
+        # Follow a changed note unless there are still visible notes to distribute.
         if (self.task_filter.currentData() != self.active_filter or self.products.currentData() != self.active_product
                 or self.queue_only.isChecked() != self.active_queue_only): return
         current = next((r for r in self.records if r['id'] == self.copy.key), None)
         old = self.tasks.currentItem()
         old_record = old.data(Qt.UserRole) if old else None
-        if current and old_record and self.task_filter.currentData() != 'all' and current['task_category'] != self.task_filter.currentData():
+        wanted = self.visible_task_records()
+        mode = self.task_filter.currentData()
+        if (current and old_record and mode != 'all' and current['task_category'] != mode
+                and not (mode == '待发布' and current['task_category'] == '已分发' and wanted)):
             with QSignalBlocker(self.task_filter):
                 self.task_filter.setCurrentIndex(self.task_filter.findData(current['task_category']))
             self.active_filter = current['task_category']
-        text = self.search.text().strip().casefold()
-        wanted = [r for r in self.records if r['product_id'] == self.products.currentData() and self.matches_task_filter(r)
-                  and (not text or text in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold())]
+            wanted = self.visible_task_records()
         if [r['id'] for r in wanted] == [self.tasks.item(i).data(Qt.UserRole)['id'] for i in range(self.tasks.count())]: return
         checked = {r['id'] for r in self.checked_tasks()}
         with QSignalBlocker(self.tasks):
@@ -565,11 +572,7 @@ class ProductionWidget(QWidget):
         self.active_queue_only = self.queue_only.isChecked()
         with QSignalBlocker(self.tasks):
             self.tasks.clear()
-            key = self.products.currentData(); text = self.search.text().strip().casefold()
-            for r in self.records:
-                mode = self.task_filter.currentData()
-                if not self.matches_task_filter(r): continue
-                if r['product_id'] != key or (text and text not in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold()): continue
+            for r in self.visible_task_records():
                 self.tasks.add_record(r)
         self.processing.update_checked()
         self.processing.update_progress()

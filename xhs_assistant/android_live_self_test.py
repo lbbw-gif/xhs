@@ -144,11 +144,9 @@ def run(library):
 
 
 def check_pickup(distribution, context, account, source):
-    from .mobile_pickup import PickupServer, verify_tunnel_program
+    from .mobile_pickup import PickupServer
     from .mobile_pickup_ui import pickup_qr
 
-    if not verify_tunnel_program():
-        raise ValueError('扫码隧道组件 SHA-256 校验失败。')
     pickup = distribution.prepare_pickup(*context, account)
     origin = None
     try:
@@ -156,6 +154,9 @@ def check_pickup(distribution, context, account, source):
         url = f'http://127.0.0.1:{origin.port}{origin.prefix}'
         qr = pickup_qr(url)
         opener = build_opener(ProxyHandler({}))
+        with opener.open(f'http://127.0.0.1:{origin.port}{origin.probe_path}', timeout=4) as probe:
+            if probe.read() != origin.probe_value:
+                raise ValueError('扫码领取的隧道探测响应不一致。')
         with opener.open(url, timeout=4) as page:
             if qr.isNull() or '一键下载全部' not in page.read().decode('utf-8'):
                 raise ValueError('扫码领取页或二维码生成失败。')
@@ -163,7 +164,7 @@ def check_pickup(distribution, context, account, source):
             with opener.open(url + f'download/{index}', timeout=4) as response:
                 if response.read() != path.read_bytes():
                     raise ValueError('扫码领取的文件字节不一致。')
-        return {'images': len(source), 'component_verified': True, 'qr_generated': True}
+        return {'images': len(source), 'tunnel_probe_verified': True, 'qr_generated': True}
     finally:
         if origin is not None:
             origin.close()
