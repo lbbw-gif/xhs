@@ -173,7 +173,13 @@ class ReviewPreview(QWidget):
             ids.insert(target, ids.pop(index)); method, args = 'reorder', (ids,)
         def done():
             self.flow.refresh()
-            self.flow.message.setText('图片已保存，请重新确认成稿。删除的图片可在“图片制作 → 图片管理 → 恢复移除图片”恢复。')
+            if action == 'delete':
+                message = '图片已移除。可在“图文制作 → 图片管理 → 恢复移除图片”找回。'
+            elif self.flow.index == 3:
+                message = '新顺序已保存，请核对封面和图片顺序，然后确认成稿。'
+            else:
+                message = '新顺序已保存。点击「一键生成安卓 Live」可优先复用已有实况文件。'
+            self.flow.message.setText(message)
         def failed(exc):
             self.select_image(self.gallery.currentRow())
             self.flow.message.setText('图片保存失败：'+str(exc))

@@ -58,12 +58,12 @@ def status(c, key):
     images_ok = False
     if audit and audit[0]['image_snapshot']:
         saved = json.loads(audit[0]['image_snapshot'])
-        expected = saved['images']
+        expected = {image['id']: image for image in saved['images']}
         images_ok = bool(current and saved['product'] == product(c, key) and len(current) == len(expected))
-        for before, after in zip(expected, current):
-            if any(before[field] != after[field] for field in ('id', 'position', 'source_asset_id')):
-                images_ok = False
-            if not before['adopted_version_id'] or not derived(c, after['id'], after['adopted_version_id'], before['adopted_version_id']):
+        for after in current:
+            before = expected.get(after['id'])
+            if (not before or before['source_asset_id'] != after['source_asset_id']
+                    or not derived(c, after['id'], after['adopted_version_id'], before['adopted_version_id'])):
                 images_ok = False
     # Pending redo is an explicit withdrawal of image approval.
     pending = c.execute('''SELECT 1 FROM codex_image_choices ch JOIN codex_batches b ON b.id=ch.batch_id

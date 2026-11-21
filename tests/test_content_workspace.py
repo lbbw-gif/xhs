@@ -214,6 +214,17 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert ui.task_filter.currentData()=='待发布' and ui.copy.key==keys[0]
         assert flow.state['mobile_confirmed'] and not flow.state['queued']
         assert flow.mobile_dispatch.isVisible() and flow.web_queue.isVisible()
+        from image_menu_helpers import menu_action
+        old_order = [s['id'] for s in ui.active_slots()]
+        menu_action(preview.image_menu, 'cover', 1).trigger()
+        settle(h)
+        assert flow.index == 3 and ui.copy.key == keys[0]
+        assert [s['id'] for s in ui.active_slots()] == [old_order[1], old_order[0], *old_order[2:]]
+        assert all(flow.state[k] for k in ('copy', 'images', 'clean'))
+        assert not flow.state['mobile_confirmed'] and not flow.state['review']
+        assert flow.primary.text() == '确认成稿' and flow.primary.isEnabled()
+        flow.primary.click();settle(h)
+        assert flow.state['mobile_confirmed'] and len(exports) == 2
         from xhs_assistant.mobile_distribution import MobileDistribution
         from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
         account_folder = tmp_path/'手机测试'
@@ -233,6 +244,13 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
             assert w.grab().save(str(tmp_path/'mobile-distribution.png'))
             return QDialog.Accepted
         monkeypatch.setattr(MobileDistributionDialog, 'exec', select_account)
+        for stage in (0, 2, LIVE_STAGE, 3):
+            flow.switch(stage)
+            assert flow.mobile_dispatch.isVisible() and flow.mobile_dispatch.isEnabled()
+            assert flow.primary.isHidden()
+        assert flow.footer.layout().indexOf(flow.mobile_dispatch) > flow.footer.layout().indexOf(flow.web_queue)
+        flow.switch(0)
+        assert flow.index == 0 and '可以分发到手机' in flow.message.text()
         flow.mobile_dispatch.click();settle(h)
         sent, = account_folder.iterdir()
         assert (sent/'发布文案.txt').is_file()
@@ -241,6 +259,7 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert '上次分发：暂无记录' in dialog.accounts.item(1).text()
         dialog.close()
         assert not flow.state['queued']
+        flow.switch(3)
         flow.web_queue.click();settle(h)
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
         ui.tasks.setCurrentRow(next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id']==keys[0]));settle(h)
@@ -250,6 +269,7 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         flow.switch(0);APP.processEvents();w.grab().save(str(tmp_path/'copy.png'))
         ui.copy.editors['title'].setPlainText('再次修改');APP.processEvents()
         assert not flow.state['copy'] and not flow.state['review']
+        assert flow.mobile_dispatch.isHidden()
         def choose_history(dialog):
             from PySide6.QtWidgets import QPushButton
             next(b for b in dialog.findChildren(QPushButton) if b.text()=='恢复此版本').click()
@@ -262,7 +282,7 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert not flow.state['images'] and not flow.state['clean']
         flow.switch(3);APP.processEvents()
         assert flow.index!=3 and ui.workspaces.currentIndex()==flow.index
-        assert '才能进入下一步' in flow.message.text()
+        assert any(hint in flow.message.text() for hint in ('才能进入下一步', '两项完成后才能继续'))
         assert not preview.isVisible()
         ui.check_tasks(True);APP.processEvents()
         assert ui.workspaces.currentIndex()==flow.index and flow.primary.isVisible()

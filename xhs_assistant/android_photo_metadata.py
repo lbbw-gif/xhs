@@ -69,7 +69,8 @@ def _read(exiftool, directory, filename, tags):
     return {key: value for key, value in values.items() if key != "SourceFile"}
 
 
-def prepare_metadata(exiftool, source, cover, *, preserve, artist="", copyright_text="", presets=()):
+def prepare_metadata(exiftool, source, cover, *, preserve, artist="", copyright_text="", presets=(),
+                     stamp_modified=True):
     """Update only the still cover and verify the selected tags by reading it back."""
     directory = cover.parent
     requested = [*(f"-EXIF:{tag}" for tag in PHOTO_TAGS), *(f"-XMP:{tag}" for tag in XMP_TAGS)]
@@ -93,12 +94,13 @@ def prepare_metadata(exiftool, source, cover, *, preserve, artist="", copyright_
         changes.extend(f"-EXIF:{name}={value}" for name, value in selected.items())
         requested.extend(f"-EXIF:{name}" for name in selected if name not in PHOTO_TAGS)
         expected.update(selected)
-        now = datetime.now().astimezone()
-        offset = now.strftime("%z")
-        modified = now.strftime("%Y:%m:%d %H:%M:%S") + offset[:3] + ":" + offset[3:]
-        changes.append(f"-XMP-xmp:ModifyDate={modified}")
-        requested.append("-XMP-xmp:ModifyDate")
-        expected["ModifyDate"] = modified
+        if stamp_modified:
+            now = datetime.now().astimezone()
+            offset = now.strftime("%z")
+            modified = now.strftime("%Y:%m:%d %H:%M:%S") + offset[:3] + ":" + offset[3:]
+            changes.append(f"-XMP-xmp:ModifyDate={modified}")
+            requested.append("-XMP-xmp:ModifyDate")
+            expected["ModifyDate"] = modified
     if len(changes) > 1:
         _invoke(exiftool, directory, *changes, cover.name)
     after = _read(exiftool, directory, cover.name, requested)

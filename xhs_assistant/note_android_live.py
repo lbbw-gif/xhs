@@ -4,7 +4,7 @@ from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
-from shutil import rmtree
+from shutil import copyfile, rmtree
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
@@ -21,6 +21,11 @@ PHOTO_TAGS = tuple(f"-EXIF:{tag}" for tag in (*PRESET_TAGS, "ImageUniqueID")) + 
 _generation = Lock()
 LIVE_PROFILES = ("universal", "huawei")
 HARDWARE_TAGS = PRESET_TAGS[:6]
+HUAWEI_PRESETS = "honor_rea_an00_camera_presets.json"
+
+
+def image_signature(snapshot):
+    return [[row["id"], row["adopted_version_id"], row["sha256"]] for row in snapshot]
 
 
 def assigned_profile(key):
@@ -71,6 +76,19 @@ class NoteAndroidLive:
         except (OSError, ValueError):
             return {}
 
+    def saved_motion(self, versions):
+        signature = self.saved_batch().get("signature")
+        if not isinstance(signature, dict) or signature.get("motion") not in MOTIONS:
+            return None
+        images = signature.get("images")
+        if (not versions or not isinstance(images, list) or len(images) != len(versions)
+                or any(not isinstance(row, list) or len(row) != 3 for row in images)):
+            return None
+        saved_versions = [row[1] for row in images]
+        if all(version and version in saved_versions for version in versions):
+            return signature["motion"]
+        return None
+
     def current_files(self, versions, motion=None, *, verify=False):
         saved = self.saved_batch()
         signature = saved.get("signature")
@@ -109,11 +127,22 @@ class NoteAndroidLive:
             return False
 
     def _restore_interrupted_swap(self):
-        if self.backup.exists():
-            if self.output.exists():
-                rmtree(self.backup)
-            else:
-                self.backup.rename(self.output)
+        if not self.backup.exists():
+            return
+        if not self.output.exists():
+            self.backup.rename(self.output)
+            return
+        saved = self.saved_batch()
+        hashes = saved.get("files")
+        signature = saved.get("signature")
+        # The receipt is replaced last. If it still describes the previous
+        # batch, restore that batch before trying the committed order again.
+        if (isinstance(hashes, dict) and self._reusable(saved, signature, hashes, self.backup)
+                and not self._reusable(saved, signature, hashes, self.output)):
+            rmtree(self.output)
+            self.backup.rename(self.output)
+        else:
+            rmtree(self.backup)
 
     def _publish(self, staged, receipt):
         self.output.parent.mkdir(exist_ok=True)
@@ -133,6 +162,38 @@ class NoteAndroidLive:
         if self.backup.exists():
             rmtree(self.backup, ignore_errors=True)
 
+    def reorder_cached(self, snapshot, *, motion=None):
+        """Renumber verified Live files by image identity. The caller holds the library lock."""
+        self._restore_interrupted_swap()
+        saved = self.saved_batch()
+        signature = saved.get("signature")
+        if (not isinstance(signature, dict) or signature.get("format") != 1
+                or batch_profile(saved) not in (None, *LIVE_PROFILES)
+                or signature.get("motion") not in MOTIONS
+                or (motion is not None and signature["motion"] != motion)):
+            return False
+        previous = signature.get("images")
+        ordered = image_signature(snapshot)
+        if (not isinstance(previous, list) or previous == ordered or len(previous) != len(ordered)
+                or any(image not in previous for image in ordered)):
+            return False
+        names = [f"{i:02d}_MP.jpg" for i in range(1, len(ordered) + 1)]
+        output = self.existing_output()
+        if not self._reusable(saved, signature, names, output):
+            return False
+        with TemporaryDirectory(prefix="reorder-", dir=self.work) as temp:
+            staged = Path(temp) / "output"
+            staged.mkdir()
+            hashes = {}
+            for image, name in zip(ordered, names):
+                prior_name = names[previous.index(image)]
+                copyfile(output / prior_name, staged / name)
+                hashes[name] = saved["files"][prior_name]
+                if sha(staged / name) != hashes[name]:
+                    raise ValueError("安卓 Live 文件发生变化，无法复用，请重新核对。")
+            self._publish(staged, dict(signature={**signature, "images": ordered}, files=hashes))
+        return True
+
     def generate(self, track, motion, progress):
         if motion not in MOTIONS:
             raise ValueError("请选择镜头动效。")
@@ -146,18 +207,19 @@ class NoteAndroidLive:
     def _generate(self, track, motion, progress):
         with self.library.lock:
             snapshot = self.library.db.submit(lambda c: self._snapshot(c, track)).result()
+            if self.reorder_cached(snapshot, motion=motion):
+                return self.output, True, len(snapshot)
         self.work.mkdir(parents=True, exist_ok=True)
-        self._restore_interrupted_swap()
         ffmpeg, exiftool, presets_path = tool_paths()
         profile = assigned_profile(self.key)
         if profile == "huawei":
-            presets_path = presets_path.with_name("honor_rea_an00_camera_presets.json")
+            presets_path = presets_path.with_name(HUAWEI_PRESETS)
         if not presets_path.is_file():
             raise ValueError("拍摄预设缺失，请检查程序目录。")
         names = [f"{i:02d}_MP.jpg" for i in range(1, len(snapshot) + 1)]
         signature = dict(
             format=1, profile=profile, motion=motion, presets=sha(presets_path),
-            images=[[row["id"], row["adopted_version_id"], row["sha256"]] for row in snapshot],
+            images=image_signature(snapshot),
         )
         previous_output = self.existing_output()
         reused = self._reusable(self.saved_batch(), signature, names, previous_output)

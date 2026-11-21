@@ -8,6 +8,7 @@ from PySide6.QtTest import QTest
 from test_production_ui import APP, settle
 from test_six_feedback_ui import workspace
 from content_fixtures import live_ready, reviewed
+from xhs_assistant.note_android_live import NoteAndroidLive
 
 
 @pytest.fixture
@@ -28,12 +29,6 @@ def preview_workspace(workspace, monkeypatch):
     ui.content_flow.switch(3); APP.processEvents()
     assert ui.content_flow.index == 3
     return workspace
-
-
-def reenter(ui,track,key):
-    reviewed(ui.host.service,track,key,materialize=False)
-    live_ready(ui.host.service, track, key)
-    ui.content_flow.switch(3);APP.processEvents()
 
 
 @pytest.mark.parametrize('offset', [QPoint(110, 0), QPoint(0, 28)])
@@ -62,11 +57,16 @@ def test_preview_drag_cannot_scatter_thumbnails(preview_workspace, offset):
 
 def test_preview_buttons_save_order_and_keep_selected_image(preview_workspace, tmp_path):
     window, host, ui, track, keys, _ = preview_workspace
-    preview = ui.content_flow.review_preview
+    flow = ui.content_flow
+    preview = flow.review_preview
+    live = NoteAndroidLive(host.service, keys[0])
+    before = live.saved_batch()['files']
     original = [s['id'] for s in preview.slots]
     preview.gallery.setCurrentRow(1)
     menu_action(preview.image_menu,'cover').trigger(); settle(host)
-    reenter(ui,track,keys[0])
+    assert flow.index == 3 and flow.state['copy'] and flow.state['images']
+    assert live.saved_batch()['files'] == {'01_MP.jpg': before['02_MP.jpg'], '02_MP.jpg': before['01_MP.jpg']}
+    assert flow.current_live_files(verify=True)
     expected = [original[1], original[0]]
     assert [s['id'] for s in preview.slots] == expected
     assert preview.gallery.currentRow() == 0
@@ -78,7 +78,7 @@ def test_preview_buttons_save_order_and_keep_selected_image(preview_workspace, t
     assert [s['id'] for s in preview.slots] == expected
     preview.gallery.setCurrentRow(0)
     menu_action(preview.image_menu,'next').trigger(); settle(host)
-    reenter(ui,track,keys[0])
+    assert flow.index == 3 and live.saved_batch()['files'] == before
     assert [s['id'] for s in preview.slots] == original
     assert preview.gallery.currentRow() == 1
     for width in (1180, 1920):

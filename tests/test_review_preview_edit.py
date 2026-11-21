@@ -59,22 +59,23 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '成稿已确认'
         preview.gallery.setCurrentRow(1)
         menu_action(preview.image_menu,'cover').trigger(); settle(h)
-        assert flow.index==0 and not flow.state['images']
-        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
+        assert flow.index == 3 and all(flow.state[k] for k in ('copy', 'images', 'clean'))
+        assert flow.current_live_files(verify=True)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1], (flow.message.text(),preview.gallery.currentRow(),menu_action(preview.image_menu,'cover').isEnabled(),ui.copy.fill_locked,ui.processing.running)
         assert preview.gallery.currentRow() == 0 and not flow.state['review']
         assert ui.task_filter.currentData() == '制作中' and ui.copy.key == key
-        assert next(r for r in ui.records if r['id'] == key)['pending_step'] in ('待审核图片','待核对成稿')
+        assert next(r for r in ui.records if r['id'] == key)['pending_step'] == '待核对成稿'
         assert not menu_action(preview.image_menu,'previous').isEnabled()
         menu_action(preview.image_menu,'next').trigger(); settle(h)
-        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
+        assert flow.index == 3 and flow.current_live_files(verify=True)
         assert [s['id'] for s in ui.active_slots()] == ids
         assert preview.gallery.currentRow() == 1
         menu_action(preview.image_menu,'previous').trigger(); settle(h)
-        reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
+        assert flow.index == 3 and flow.current_live_files(verify=True)
         assert [s['id'] for s in ui.active_slots()] == ids[::-1]
         paths = [Path(s['path']) for s in ui.active_slots()]
         menu_action(preview.image_menu,'delete').trigger(); settle(h)
+        assert flow.index == 0 and not flow.state['images']
         reviewed(h.service,track,key,materialize=False);live_ready(h.service,track,key);flow.switch(3)
         assert len(ui.active_slots()) == 1 and all(p.is_file() for p in paths)
         assert not next(s for s in ui.detail['slots'] if s['id'] == ids[1])['active']

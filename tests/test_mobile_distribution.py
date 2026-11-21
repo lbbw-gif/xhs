@@ -230,7 +230,9 @@ def test_reuses_legacy_live_files_without_writing_to_legacy_directory(scene):
 def test_huawei_distribution_repacks_once_and_preserves_motion(scene, monkeypatch):
     from test_production_ui import APP
     from PySide6.QtWidgets import QInputDialog, QPushButton
-    from xhs_assistant.android_motion import split_motion_photo, without_motion_index
+    from xhs_assistant.android_motion import split_motion_photo
+    from xhs_assistant.android_photo_metadata import PRESET_TAGS, _read, load_camera_presets
+    from xhs_assistant.note_android_live import HUAWEI_PRESETS, tool_paths
     from xhs_assistant.mobile_distribution_ui import MobileAccountsWidget
 
     _, library, _, processing, track, key, settings = scene
@@ -260,8 +262,14 @@ def test_huawei_distribution_repacks_once_and_preserves_motion(scene, monkeypatc
     assert result['state'] == 'written' and result['path'] != universal['path']
     path = Path(result['path'])
     sent = (path / '01_MP.jpg').read_bytes()
-    cover, video = split_motion_photo(original)
-    assert sent[:-60] == without_motion_index(cover) + video
+    _, video = split_motion_photo(original)
+    assert split_motion_photo(sent)[1] == video
+    _, exiftool, presets_path = tool_paths()
+    actual = _read(exiftool, path.parent, str(path / '01_MP.jpg'), [f'-EXIF:{tag}' for tag in PRESET_TAGS])
+    presets = load_camera_presets(presets_path.with_name(HUAWEI_PRESETS))
+    assert len(presets) == 20
+    assert any(actual == {**preset, **{tag: pytest.approx(preset[tag], rel=1e-4) for tag in PRESET_TAGS[2:]}}
+               for preset in presets)
     assert b'GCamera:MotionPhoto=' not in sent
     assert sent[-20:].strip() == f'LIVE_{len(video) + 20}'.encode()
     assert (output / '01_MP.jpg').read_bytes() == original
@@ -323,7 +331,13 @@ def test_huawei_base_can_be_distributed_to_any_phone_after_account_selection(sce
     universal = (Path(converted['path'])/'01_MP.jpg').read_bytes()
     assert split_motion_photo(universal)[1] == split_motion_photo(original)[1]
     assert b'GCamera:MotionPhoto=' in universal
-    assert (Path(direct['path'])/'01_MP.jpg').read_bytes() == original == (output/'01_MP.jpg').read_bytes()
+    from io import BytesIO
+    from PIL import Image
+    huawei_cover, huawei_video = split_motion_photo((Path(direct['path'])/'01_MP.jpg').read_bytes())
+    assert huawei_video == split_motion_photo(original)[1]
+    with Image.open(BytesIO(huawei_cover)) as picture:
+        assert picture.getexif()[272] == 'REA-AN00'
+    assert original == (output/'01_MP.jpg').read_bytes()
     assert service.distribute(*context, [xiaomi])[0]['state'] == 'existing'
 
 

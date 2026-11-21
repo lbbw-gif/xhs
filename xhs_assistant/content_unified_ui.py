@@ -405,7 +405,7 @@ class UnifiedPanel(QWidget):
             QMessageBox.warning(self,'未删除',str(exc))
             return
         copy.switch_task()
-        self.ui.host.reload_edited_note(source['note_id'])
+        self.ui.host.reload_edited_note(source['note_id'],select=False)
         self.ui.update_task_title(key,copy.current['title'])
         self.flow.refresh()
         copy.save_status.setText(f'已从资料库删除来源{label}（{count} 个版本），当前{label}已清空')
@@ -909,9 +909,9 @@ class ContentWorkspace(LegacyFlow):
         ui.workspaces.insertWidget(0,self.panel)
         self.buttons[1].hide();self.history_button.hide();self.copy_preview.hide()
         self.setup_live_stage()
+        self.web_queue = action('加入网页版发布清单', self.add_current_to_web, self.footer.layout())
         self.mobile_dispatch = action('分发到手机', self.distribute_mobile, self.footer.layout())
         self.mobile_dispatch.setObjectName('flowPrimary')
-        self.web_queue = action('加入网页版发布清单', self.add_current_to_web, self.footer.layout())
         ui.layout().setSpacing(6);ui.layout().setContentsMargins(8,8,8,8)
         ui.products.setFixedHeight(48)
         self.steps.layout().setContentsMargins(12,6,12,6)
@@ -988,10 +988,9 @@ class ContentWorkspace(LegacyFlow):
             self.live_note = service.output
             # Keep a finished batch playable even when the default for new batches changes.
             files = service.current_files(versions, verify=verify)
-            signature = service.saved_batch().get('signature') if files else None
-            saved_motion = signature.get('motion') if isinstance(signature, dict) else None
+            saved_motion = service.saved_motion(versions)
             with QSignalBlocker(self.live_motion):
-                self.live_motion.setCurrentText(saved_motion if saved_motion in MOTIONS else self.preferred_live_motion())
+                self.live_motion.setCurrentText(saved_motion or self.preferred_live_motion())
             return files
         return service.current_files(versions, self.live_motion.currentText(), verify=verify)
 
@@ -1142,11 +1141,11 @@ class ContentWorkspace(LegacyFlow):
             busy=self.panel.runtime.running or bool(self.panel.queue)
             self.primary.setText(('进入去暗水印' if combined else '进入去暗水印（需双审核）') if self.index==0 else ('进入本地 Live' if state.get('clean') else f'处理选中图片（{len(self.clean_cards.selected())} 张）') if self.index==2 else '进入成稿预览' if self.index==LIVE_STAGE else '确认成稿')
             enabled=bool(detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked and not busy
-            self.mobile_dispatch.setVisible(self.index == 3 and confirmed)
+            self.mobile_dispatch.setVisible(confirmed)
             self.mobile_dispatch.setEnabled(enabled)
             self.web_queue.setVisible(self.index == 3 and confirmed)
             self.web_queue.setEnabled(enabled and not state.get('queued'))
-            self.primary.setVisible(self.index != 3 or not confirmed)
+            self.primary.setVisible(not confirmed)
             if self.index==0:enabled=enabled and combined
             elif self.index==2:enabled=enabled and (state.get('clean') or bool(self.clean_cards.selected()))
             elif self.index==LIVE_STAGE:enabled=enabled and live_done and not self.live_running
@@ -1168,6 +1167,8 @@ class ContentWorkspace(LegacyFlow):
             elif self.index==0 and self.panel.batch and self.panel.batch['state']=='needs_input':
                 self.message.setText('暂未生成图片，需补充信息：'+self.panel.batch['message'])
             if self.index==0 and self.panel.action_error:self.message.setText(self.panel.action_error)
+            if confirmed:
+                self.message.setText('成稿已确认，可以分发到手机。')
             self.preview_slots=self.panel.slots
             if detail:
                 from .topics import parse_topics
@@ -1203,11 +1204,15 @@ class ContentWorkspace(LegacyFlow):
     def distribute_mobile(self):
         from .mobile_distribution_ui import MobileDistributionDialog
         ui = self.ui
-        if self.index != 3 or not self.state.get('mobile_confirmed') or not ui.flush_copy():
+        if not ui.detail or ui.host.future is not None or not self.state.get('mobile_confirmed') or not ui.flush_copy():
             return
         draft = ui.detail['draft']
         context = (draft['track_id'], draft['id'], self.live_motion.currentText())
         service = MobileDistribution(ui.host.service)
+        if not service.ready(*context):
+            self.refresh()
+            self.message.setText('当前成稿已变化，请重新确认后分发。')
+            return
         dialog = MobileDistributionDialog(ui, service, ui.copy.values()['title'])
         if dialog.exec() != QDialog.Accepted:
             return

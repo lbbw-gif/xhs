@@ -11,9 +11,10 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .android_motion import FORMATS, split_motion_photo, without_motion_index, write_motion_photo
+from .android_photo_metadata import load_camera_presets, prepare_metadata
 from .library import encode, now, sha
 from .local_live import DURATION
-from .note_android_live import NoteAndroidLive, batch_profile
+from .note_android_live import HUAWEI_PRESETS, NoteAndroidLive, batch_profile, tool_paths
 from .review import Review
 from .topics import parse_topics
 
@@ -48,14 +49,32 @@ def publication_topics(copy):
 
 
 def stage_media(staged, files, hashes, target_format):
+    huawei = target_format == 'huawei'
+    if huawei:
+        _, exiftool, presets_path = tool_paths()
+        presets_path = presets_path.with_name(HUAWEI_PRESETS)
+        if not exiftool.is_file() or not presets_path.is_file():
+            raise ValueError('华为实况分发缺少 ExifTool 或华为／荣耀拍摄预设，请检查程序目录。')
+        presets = load_camera_presets(presets_path)
+        if len(presets) != 20:
+            raise ValueError('华为／荣耀拍摄预设须包含 20 组。')
     for file in files:
         if target_format:
             data = file.read_bytes()
             if sha256(data).hexdigest() != hashes[file.name]:
                 raise ValueError('成稿图片已变化，请重新确认。')
             cover, video = split_motion_photo(data)
+            cover = without_motion_index(cover)
+            if huawei:
+                with TemporaryDirectory(prefix='photo-', dir=staged) as work:
+                    photo = Path(work) / 'cover.jpg'
+                    photo.write_bytes(cover)
+                    # Keep the existing cover and make retries produce identical bytes.
+                    prepare_metadata(exiftool, photo, photo, preserve=False, presets=presets,
+                                     stamp_modified=False)
+                    cover = photo.read_bytes()
             write_motion_photo(staged, file.stem.removesuffix('_MP'), target_format,
-                               without_motion_index(cover), video, DURATION, None)
+                               cover, video, DURATION, None)
         else:
             copyfile(file, staged / file.name)
     return {name: sha(staged / name) for name in hashes} if target_format else hashes
@@ -89,6 +108,18 @@ def package_version(version, profile):
     return sha256(encode([version, 'live-format-v1', profile]).encode('utf-8')).hexdigest()
 
 
+def sync_package_version(version, profile):
+    if profile == 'huawei':
+        return sha256(encode([version, 'live-format-v2-camera-presets', profile]).encode('utf-8')).hexdigest()
+    return package_version(version, profile)
+
+
+def distribution_format(profile, assigned):
+    if profile == 'huawei' or profile != (assigned or 'universal'):
+        return profile
+    return None
+
+
 def distribution_versions(review, batch, product_id):
     legacy = sha256(encode([review, batch]).encode('utf-8')).hexdigest()
     versions = [legacy]
@@ -102,6 +133,8 @@ def dispatch_records(c, versions):
     for version in versions:
         for profile in LIVE_FORMATS:
             delivery_version = package_version(version, profile)
+            if profile == 'huawei':
+                yield get_meta(c, 'mobile_dispatch:' + sync_package_version(version, profile), {})
             yield get_meta(c, 'mobile_dispatch:' + delivery_version, {})
             yield get_meta(c, 'mobile_pickup_dispatch:' + delivery_version, {})
 
@@ -325,7 +358,7 @@ class MobileDistribution:
             directory = TemporaryDirectory(prefix='xhs-mobile-pickup-')
             try:
                 staged = Path(directory.name)
-                conversion = profile if profile != (assigned or 'universal') else None
+                conversion = distribution_format(profile, assigned)
                 expected = stage_media(staged, files, hashes, conversion)
                 paths = tuple(staged / source.name for source in files)
                 if not all(sha(path) == expected[path.name] for path in paths):
@@ -405,7 +438,7 @@ class MobileDistribution:
             current = self._confirmed(c, track, key, motion, verify=False)
             if not current:
                 return {}
-            records = {profile: get_meta(c, 'mobile_dispatch:' + package_version(current[3], profile), {})
+            records = {profile: get_meta(c, 'mobile_dispatch:' + sync_package_version(current[3], profile), {})
                        for profile in LIVE_FORMATS}
             return {account['id']: record for account in get_meta(c, ACCOUNTS, [])
                     if (record := records.get(live_format(account), {}).get(account['id']))}
@@ -500,8 +533,8 @@ class MobileDistribution:
             profile = live_format(account)
             if profile not in LIVE_FORMATS:
                 raise ValueError('手机设置中的 Live 格式无效。')
-            conversion = profile if profile != (assigned or 'universal') else None
-            delivery_version = package_version(version, profile)
+            conversion = distribution_format(profile, assigned)
+            delivery_version = sync_package_version(version, profile)
             record_key = 'mobile_dispatch:' + delivery_version
             records = get_meta(c, record_key, {})
             results = []

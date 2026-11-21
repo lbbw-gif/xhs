@@ -322,6 +322,8 @@ def test_approval_never_revives_after_reverting_a_change(sample,kind):
 
 
 def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QMessageBox
     from xhs_assistant.app import MainWindow
     from xhs_assistant.topic_ui import TopicEditor
     w=MainWindow(Runtime(tmp_path/'ui'));h=w.library;ui=h.production;flow=ui.content_flow;panel=flow.panel
@@ -335,12 +337,31 @@ def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
         assert panel.candidate and not flow.state['copy']
         panel.feedback.setText('更口语');panel.rewrite.click();wait(panel.runtime)
         assert '反馈' in panel.candidates['title'].toPlainText()
+        candidate_body = panel.candidates['body'].toPlainText()
+        source = ui.copy.state['sources']['body']
+
+        def confirm_delete():
+            dialog = APP.activeModalWidget()
+            assert isinstance(dialog, QMessageBox)
+            next(button for button in dialog.buttons() if button.text() == '永久删除并清空').click()
+
+        QTimer.singleShot(0, confirm_delete)
+        panel.source_actions['body'].trigger()
+        settle(h)
+        assert ui.copy.current['body'] == ''
+        assert h.service.note_versions(source['note_id'])[0]['body'] == ''
+        assert panel.candidates['body'].toPlainText() == candidate_body
         session=panel.jobs.batch(panel.batch['id'])['session_id']
+        assert panel.confirm_generate.isVisible() and panel.confirm_generate.isEnabled()
         panel.confirm_generate.click()
         deadline=time.monotonic()+10
         while (panel.runtime.running or panel.queue) and time.monotonic()<deadline:APP.processEvents();time.sleep(.01)
         assert not panel.runtime.running and not panel.queue
-        assert flow.state['copy'] and not flow.state['images']
+        assert flow.state['copy'] and not flow.state['images'], (panel.status_label.text(), ui.copy.save_status.text(), flow.message.text())
+        assert ui.copy.current['body'] == candidate_body
+        assert h.service.note_versions(source['note_id'])[0]['body'] == ''
+        assert any(round_['kind'] == 'image' and round_['state'] == 'succeeded'
+                   for round_ in panel.jobs.rounds(panel.batch['id']))
         assert flow.index==0 and not flow.primary.isEnabled()
         flow.switch(2);assert flow.index==0
         assert panel.jobs.batch(panel.batch['id'])['session_id']==session

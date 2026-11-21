@@ -1,4 +1,5 @@
 from pathlib import Path
+import sqlite3
 
 import pytest
 from PIL import Image
@@ -7,6 +8,7 @@ from content_fixtures import reviewed
 from test_image_processing import scene, submit, success_runner
 from xhs_assistant.importers import ImageInput, sha
 from xhs_assistant.note_android_live import DEFAULT_MOTION, NoteAndroidLive
+from xhs_assistant.review import Review
 
 
 @pytest.fixture
@@ -66,16 +68,45 @@ def test_order_failure_retry_and_version_change(scene, render_stub, monkeypatch,
     def reorder(order):
         revision = production.detail(track, key)["draft"]["revision"]
         production.reorder(track, key, revision, order)
-        reviewed(library, track, key)
 
     reorder(slots[::-1])
     assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, False, 2)
     old = files()
     detail = production.detail(track, key)
     versions = {slot["id"]: slot["adopted_version_id"] for slot in detail["slots"]}
+    review = Review(library)
+    approval = review.approve(track, key, review.preview(track, key)["snapshot"], live_motion=DEFAULT_MOTION)
     assert old == {"01_MP.jpg": versions[slots[1]] + DEFAULT_MOTION,
                    "02_MP.jpg": versions[slots[0]] + DEFAULT_MOTION}
-    reorder(slots)
+    original_submit = library.db.submit
+    with monkeypatch.context() as patch:
+        def fail_commit(work):
+            def rollback(c):
+                work(c)
+                raise sqlite3.OperationalError("fixture commit failure")
+            return original_submit(rollback)
+
+        patch.setattr(library.db, "submit", fail_commit)
+        with pytest.raises(sqlite3.OperationalError, match="fixture commit failure"):
+            production.reorder(track, key, detail["draft"]["revision"], slots)
+    assert production.detail(track, key)["draft"]["revision"] == detail["draft"]["revision"]
+    assert service.current_files([versions[s] for s in slots[::-1]], verify=True)
+    assert [record["id"] for record in review.available(track)] == [approval]
+    assert files() == old
+
+    with monkeypatch.context() as patch:
+        def fail_save(*_):
+            raise OSError("fixture disk error")
+
+        patch.setattr(NoteAndroidLive, "_publish", fail_save)
+        reorder(slots)
+        assert production.detail(track, key)["draft"]["revision"] == detail["draft"]["revision"] + 1
+        assert service.saved_motion([versions[s] for s in slots]) == DEFAULT_MOTION
+        assert files() == old
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: pytest.fail("unexpected render")) == (service.output, True, 2)
+    reorder(slots[::-1])
+    assert files() == old
+
     with monkeypatch.context() as patch:
         def fail_second(self, row, staged, name, *args):
             assert files() == old
@@ -85,21 +116,33 @@ def test_order_failure_retry_and_version_change(scene, render_stub, monkeypatch,
 
         patch.setattr(NoteAndroidLive, "_render", fail_second)
         with pytest.raises(ValueError, match="第 2 张.*fixture failure"):
-            service.generate(track, DEFAULT_MOTION, lambda *_: None)
+            service.generate(track, "缓慢缩小", lambda *_: None)
         assert files() == old
 
     def change_mid_batch(number, _):
         assert files() == old
         if number == 2:
-            reorder(slots[::-1])
+            reorder(slots)
 
     with pytest.raises(ValueError, match="版本或顺序已变化"):
         service.generate(track, "缓慢缩小", change_mid_batch)
-    assert files() == old
-    reorder(slots)
-    assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, False, 2)
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, True, 2)
     assert files() == {"01_MP.jpg": old["02_MP.jpg"], "02_MP.jpg": old["01_MP.jpg"]}
     assert not service.legacy_output.parent.exists()
+
+    # An older EXE reordered the draft but left the original numbering in the cache.
+    with monkeypatch.context() as patch:
+        patch.setattr(NoteAndroidLive, "reorder_cached", lambda *args, **kwargs: False)
+        reorder(slots[::-1])
+    # The app exited after moving the staged files into place, before swapping the receipt.
+    service.output.rename(service.backup)
+    service.output.mkdir()
+    for name, content in old.items():
+        (service.output / name).write_text(content, encoding="utf-8")
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: pytest.fail("unexpected render")) == (service.output, True, 2)
+    assert files() == old
+    assert not service.backup.exists()
+    reorder(slots)
 
     current = files()
     def change_version(number, _):

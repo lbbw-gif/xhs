@@ -585,9 +585,10 @@ class LibraryWidget(QWidget):
             self.status.success(('标题' if field=='title' else '正文')+('已恢复随机。' if enabled else '已移出随机池，原文和已有任务保留。'))
         self.busy(lambda:self.service.set_sampling_enabled(track,key,field,enabled),done,operation='更新随机资格')
 
-    def reload_edited_note(self,key):
+    def reload_edited_note(self,key,*,select=True):
         self.notes=self.service.list_notes(self.current_track());self.render_lists()
         self.topic_library.refresh()
+        if not select:return
         for row in range(self.note_list.count()):
             if self.note_list.item(row).data(Qt.UserRole)['id']==key:
                 self.note_list.setCurrentRow(row);break

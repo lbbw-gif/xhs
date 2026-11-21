@@ -1,5 +1,6 @@
 """End-to-end check using generated images and an isolated application database."""
 
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import build_opener, ProxyHandler
@@ -7,10 +8,11 @@ from urllib.request import build_opener, ProxyHandler
 from PIL import Image
 from PySide6.QtCore import QEventLoop, QTimer
 
+from .android_motion import split_motion_photo
 from .content_progress import ContentProgress
 from .image_processing import ImageProcessing, default_settings
 from .importers import Candidate, ImageInput, sha
-from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, batch_profile, tool_paths
+from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, tool_paths
 from .mobile_distribution import MobileDistribution
 from .production import Production
 from .publication_plan import PublicationPlan
@@ -111,7 +113,7 @@ def run(library):
         folder = library.root / '手机分发' / '隔离账号'
         folder.mkdir(parents=True)
         account = distribution.save_account('隔离账号', str(folder))
-        distribution.set_live_format(account['id'], batch_profile(service.saved_batch()))
+        distribution.set_live_format(account['id'], 'huawei')
         account, = distribution.accounts()
         if distribution.ready(track, key, DEFAULT_MOTION) or list(folder.iterdir()):
             raise ValueError('未确认的 Live 批次进入了分发流程。')
@@ -125,9 +127,17 @@ def run(library):
             raise ValueError('手机分发自检写入失败。' + delivered.get('error', ''))
         if (Path(delivered['path']) / '发布文案.txt').read_text(encoding='utf-8-sig').splitlines()[-1] != '1':
             raise ValueError('分发商品 ID 与绑定商品不一致。')
-        if not all(sha(path) == sha(Path(delivered['path']) / path.name) for path in paths):
-            raise ValueError('分发图片与已确认的 Live 文件不一致。')
-        pickup_check = check_pickup(distribution, (track, key, DEFAULT_MOTION), account, paths)
+        distributed = [Path(delivered['path']) / path.name for path in paths]
+        for source, target in zip(paths, distributed):
+            contents = target.read_bytes()
+            cover, video = split_motion_photo(contents)
+            if contents[-60:-40].strip() != b'v2_f15' or video != split_motion_photo(source.read_bytes())[1]:
+                raise ValueError('分发图片缺少华为封装或与原实况视频不一致。')
+            with Image.open(BytesIO(cover)) as image:
+                exif = image.getexif()
+                if (exif.get(271), exif.get(272)) != ('HONOR', 'REA-AN00'):
+                    raise ValueError('分发图片未采用华为／荣耀机型拍摄预设。')
+        pickup_check = check_pickup(distribution, (track, key, DEFAULT_MOTION), account, distributed)
         return {"output": str(output), "count": count, "receipt": service.saved_batch(),
                 "preview_frames": check_playback(output, paths), "mobile_delivery": delivered,
                 "mobile_pickup": pickup_check}

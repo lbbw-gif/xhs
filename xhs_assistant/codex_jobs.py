@@ -450,10 +450,25 @@ class CodexJobs:
                             base_revision = revisions[0]
                     reason = '采用 Codex 结果 '+candidate_id
                     current_revision = actual['revision']
-                    if current_revision != base_revision and not c.execute('''SELECT 1 FROM copy_history
-                            WHERE draft_id=? AND revision=? AND reason=?''',
-                            (batch['draft_id'], current_revision, reason)).fetchone():
-                        raise ValueError('生成候选后当前文案已变化，请核对并确认当前文案，或重新改写候选。')
+                    if current_revision != base_revision:
+                        # Deleting a source clears the left-hand field. The user can
+                        # still explicitly confirm the right-hand candidate.
+                        expected_revision = current_revision
+                        compatible_revision = False
+                        history = c.execute('''SELECT revision,reason FROM copy_history
+                            WHERE draft_id=? AND revision BETWEEN ? AND ? ORDER BY revision DESC''',
+                            (batch['draft_id'], base_revision or 1, current_revision))
+                        for revision, change in history:
+                            if revision != expected_revision:
+                                break
+                            if revision == base_revision or change == reason:
+                                compatible_revision = True
+                                break
+                            if change not in ('永久删除来源标题', '永久删除来源正文'):
+                                break
+                            expected_revision -= 1
+                        if not compatible_revision:
+                            raise ValueError('生成候选后当前文案已变化，请重新生成文案，或核对后从“更多处理方式”确认当前文案。')
                     revision = Copywriting.update(c,batch['draft_id'],actual,values,reason)
                     c.execute('UPDATE codex_copy_candidates SET adopted_revision=? WHERE id=?',(revision,candidate_id))
                 else:

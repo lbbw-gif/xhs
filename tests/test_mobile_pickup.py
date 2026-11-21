@@ -110,7 +110,12 @@ def test_download_preserves_selected_live_container(confirmed, profile):
         cover, video = split_motion_photo(received)
         assert video == original_video
         with Image.open(io.BytesIO(cover)) as actual, Image.open(io.BytesIO(original_cover)) as expected:
-            assert actual.info['exif'] == expected.info['exif']
+            assert actual.tobytes() == expected.tobytes()
+            if profile == 'huawei':
+                assert (actual.getexif()[271], actual.getexif()[272]) == ('HONOR', 'REA-AN00')
+                assert expected.getexif()[272] == 'Pickup Test Camera'
+            else:
+                assert actual.info['exif'] == expected.info['exif']
         assert not list(Path(account['folder']).iterdir())
         assert not distribution.account_status(*context)
         assert not distribution.library.query('SELECT * FROM qianfan_dispatch')

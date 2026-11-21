@@ -8,6 +8,8 @@ from .review import STATE_SQL
 from .publication_plan import STATUS_SQL
 from .field_sampling import tokens
 
+REORDER_REASON = '调整图片顺序 / 首图'
+
 
 class Production:
     def creation_preferences(self, track):
@@ -287,19 +289,36 @@ class Production:
         return path,dict(origin_asset_id=asset,origin_kind=kind,source_version=version,sha256=record['sha256'])
 
     def _edit(self, track, draft_id, expected_revision, reason, change):
+        from .content_audits import media
+
         def save(c):
             found = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (draft_id, track))
             if not found or found[0]['revision'] != expected_revision:
                 raise ValueError('任务已变化，请重新选择任务后再操作。')
-            from .content_audits import media
             before=media(c,draft_id)
             change(c, found[0])
-            if before!=media(c,draft_id) and reason not in ('审核采用 Codex 全部图片','采用 CtrlRegen 处理结果','使用本篇已有处理结果'):
+            after = media(c, draft_id)
+            if before != after and reason not in (REORDER_REASON, '审核采用 Codex 全部图片',
+                                                  '采用 CtrlRegen 处理结果', '使用本篇已有处理结果'):
                 c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?",(draft_id,))
             c.execute('UPDATE drafts SET revision=revision+1,updated=? WHERE id=?', (now(), draft_id))
             self._snapshot(c, draft_id, reason)
+            if reason == REORDER_REASON and before != after:
+                return after
         with self.library.lock:
-            self.db.submit(save).result()
+            reordered = self.db.submit(save).result()
+            if reordered:
+                from .note_android_live import NoteAndroidLive
+
+                def update_cache(c):
+                    if media(c, draft_id) == reordered:
+                        try:
+                            NoteAndroidLive(self.library, draft_id).reorder_cached(reordered)
+                        except (OSError, ValueError):
+                            # The draft is committed. Local Live can retry using the existing batch.
+                            pass
+
+                self.db.submit(update_cache).result()
 
     @staticmethod
     def _slot(c, draft_id, slot_id, active=True):
@@ -341,7 +360,7 @@ class Production:
                 raise ValueError('图片顺序必须完整包含当前任务的有效图片位置。')
             for pos, key in enumerate(ordered_ids):
                 c.execute('UPDATE image_slots SET position=? WHERE id=?', (pos, key))
-        self._edit(track, draft_id, revision, '调整图片顺序 / 首图', change)
+        self._edit(track, draft_id, revision, REORDER_REASON, change)
 
     def keep_images(self, track, draft_id, revision, selected):
         """Keep an explicit subset in one revision; removed slots and assets survive."""
