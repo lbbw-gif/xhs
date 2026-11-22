@@ -84,7 +84,9 @@ def round_view(directory):
     summary=f"会话：{process.get('session_id') or launch.get('session_before') or '等待会话事件'}\n本轮：{request.get('kind','未知')} · {state}"
     shared=launch.get('shared_session',{})
     if shared and not shared.get('legacy',True):
-        summary+=f"\n共用会话第 {shared['position']}/5 组 · 通用规则"+('本轮发送' if shared.get('include_rules') else '沿用首轮')
+        limit=shared.get('limit',5)
+        position=f"{shared['position']}/{limit}" if limit else str(shared['position'])
+        summary+=f"\n共用会话第 {position} 篇 · 通用规则"+('本轮发送' if shared.get('include_rules') else '沿用首轮')
     if isinstance(total,int) and isinstance(cached,int):
         summary+=f"\n输入 {total:,} · 缓存命中 {cached:,}（{cached/max(1,total):.1%}） · 输出 {usage.get('output_tokens','未知')} token"
     else:summary+='\n用量：CLI 尚未返回，无法计算缓存命中。'

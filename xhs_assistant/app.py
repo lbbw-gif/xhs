@@ -44,8 +44,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         flow=self.library.production.content_flow
-        if flow.panel.runtime.running or flow.panel.queue:
-            flow.panel.shutdown()
         if self.library.production.browser.running:
             self.library.status.setText('浏览器正在操作，请先停止并等待结束后关闭。')
             event.ignore(); return
@@ -61,6 +59,8 @@ class MainWindow(QMainWindow):
         else:
             if not self.library.plan_workspace.can_leave():
                 event.ignore(); return
+            if flow.panel.codex_running:
+                flow.panel.shutdown()
             event.accept()
 
 

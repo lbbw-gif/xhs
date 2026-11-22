@@ -332,6 +332,10 @@ class LibraryWidget(QWidget):
         if not hasattr(self,'processing_footer'):return
         flow=getattr(self.production,'content_flow',None)
         codex=getattr(flow,'panel',None)
+        if codex and (codex.bulk.running or codex.bulk.enabled):
+            self.processing_footer.show();self.processing_footer_text.setText('批量二创进行中 · 可在图文制作查看进度')
+            self.processing_footer_stop.setText('暂停批量队列');self.processing_footer_stop.setEnabled(codex.bulk.enabled)
+            return
         if codex and (codex.runtime.running or codex.queue):
             self.processing_footer.show();self.processing_footer_text.setText(codex.status_label.text())
             self.processing_footer_stop.setText('停止 Codex');self.processing_footer_stop.setEnabled(not codex.runtime.reason)
@@ -344,7 +348,8 @@ class LibraryWidget(QWidget):
 
     def stop_processing(self):
         codex=self.production.content_flow.panel
-        if codex.runtime.running or codex.queue:codex.stop()
+        if codex.bulk.running or codex.bulk.enabled:codex.bulk.pause()
+        elif codex.runtime.running or codex.queue:codex.stop()
         else:self.production.processing.stop_queue()
 
     def navigate(self, name):
@@ -753,7 +758,7 @@ class LibraryWidget(QWidget):
             self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if self.production.processing.running:
             self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
-        if self.production.content_flow.panel.runtime.running or self.production.content_flow.panel.queue:
+        if self.production.content_flow.panel.codex_running:
             self.status.setText('Codex 正在处理，请先点击停止，等待结束后切换资料目录。');return
         if not self.production.copy.can_leave():
             self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。');return

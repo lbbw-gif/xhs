@@ -214,11 +214,14 @@ class CodexJobs:
             return self.batch(key)
 
     def start_round(self, key, kind, fields=None, feedback='', candidate=None, slot=None,session_config=None,
-                    creative=None):
+                    creative=None, daily_day=None, parallel=False, expected=None):
         from .storage import write_json
         with self.library.lock:
             batch = self.batch(key)
             detail, current = self.compatible(batch)
+            if expected and (current['revision'] != expected['copy'] or
+                             detail['draft']['revision'] != expected['image']):
+                raise ValueError('排队后图文已变化，请核对后重新提交。')
             if sha(self.directory(key)/'request.json') != batch['request_sha']:
                 raise ValueError('任务包输入清单已变化。')
             if kind not in ('copy','image'):
@@ -246,6 +249,8 @@ class CodexJobs:
             payload['product_size'] = request['product_size']
             if kind == 'copy':
                 payload['copy_revision'] = current['revision']
+            elif expected:
+                payload['copy_revision'] = expected['copy']
             if kind=='image' and not request['manual']:
                 payload['image_review_required']=True;payload['wearing_layout_policy']='reference_priority'
                 from . import image_creative
@@ -262,23 +267,31 @@ class CodexJobs:
             payload['request_sha256'] = payload_sha
             def save(c):
                 c.execute('BEGIN IMMEDIATE')
-                self.guard(c,batch,slot=target['slot_id'],copy_revision=payload.get('copy_revision'))
+                self.guard(c,batch,idle=True,slot=target['slot_id'],copy_revision=payload.get('copy_revision'))
                 if kind == 'image':
                     from .content_audits import status
                     started = c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND kind='image'", (key,)).fetchone()
-                    if not started and not status(c,batch['draft_id'])['copy']:
+                    if (expected or not started) and not status(c,batch['draft_id'])['copy']:
                         raise ValueError('请先审核确认当前文案，再开始图片。')
-                if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():
+                active=rows(c,"""SELECT b.* FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id
+                                 WHERE r.state IN ('queued','running')""")
+                if len(active)>=(2 if parallel else 1):
                     raise ValueError('已有 Codex 请求在处理，请等待或停止后再开始。')
-                from .codex_sessions import reserve
-                reserve(c,batch,payload,session_config or request['settings'])
+                from .codex_sessions import lane_key, reserve
+                launch_day=reserve(c,batch,payload,session_config or request['settings'],daily_day)
+                current_batch=rows(c,'SELECT * FROM codex_batches WHERE id=?',(key,))[0]
+                if any(lane_key(c,item)==lane_key(c,current_batch)
+                       or current_batch['session_id'] and item['session_id']==current_batch['session_id']
+                       for item in active):
+                    raise ValueError('本会话已有 Codex 请求，需等待上一轮结束。')
                 c.execute('INSERT INTO codex_rounds VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                     (identity,key,ordinal,kind,slot,encode(payload),payload_sha,'queued','', '',now(),now()))
                 if kind == 'image':
                     c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?", (batch['draft_id'],))
                 c.execute("UPDATE codex_batches SET state='running',message='正在处理',updated=? WHERE id=?", (now(),key))
-            self.db.submit(save).result()
-            return self.round(identity)
+                return launch_day
+            launch_day=self.db.submit(save).result()
+            return dict(self.round(identity), launch_day=launch_day)
 
     def round(self, identity):
         return self.library.query('SELECT * FROM codex_rounds WHERE id=?', (identity,))[0]
@@ -327,7 +340,7 @@ class CodexJobs:
         if any(result.get(f)!=request['values'][f] for f in FIELDS):raise ValueError('恢复结果改变了已确认文案。')
         def save(c):
             c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True,slot=record['slot_id'])
-            if c.execute("SELECT 1 FROM codex_rounds WHERE state IN ('queued','running')").fetchone():raise ValueError('请先等待当前请求结束。')
+            if self._session_running(c,batch):raise ValueError('请先等待本会话的当前请求结束。')
             existing=c.execute('SELECT id FROM codex_image_candidates WHERE round_id=?',(identity,)).fetchone()
             if existing:return existing[0]
             self.library.register(c,[asset]);candidate=uuid4().hex
@@ -341,7 +354,23 @@ class CodexJobs:
             if asset['sha256']!=result['image_sha256']:raise ValueError('交接期间图片哈希变化。')
             return self.db.submit(save).result()
 
-    def finish_round(self, identity, result=None, error='', state='failed'):
+    @staticmethod
+    def _session_running(c,batch):
+        return c.execute("""SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id
+                            WHERE b.session_id=? AND r.state IN ('queued','running')""",
+                         (batch['session_id'],)).fetchone() is not None
+
+    def session_running(self,batch):
+        return self.db.submit(lambda c:self._session_running(c,batch)).result()
+
+    def release_unused_session(self, batch_id):
+        from .codex_sessions import release_unused
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            release_unused(c, [batch_id])
+        self.db.submit(save).result()
+
+    def finish_round(self, identity, result=None, error='', state='failed', *, unstarted=False, launch_day=None):
         record = self.round(identity)
         batch = self.batch(record['batch_id'])
         if record['state'] not in ('queued','running'):
@@ -380,7 +409,7 @@ class CodexJobs:
             if c.execute('SELECT state FROM codex_rounds WHERE id=?',(identity,)).fetchone()[0] not in ('queued','running'):
                 raise ValueError('本轮已结束。')
             if not error:
-                copy_revision = request.get('copy_revision',batch['copy_revision']) if record['kind']=='copy' else None
+                copy_revision = request.get('copy_revision',batch['copy_revision'] if record['kind']=='copy' else None)
                 self.guard(c,batch,slot=request['target']['slot_id'],copy_revision=copy_revision)
                 from .codex_sessions import mark_seeded
                 mark_seeded(c,batch['id'])
@@ -392,8 +421,12 @@ class CodexJobs:
                 else:
                     c.execute('INSERT INTO codex_copy_candidates VALUES (?,?,?,?,?,?,?)', (uuid4().hex,batch['id'],identity,encode(values),1,None,now()))
                     c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?',(copy_revision,batch['id']))
-            c.execute('UPDATE codex_rounds SET state=?,result=?,error=?,updated=? WHERE id=?',('succeeded' if not error else state,encode(result or {}),error,now(),identity))
+            stored_result={'process_started':False} if unstarted else result or {}
+            c.execute('UPDATE codex_rounds SET state=?,result=?,error=?,updated=? WHERE id=?',('succeeded' if not error else state,encode(stored_result),error,now(),identity))
             c.execute('UPDATE codex_batches SET state=?,message=?,updated=? WHERE id=?',('awaiting_review' if not error else state,'候选已返回，请审核' if not error else error,now(),batch['id']))
+            if unstarted:
+                from .codex_sessions import release_unused
+                release_unused(c, [batch['id']], launch_day)
         with self.library.lock:
             if saved is not None:
                 asset = self.library.stage_asset(ImageInput(str(saved)))

@@ -176,7 +176,7 @@ def prompt(payload, root):
     return policy+'\n本轮输入：\n'+json.dumps(payload,ensure_ascii=False,indent=2)
 
 
-def session_prompt(payload,root,include_rules):
+def session_prompt(payload,root,include_rules,limit=5):
     """Seed shared policies once, then append only the current task's explicit inputs."""
     prefix=''
     if include_rules:
@@ -189,7 +189,8 @@ def session_prompt(payload,root,include_rules):
             rules='\n'.join(line for line in rules.splitlines() if not (
                 line.startswith('本轮实际附图共') or re.match(r'附图 \d+：',line) or line.startswith(str(root))))
             sections.append(('文案阶段规则' if kind=='copy' else '图片阶段规则')+'\n'+rules)
-        prefix=('本会话供最多五篇不同笔记复用以下通用规则。按每轮 kind 选择对应阶段，不能同时执行两个阶段。\n'
+        scope = '最多五篇不同笔记' if limit else '不同笔记'
+        prefix=(f'本会话供{scope}复用以下通用规则。按每轮 kind 选择对应阶段，不能同时执行两个阶段。\n'
                 '商品、原文、附图和用户特殊要求以每轮新输入为准；禁止串用历史其他笔记的资料和成品。\n'
                 +'\n\n'.join(sections)+'\n共用字段改写要求：\n'+json.dumps(payload['prompts'],ensure_ascii=False,indent=2)+'\n\n')
     current={k:v for k,v in payload.items() if k!='prompts'}
@@ -240,9 +241,21 @@ class CodexRuntime(QObject):
 
     def start(self, batch_id, kind, **kwargs):
         if self.running: raise ValueError('Codex 正在处理，请先等待或停止。')
+        try:
+            return self._start(batch_id, kind, **kwargs)
+        except (ValueError, OSError) as exc:
+            from .codex_sessions import SessionDeferred
+            if not isinstance(exc,SessionDeferred):
+                self.jobs.release_unused_session(batch_id)
+            raise
+
+    def _start(self, batch_id, kind, **kwargs):
         if os.environ.get('XHS_OFFLINE_SERVICES') == '1' and not self.override:
             raise ValueError('离线验证禁止真实 Codex 请求。')
         config = settings(self.jobs.library); validate_settings(config)
+        expected_config=kwargs.pop('expected_config',None)
+        if expected_config is not None and config!=expected_config:
+            raise ValueError('排队后 Codex 设置已变化，请重新提交。')
         if self.pending_handoff(batch_id):
             raise ValueError('本任务已有图片尚未完成交接，请点击图片区的“恢复已有图片”；不会重新生成。')
         if not self.override and (not Path(config['codex']).is_file() or Path(config['codex']).suffix.lower() in ('.cmd','.bat')):
@@ -251,6 +264,7 @@ class CodexRuntime(QObject):
         lock = QLockFile(str(root/'execution.lock')); lock.setStaleLockTime(0)
         if not lock.tryLock(0): raise ValueError('这个 Codex 任务包正被其他进程占用。')
         record = None
+        attempted = False
         try:
             record = self.jobs.start_round(batch_id,kind,session_config=config,**kwargs)
             self.record = record; self.lock = lock
@@ -261,7 +275,7 @@ class CodexRuntime(QObject):
             attached=attached_images(payload)
             write_json(self.directory/'request.json',payload); write_json(self.directory/'schema.json',schema(len(attached),kind if payload.get('image_review_required') else None))
             shared=self.jobs.shared_session(batch_id)
-            self.prompt_bytes = (prompt(payload,root) if shared['legacy'] else session_prompt(payload,root,shared['include_rules'])).encode('utf-8')
+            self.prompt_bytes = (prompt(payload,root) if shared['legacy'] else session_prompt(payload,root,shared['include_rules'],shared['limit'])).encode('utf-8')
             (self.directory/'prompt.txt').write_bytes(self.prompt_bytes)
             batch = self.jobs.batch(batch_id)
             # Text also observes one target alongside actual product references.
@@ -272,6 +286,7 @@ class CodexRuntime(QObject):
             self.before = self.image_files(batch['session_id']) if batch['session_id'] else set()
             self.observed = []; self.buffer = b''; self.reason = ''; self.event_error = False;self.failure_messages=[];self.active_model=config['model']
             self.transport_notices=[];self.turn_completed=False
+            self.pid = None
             self.started = time.monotonic(); self.started_epoch = time.time()
             self.limit = config['image_timeout' if kind=='image' else 'copy_timeout']
             if kind=='image':
@@ -291,11 +306,16 @@ class CodexRuntime(QObject):
             self.process.finished.connect(self.finish)
             self.process.errorOccurred.connect(self.error)
             self.jobs.mark_running(record['id'])
-            self.timer.start(); self.process.start(args[0],args[1:]); self.changed.emit()
+            self.timer.start()
+            attempted = True
+            self.process.start(args[0],args[1:])
+            self.changed.emit()
         except Exception as exc:
             self.timer.stop()
             try:
-                if record:self.jobs.finish_round(record['id'],error=str(exc))
+                if record:
+                    self.jobs.finish_round(record['id'],error=str(exc),unstarted=not attempted,
+                                           launch_day=record['launch_day'])
             finally:
                 for name in ('events','errors'):
                     stream=getattr(self,name,None)
@@ -353,7 +373,8 @@ class CodexRuntime(QObject):
 
     def error(self, error):
         if error == QProcess.FailedToStart:
-            self.reason = 'Codex 无法启动，请检查 CLI 路径。'; self.finish(-1,QProcess.CrashExit)
+            self.reason = 'Codex 无法启动，请检查 CLI 路径。'
+            self.finish(-1,QProcess.CrashExit,failed_to_start=True)
 
     def tick(self):
         if self.running and time.monotonic()-self.started >= self.limit: self.stop('请求超时，未自动重试。')
@@ -444,7 +465,7 @@ class CodexRuntime(QObject):
             checked=collect(self.jobs,self.record,result,self.generated_root,self.before,self.started_epoch,getattr(self,'ended_epoch',time.time()),wrong_round)
             result.clear();result.update(checked)
 
-    def finish(self, code, status):
+    def finish(self, code, status, *, failed_to_start=False):
         if not self.process: return
         self.timer.stop(); self.read_stdout(); self.read_stderr()
         if self.buffer.strip():
@@ -479,7 +500,10 @@ class CodexRuntime(QObject):
             outcome['error'] = str(exc)
             if self.reason: outcome['state'] = 'stopped'
             elif isinstance(exc,ImageNeedsInput):outcome['state']='needs_input'
-            try:self.jobs.finish_round(record['id'],result=result if isinstance(exc,ImageNeedsInput) else None,error=str(exc),state=outcome['state'])
+            try:
+                self.jobs.finish_round(record['id'],result=result if isinstance(exc,ImageNeedsInput) else None,
+                                       error=str(exc),state=outcome['state'],unstarted=failed_to_start,
+                                       launch_day=record['launch_day'])
             except Exception as storage:
                 outcome.update(state='storage_error',error=str(exc)+'；失败状态尚未保存，请重开程序核对：'+str(storage))
         finally:
@@ -503,6 +527,7 @@ class CodexRuntime(QObject):
         """User-triggered local reception only: no process launch or AI request."""
         if self.running:raise ValueError('请等待当前请求结束后再恢复交接。')
         record=self.jobs.round(identity);batch=self.jobs.batch(record['batch_id']);root=self.jobs.directory(batch['id'])
+        if self.jobs.session_running(batch):raise ValueError('请先等待本会话的当前请求结束。')
         self.jobs.compatible(batch)
         lock=QLockFile(str(root/'execution.lock'));lock.setStaleLockTime(0)
         if not lock.tryLock(0):raise ValueError('任务仍被执行者占用，不能恢复交接。')

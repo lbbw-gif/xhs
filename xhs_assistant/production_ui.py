@@ -433,7 +433,7 @@ class ProductionWidget(QWidget):
                 and (not text or text in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold())]
 
     def sync_task_categories(self):
-        # Follow a changed note unless there are still visible notes to distribute.
+        # Keep working through the current list when a confirmation or dispatch moves a note.
         if (self.task_filter.currentData() != self.active_filter or self.products.currentData() != self.active_product
                 or self.queue_only.isChecked() != self.active_queue_only): return
         current = next((r for r in self.records if r['id'] == self.copy.key), None)
@@ -441,8 +441,13 @@ class ProductionWidget(QWidget):
         old_record = old.data(Qt.UserRole) if old else None
         wanted = self.visible_task_records()
         mode = self.task_filter.currentData()
+        destination = current['task_category'] if current else None
+        keep_working = bool(wanted) and (
+            (mode == '制作中' and destination in ('待发布', '已分发'))
+            or (mode == '待发布' and destination == '已分发')
+        )
         if (current and old_record and mode != 'all' and current['task_category'] != mode
-                and not (mode == '待发布' and current['task_category'] == '已分发' and wanted)):
+                and not keep_working):
             with QSignalBlocker(self.task_filter):
                 self.task_filter.setCurrentIndex(self.task_filter.findData(current['task_category']))
             self.active_filter = current['task_category']

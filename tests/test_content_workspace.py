@@ -210,8 +210,15 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         with monkeypatch.context() as zoom_patch:
             zoom_patch.setattr(QDialog, 'exec', inspect_zoom)
             preview.enlarge()
+        def open_confirmed_note():
+            ui.task_filter.setCurrentIndex(ui.task_filter.findData('待发布'))
+            settle(h)
+            flow.switch(3)
+            assert ui.copy.key == keys[0]
         flow.primary.click();settle(h)
-        assert ui.task_filter.currentData()=='待发布' and ui.copy.key==keys[0]
+        assert ui.task_filter.currentData()=='制作中' and ui.copy.key==keys[1]
+        assert ui.tasks.count()==1 and flow.index==0
+        open_confirmed_note()
         assert flow.state['mobile_confirmed'] and not flow.state['queued']
         assert flow.mobile_dispatch.isVisible() and flow.web_queue.isVisible()
         from image_menu_helpers import menu_action
@@ -224,6 +231,8 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert not flow.state['mobile_confirmed'] and not flow.state['review']
         assert flow.primary.text() == '确认成稿' and flow.primary.isEnabled()
         flow.primary.click();settle(h)
+        assert ui.task_filter.currentData()=='制作中' and ui.copy.key==keys[1]
+        open_confirmed_note()
         assert flow.state['mobile_confirmed'] and len(exports) == 2
         from xhs_assistant.mobile_distribution import MobileDistribution
         from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
