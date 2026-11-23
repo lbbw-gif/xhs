@@ -71,6 +71,49 @@ def test_edit_cancel_version_and_old_entry_guards(scene):
     PublicationPlan(lib).remove(track,keys)
 
 
+def test_confirmed_source_delete_detaches_idle_plan_atomically(scene):
+    service, plan, keys = save(scene, 2)
+    lib, track = scene[1], scene[4]
+    note, = lib.list_notes(track)
+    linked = [item['id'] for item in lib.linked_note_tasks([note['id']])]
+    assert set(linked) == set(keys)
+    with pytest.raises(ValueError, match='关联任务已变化'):
+        lib.delete_notes(track,[note['id']],confirmed_tasks=linked[:1])
+    assert len(service.get(track,plan)['items'])==2
+    assert lib.delete_notes(track,[note['id']],confirmed_tasks=linked)==1
+    assert not service.list(track)
+    assert not lib.query('SELECT * FROM publication_reservations')
+    assert not lib.query('SELECT * FROM drafts')
+    assert lib.query('PRAGMA foreign_key_check')==[]
+
+
+@pytest.mark.parametrize('started', [False, True])
+def test_remove_last_pending_item_releases_started_plan_only(scene, started):
+    from threading import Event
+    from xhs_assistant.publication_simulation import SimulatedPublisher
+    from xhs_assistant.workbench_publication import WorkbenchPublication
+
+    service, plan, keys = save(scene, 2)
+    lib, production, track = scene[1], scene[2], scene[4]
+    first, pending = service.get(track, plan)['items']
+    if started:
+        attempt = service.prepare_simulated_item(track, plan, 1, first['id'], ACCOUNT)
+        WorkbenchPublication(lib).run(attempt, SimulatedPublisher(ACCOUNT, 'normal'), Event())
+        service.reconcile(track, plan)
+        assert service.get(track, plan)['state'] == 'paused'
+
+    lib.db.submit(lambda c: production.delete_task_records(
+        c, track, [pending['draft_id']], source_cascade=True)).result()
+
+    remaining = service.get(track, plan)
+    assert remaining['state'] == ('completed' if started else 'ready')
+    assert [item['id'] for item in remaining['items']] == [first['id']]
+    assert remaining['windows'][0]['quantity'] == 1
+    reservations = lib.query('SELECT draft_id FROM publication_reservations')
+    assert reservations == ([] if started else [{'draft_id': first['draft_id']}])
+    lib.db.submit(validate_integrity).result()
+
+
 def test_explicit_shortage_reduction_keeps_empty_windows(scene):
     service,keys=ready(scene,2);track=scene[4]
     short=service.preview(track,keys,{1:1,2:1,3:1,4:1},0,0)

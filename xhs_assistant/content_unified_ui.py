@@ -392,8 +392,9 @@ class UnifiedPanel(QWidget):
             if kind=='image':
                 counts+=f" · 图片 {sum(item['done'] for item in items)}/{sum(len(item['rounds']) for item in items)} 张"
             summary.setText((('批量文案' if kind=='copy' else '批量图片')+' · '+counts) if items else '暂无批量任务。')
+            reference_draft=self.bulk.reference_draft
             entries.setPlainText('\n'.join(
-                item['title']+' · '+names[item['state']]
+                item['title']+' · '+('正在选商品参考图' if item['draft']==reference_draft else names[item['state']])
                 +(f" · {item['done']}/{len(item['rounds'])} 张" if kind=='image' else '')
                 +(' · '+item['error'] if item['error'] else '') for item in items))
             pause.setEnabled(self.bulk.enabled)
@@ -439,6 +440,9 @@ class UnifiedPanel(QWidget):
         self.random_images=action('随机图片',lambda:self.media_action('random'),row)
         more=QPushButton('图片管理');menu=QMenu(more);more.setMenu(menu);row.addWidget(more)
         self.image_more=more
+        self.image_source_action=menu.addAction('定位原图来源…',self.locate_image_source)
+        menu.aboutToShow.connect(self.update_image_source_action)
+        menu.addSeparator()
         for caption,callback in [('导入成品',self.ui.import_images),('替换单张',self.ui.replace_one),('恢复移除图片',lambda:self.ui.restore_dialog.exec()),('图片版本与恢复',lambda:self.ui.version_dialog.exec())]:menu.addAction(caption,callback)
         self.gallery=Filmstrip();self.gallery.setFixedHeight(146)
         self.gallery.can_reorder=lambda:bool(self.ui.detail) and self.ui.host.future is None and not self.current_busy and not self.ui.copy.fill_locked and not self.ui.processing.running
@@ -658,6 +662,51 @@ class UnifiedPanel(QWidget):
 
     def selected_slot(self):
         row=self.gallery.currentRow();return self.slots[row] if 0<=row<len(self.slots) else None
+
+    def current_note_image_source(self, slot):
+        draft = self.ui.detail['draft']
+        return self.ui.host.service.note_image_source(
+            draft['track_id'], draft['source_version_id'], slot['source_asset_id'])
+
+    def update_image_source_action(self):
+        slot = self.selected_slot()
+        if not slot or not self.ui.detail:
+            label, enabled = '定位原图来源…', False
+        elif slot['source_asset_id']:
+            source = self.current_note_image_source(slot)
+            label = '原图来源 · 资料库中未找到该图'
+            if source:
+                title = ' '.join(source['title'].split()) or '未命名笔记'
+                title = (title[:28] + '…' if len(title)>28 else title).replace('&','&&')
+                label = f'定位原图来源 · 「{title}」第 {source["position"]} 张…'
+            enabled = bool(source)
+        else:
+            label = '查看原图来源 · 本地导入…'
+            enabled = any(version['origin']=='外部成品导入' for version in slot['versions'])
+        self.image_source_action.setText(label)
+        self.image_source_action.setEnabled(enabled and self.ui.host.future is None)
+
+    def locate_image_source(self):
+        slot = self.selected_slot()
+        if not slot or not self.ui.detail or self.ui.host.future is not None:
+            return
+        if slot['source_asset_id']:
+            source = self.current_note_image_source(slot)
+            if source:
+                self.ui.host.locate_note_image(source['note_id'],source['id'],slot['source_asset_id'])
+            return
+        try:
+            path, origin = self.ui.service.original_image(slot)
+        except (OSError, ValueError) as error:
+            self.flow.message.setText(str(error))
+            return
+        stored = self.ui.host.service.query('SELECT source FROM assets WHERE id=?',(origin['origin_asset_id'],))
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle('本地导入原图')
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(stored[0]['source'] if stored and stored[0]['source'] else str(path))
+        dialog.setIconPixmap(QPixmap(str(path)).scaled(160,160,Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        dialog.exec()
 
     def resolve_image_views(self,slots):
         """Use persisted candidate selection for both the large image and every thumbnail."""
@@ -951,7 +1000,9 @@ class UnifiedPanel(QWidget):
         self.recover_image.setEnabled(available and not busy)
         for edit in self.candidates.values():edit.setReadOnly(busy or not self.candidate)
         if busy:
-            if self.runtime.record and self.runtime.record['kind']=='copy':
+            if self.runtime.record and self.runtime.record['kind']=='reference':
+                self.status_label.setText('正在为商品选择参考图，选好后将继续本次制作。')
+            elif self.runtime.record and self.runtime.record['kind']=='copy':
                 self.status_label.setText(f'正在生成文案 · {self.runtime.elapsed} 秒 / {getattr(self.runtime,"limit",0)} 秒（本轮不生成图片）')
             elif self.runtime.running or self.queue:self.status_label.setText(f'正在生成图片 · {self.runtime.elapsed} 秒 / {getattr(self.runtime,"limit",0)} 秒 · 后续 {len(self.queue)} 张')
             else:self.status_label.setText('本篇在批量队列中，请查看批量进度。')

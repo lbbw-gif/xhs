@@ -246,7 +246,7 @@ class ResultMessage(QLabel):
 
 
 class ReferenceDialog(QDialog):
-    def __init__(self, parent, detail, config):
+    def __init__(self, parent, detail, config, catalog=()):
         super().__init__(parent); self.setWindowTitle('确认商品参考与修图要求'); self.resize(720,540)
         self.config = config; self.product_paths = list(config.get('product_paths', map(str,detail['product_paths'])))
         self.wearing_paths = list(config.get('wearing_paths',[]))
@@ -260,6 +260,10 @@ class ReferenceDialog(QDialog):
         clear = QPushButton('清空佩戴参考'); row.addWidget(clear); clear.clicked.connect(self.clear_wearing)
         self.remove_button=QPushButton('移除选中参考');row.addWidget(self.remove_button)
         self.remove_button.clicked.connect(self.remove_selected)
+        if catalog:
+            catalog_button = QPushButton('从千帆主图选择…')
+            row.addWidget(catalog_button)
+            catalog_button.clicked.connect(lambda: self.choose_catalog(catalog))
         self.count = QLabel(); layout.addWidget(self.count)
         form = QFormLayout(); layout.addLayout(form)
         self.size = QLineEdit(config.get('product_size',detail['product'].get('specs',''))); form.addRow('尺寸信息',self.size)
@@ -283,6 +287,32 @@ class ReferenceDialog(QDialog):
             if role=='product': self.product_paths=paths
             else: self.wearing_paths=paths
             self.refresh()
+
+    def choose_catalog(self, paths):
+        from .library_ui import Gallery
+        dialog = QDialog(self)
+        dialog.setWindowTitle('千帆主图')
+        layout = QVBoxLayout(dialog)
+        gallery = Gallery()
+        gallery.set_images(paths)
+        layout.addWidget(gallery)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+
+        def add(references):
+            current = gallery.currentItem()
+            if current:
+                path = current.data(Qt.UserRole)
+                if path not in self.product_paths and path not in self.wearing_paths:
+                    references.append(path)
+                    self.refresh()
+                dialog.accept()
+
+        for label, references in (('加入商品参考', self.product_paths), ('加入佩戴参考', self.wearing_paths)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _, target=references: add(target))
+            buttons.addWidget(button)
+        dialog.exec()
 
     def clear_wearing(self): self.wearing_paths=[]; self.refresh()
 
@@ -713,18 +743,19 @@ class SkillWorkspace(QWidget):
         previous.clicked.connect(lambda:show(-1));following.clicked.connect(lambda:show(1))
         show();dialog.exec()
 
-    def refresh_product_views(self):
+    def refresh_product_views(self, *, reload=True):
         host=self.ui.host;track=host.current_track()
         host.products=host.service.list_products(track)
         host.product_paths={p['id']:host.service.paths(p['images']) for p in host.products}
         host.render_lists()
-        if self.detail:self.ui.reload(self.detail['draft']['id'])
+        if reload and self.detail:self.ui.reload(self.detail['draft']['id'])
 
     def edit_references(self):
         if not self.detail or self.ui.host.future is not None or not self.ui.flush_copy():return
         track=self.ui.host.current_track();key=self.detail['draft']['id']
         detail=self.service.production.detail(track,key);product=detail['product']['id']
-        dialog=ReferenceDialog(self,detail,self.service.preferences(product))
+        from .qianfan_products import gallery_paths
+        dialog=ReferenceDialog(self,detail,self.service.preferences(product),gallery_paths(self.service.library,product))
         dialog.setWindowTitle('编辑商品参考、尺寸与要求')
         from . import manual_notes
         if manual_notes.ENABLED:dialog.setWindowTitle('编辑补充参考与要求')

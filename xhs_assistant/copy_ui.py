@@ -346,7 +346,7 @@ class CopyWorkbench(QDialog):
         if manual_notes.ENABLED:
             self.product_info.setText('手动笔记 · 不挂商品\n标题、正文和话题均可直接编辑。')
             self.product_info.setToolTip('参考图片可在图片制作中交给 Codex 修改或生成。')
-        self.product_gallery.set_images(detail['product_paths'])
+        self.product_gallery.set_images(detail.get('product_preview_paths', detail['product_paths']))
         active = [s for s in detail['slots'] if s['active']]; self.gallery.set_images([s['path'] for s in active])
         for i, slot in enumerate(active): self.gallery.item(i).setText(str(i+1)+' · '+('成品图' if slot['adopted_version_id'] else '参考图'))
         self.sources.setText('来源：'+'；'.join(LABELS[f]+' '+(state['sources'][f]['title'] or '无标题')[:18] if state['sources'][f] else LABELS[f]+' 未指定' for f in FIELDS))

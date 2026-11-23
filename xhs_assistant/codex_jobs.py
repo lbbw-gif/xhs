@@ -181,8 +181,12 @@ class CodexJobs:
             if not slots:
                 raise ValueError('请至少保留一张目标图片。')
             from . import manual_notes
+            gallery = []
             if not manual_notes.ENABLED and not config.get('product_paths'):
-                raise ValueError('请先补充商品参考图。')
+                from .qianfan_products import gallery as shelf_gallery
+                gallery = shelf_gallery(self.library, detail['product']['id'])
+                if not gallery or any(not item['asset'] for item in gallery):
+                    raise ValueError('请先补齐千帆主图或手动添加商品参考图。')
             key = uuid4().hex
             root = self.directory(key)
             (root/'input').mkdir(parents=True)
@@ -204,6 +208,9 @@ class CodexJobs:
                 instructions=config.get('instructions',''), product_size=config.get('product_size',''),
                 prompts=Copywriting(self.library).preferences(track)['prompts'], settings=settings,
                 manual=manual_notes.ENABLED)
+            if gallery:
+                request['reference_candidates'] = [copy(path, f'catalog-{index}')
+                    for index, path in enumerate(self.library.paths([item['asset'] for item in gallery]), 1)]
             write_json(root/'request.json', request)
             def save(c):
                 c.execute('UPDATE codex_batches SET active=0 WHERE draft_id=?', (draft,))
@@ -224,7 +231,7 @@ class CodexJobs:
                 raise ValueError('排队后图文已变化，请核对后重新提交。')
             if sha(self.directory(key)/'request.json') != batch['request_sha']:
                 raise ValueError('任务包输入清单已变化。')
-            if kind not in ('copy','image'):
+            if kind not in ('copy','image','reference'):
                 raise ValueError('未知 Codex 阶段。')
             request = json.loads(batch['request'])
             active={s['id']:s for s in detail['slots'] if s['active']}
@@ -247,6 +254,33 @@ class CodexJobs:
                 product=request['product'], references=request['references'], target=target,
                 instructions=request['instructions'], prompts=request['prompts'], manual=request['manual'])
             payload['product_size'] = request['product_size']
+            if request.get('reference_candidates'):
+                from .qianfan_products import selected
+                chosen = selected(self.library, batch['product_id'])
+                if kind == 'reference':
+                    if chosen:
+                        raise ValueError('该商品已有选图记录。')
+                    payload['references'] = request['reference_candidates']
+                    payload['target'] = None
+                    payload['copy_revision'] = current['revision']
+                else:
+                    if not chosen:
+                        raise ValueError('请先完成商品参考图选择。')
+                    from .skill_jobs import verify_image
+                    root = self.directory(key)
+                    for item in chosen:
+                        if item['role'] == 'wearing' and any(ref['role'] == 'wearing' for ref in request['references']):
+                            continue
+                        source, = self.library.paths([item['asset']])
+                        destination = root / 'input' / ('selected-' + item['asset'] + source.suffix)
+                        if not destination.exists():
+                            verify_image(source, item['asset'])
+                            shutil.copyfile(source, destination)
+                        verify_image(destination, item['asset'])
+                        payload['references'] = [*payload['references'], dict(
+                            role=item['role'], path=destination.relative_to(root).as_posix(), sha256=item['asset'])]
+            elif kind == 'reference':
+                raise ValueError('当前任务没有需要选择的千帆主图。')
             if kind == 'copy':
                 payload['copy_revision'] = current['revision']
             elif expected:
@@ -268,7 +302,13 @@ class CodexJobs:
             def save(c):
                 c.execute('BEGIN IMMEDIATE')
                 self.guard(c,batch,idle=True,slot=target['slot_id'],copy_revision=payload.get('copy_revision'))
-                if kind == 'image':
+                if kind == 'reference':
+                    if c.execute("""SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id
+                        WHERE b.product_id=? AND r.kind='reference' AND r.state IN ('queued','running')""",
+                                 (batch['product_id'],)).fetchone():
+                        from .codex_sessions import SessionDeferred
+                        raise SessionDeferred('正在为该商品选择参考图，请等待。')
+                if kind == 'image' or (kind == 'reference' and expected and expected.get('for_image')):
                     from .content_audits import status
                     started = c.execute("SELECT 1 FROM codex_rounds WHERE batch_id=? AND kind='image'", (key,)).fetchone()
                     if (expected or not started) and not status(c,batch['draft_id'])['copy']:
@@ -377,13 +417,17 @@ class CodexJobs:
             raise ValueError('本轮已收尾，拒绝迟到结果。')
         asset = None
         saved = None
+        choices = None
         if not error:
             self.compatible(batch)
             request = json.loads(record['request'])
             for field, expected in (('batch_id',batch['id']),('round_id',identity),('request_sha256',record['request_sha']),('kind',record['kind']),('slot_id',record['slot_id'])):
                 if result.get(field) != expected:
                     raise ValueError('返回身份不匹配：'+field)
-            if record['kind'] == 'image':
+            if record['kind'] == 'reference':
+                from .qianfan_products import reference_choices
+                choices = reference_choices(request['references'], result)
+            elif record['kind'] == 'image':
                 if any(result.get(f)!=request['values'][f] for f in FIELDS):
                     raise ValueError('图片阶段改变了已确认文案。')
                 if result.get('image_status')!='generated' or not result.get('saved_image'):
@@ -410,20 +454,27 @@ class CodexJobs:
                 raise ValueError('本轮已结束。')
             if not error:
                 copy_revision = request.get('copy_revision',batch['copy_revision'] if record['kind']=='copy' else None)
-                self.guard(c,batch,slot=request['target']['slot_id'],copy_revision=copy_revision)
-                from .codex_sessions import mark_seeded
-                mark_seeded(c,batch['id'])
+                self.guard(c,batch,slot=(request['target'] or {}).get('slot_id'),copy_revision=copy_revision)
+                if choices is not None:
+                    c.executemany('INSERT INTO qianfan_product_references VALUES (?,?,?,?)',
+                                  ((batch['product_id'], index, role, image)
+                                   for index, (role, image) in enumerate(choices)))
+                else:
+                    from .codex_sessions import mark_seeded
+                    mark_seeded(c,batch['id'])
                 if asset:
                     self.library.register(c,[asset])
                     candidate = uuid4().hex
                     c.execute('INSERT INTO codex_image_candidates VALUES (?,?,?,?,?,?,?)', (candidate,batch['id'],identity,record['slot_id'],asset['id'],None,now()))
                     c.execute('INSERT OR REPLACE INTO codex_image_choices VALUES (?,?,?,0,?)',(batch['id'],record['slot_id'],candidate,''))
-                else:
+                elif choices is None:
                     c.execute('INSERT INTO codex_copy_candidates VALUES (?,?,?,?,?,?,?)', (uuid4().hex,batch['id'],identity,encode(values),1,None,now()))
                     c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?',(copy_revision,batch['id']))
             stored_result={'process_started':False} if unstarted else result or {}
             c.execute('UPDATE codex_rounds SET state=?,result=?,error=?,updated=? WHERE id=?',('succeeded' if not error else state,encode(stored_result),error,now(),identity))
-            c.execute('UPDATE codex_batches SET state=?,message=?,updated=? WHERE id=?',('awaiting_review' if not error else state,'候选已返回，请审核' if not error else error,now(),batch['id']))
+            success_state, success_message = ('prepared', '商品参考图已保存') if choices else ('awaiting_review', '候选已返回，请审核')
+            c.execute('UPDATE codex_batches SET state=?,message=?,updated=? WHERE id=?',
+                      (success_state if not error else state, success_message if not error else error, now(), batch['id']))
             if unstarted:
                 from .codex_sessions import release_unused
                 release_unused(c, [batch['id']], launch_day)

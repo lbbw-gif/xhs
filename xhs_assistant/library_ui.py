@@ -172,7 +172,7 @@ class LibraryWidget(QWidget):
         button('清空勾选',lambda:self.check_notes(False),nt)
         self.delete_notes_button=button('删除勾选笔记',self.delete_notes,nt);nt.addStretch()
         self.note_count=QLabel('当前赛道共 0 篇笔记 · 已勾选 0 篇');nt.addWidget(self.note_count)
-        nv.addWidget(QLabel('对标笔记可重复使用；勾选后可删除未被任务引用的笔记。这里只显示当前赛道的资料。'))
+        nv.addWidget(QLabel('这里只显示当前赛道的对标笔记。删除笔记时可一并删除关联任务。'))
         ns=QSplitter();nv.addWidget(ns,1);self.note_list=QListWidget();ns.addWidget(self.note_list)
         nd=QWidget();ndv=QVBoxLayout(nd);self.version=QComboBox();ndv.addWidget(self.version)
         actions=QHBoxLayout();ndv.addLayout(actions)
@@ -196,7 +196,11 @@ class LibraryWidget(QWidget):
                 self.sampling_buttons[key]=action;self.sampling_labels[key]=hint;form.addRow(label,row)
             else:form.addRow(label,field)
         self.note_warning=QLabel();self.note_warning.setWordWrap(True);self.note_warning.setTextFormat(Qt.PlainText);ndv.addWidget(self.note_warning)
-        self.note_gallery=Gallery();ndv.addWidget(self.note_gallery);ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'对标笔记')
+        self.note_gallery=Gallery();ndv.addWidget(self.note_gallery)
+        self.delete_note_image_button=button('永久删除选中的来源图…',self.delete_note_image,ndv)
+        self.delete_note_image_button.setEnabled(False)
+        self.note_gallery.currentRowChanged.connect(lambda row: self.delete_note_image_button.setEnabled(row>=0))
+        ns.addWidget(nd);ns.setSizes([400,640]);self.tabs.addTab(note,'对标笔记')
         from .production_ui import ProductionWidget
         self.production=ProductionWidget(self);self.tabs.addTab(self.production,'制作与图文编排')
         from .operation_log_ui import OperationLogWidget
@@ -441,7 +445,7 @@ class LibraryWidget(QWidget):
         track=self.current_track()
         if not track: QMessageBox.information(self,'选择赛道','请先新建并选择一个赛道。')
         return track
-    def refresh_all(self,selected=None):
+    def refresh_all(self,selected=None,*,pushed=None):
         def finish(data):
             old=selected or self.current_track();self.shop.setText(data['shop']['name']);self.shop.setToolTip(data['shop']['name'])
             self.tracks.blockSignals(True);self.tracks.clear()
@@ -450,9 +454,9 @@ class LibraryWidget(QWidget):
             i=self.tracks.findData(old)
             if i>=0:self.tracks.setCurrentIndex(i)
             self.render_tracks(data['tracks'])
-            self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
+            self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh(pushed=pushed)
         self.busy(self.service.overview,finish)
-    def refresh(self,*args):
+    def refresh(self,*args,pushed=None):
         if hasattr(self,'plan_workspace') and self.plan_workspace.context != self.plan_workspace.current_context():
             if not self.plan_workspace.can_leave():
                 with QSignalBlocker(self.tracks):self.tracks.setCurrentIndex(self.tracks.findData(self.plan_workspace.context[1]))
@@ -475,7 +479,10 @@ class LibraryWidget(QWidget):
         def finish(value):
             self.products,self.notes,self.product_paths=value;self.render_lists()
             self.status.clear()
-            self.production.reload()
+            if pushed and pushed['track_id'] == track:
+                self.production.creation_finished([pushed['draft_id']], product_id=pushed['product_id'])
+            else:
+                self.production.reload()
         self.busy(load,finish)
     def render_lists(self,*args):
         # Clear/populate without selection signals starting a load for an outgoing item.
@@ -488,7 +495,7 @@ class LibraryWidget(QWidget):
         for p in self.products:
             if text and text not in (p['external_id']+' '+p['name']+' '+p['features']).casefold():continue
             item=QListWidgetItem((p['name'] or '未命名商品')+'\nID：'+p['external_id'])
-            paths=self.product_paths.get(p['id'],[])
+            paths=self.service.product_preview_paths(p, self.product_paths.get(p['id'],[]))
             item.setData(PRODUCT_ROLE, dict(name=p['name'],external_id=p['external_id'],paths=[str(path) for path in paths]))
             item.setToolTip((p['name'] or '未命名商品')+'\nID：'+p['external_id']+f'\n共 {len(paths)} 张图片；选中后在右侧查看全部图片')
             item.setData(Qt.UserRole,p);self.product_list.addItem(item)
@@ -510,8 +517,13 @@ class LibraryWidget(QWidget):
         item=self.product_list.currentItem()
         self.delete_product_button.setEnabled(item is not None)
         if not item:return
-        p=item.data(Qt.UserRole);self.product_detail.setText((p['name'] or '未命名商品')+'\n商品 ID：'+p['external_id']+'\n\n特征：'+p['features']+'\n规格：'+p['specs'])
-        self.product_gallery.set_images(self.product_paths.get(p['id'],[]))
+        p=item.data(Qt.UserRole)
+        from .qianfan_products import gallery_paths
+        catalog = gallery_paths(self.service, p['id'])
+        paths = list(dict.fromkeys([*catalog, *self.product_paths.get(p['id'], [])]))
+        summary = f'\n千帆主图：{len(catalog)} 张' if catalog else ''
+        self.product_detail.setText((p['name'] or '未命名商品')+'\n商品 ID：'+p['external_id']+summary+'\n\n特征：'+p['features']+'\n规格：'+p['specs'])
+        self.product_gallery.set_images(paths)
     def clear_note_detail(self):
         self.detail_generation+=1
         self.versions=[];self.version_paths=[]
@@ -533,21 +545,49 @@ class LibraryWidget(QWidget):
                  if self.note_list.item(i).checkState()==Qt.Checked]
         if not records:self.status.setText('请先勾选要删除的对标笔记。');return
         track=self.current_track();keys=[r['id'] for r in records]
+        tasks=self.service.linked_note_tasks(keys)
         prompt=QMessageBox(self);prompt.setWindowTitle('删除对标笔记');prompt.setIcon(QMessageBox.Warning)
         prompt.setTextFormat(Qt.PlainText)
         prompt.setText(f'确定删除 {len(keys)} 篇对标笔记及全部历史版本？\n\n'+
                        '\n'.join((r['title'] or '无标题') for r in records[:8])+
-                       '\n\n图片文件和原始导入文件保留。仍被任务引用时整批不删除。删除后无法直接撤销。')
-        prompt.setDetailedText('\n'.join(r['external_id']+' · '+(r['title'] or '无标题') for r in records))
-        yes=prompt.addButton('删除笔记',QMessageBox.AcceptRole);cancel=prompt.addButton('取消',QMessageBox.RejectRole)
+                       (f'\n\n同时删除 {len(tasks)} 个关联任务及本地制作和发布记录，详见下方。'
+                        '\n图片文件和小红书上的帖子会保留。' if tasks else '\n\n图片文件和原始导入文件会保留。')+
+                       '\n删除后无法直接撤销。')
+        details='\n'.join(r['external_id']+' · '+(r['title'] or '无标题') for r in records)
+        if tasks:
+            details+='\n\n关联任务\n'+'\n'.join(t['id'][:8]+' · '+(t['title'] or '未填写标题') for t in tasks)
+        prompt.setDetailedText(details)
+        yes=prompt.addButton('删除笔记及任务' if tasks else '删除笔记',QMessageBox.AcceptRole)
+        cancel=prompt.addButton('取消',QMessageBox.RejectRole)
         prompt.setDefaultButton(cancel);prompt.setEscapeButton(cancel);prompt.exec()
         if prompt.clickedButton()!=yes:return
         def success(count):
             self.refresh()
-            QMessageBox.information(self,'删除完成',f'已删除 {count} 篇对标笔记，图片文件已保留。')
-        self.busy(lambda:self.service.delete_notes(track,keys),success,operation='删除对标笔记')
+            if tasks:
+                self.publish_workspace.refresh()
+                self.qianfan.refresh()
+            message=f'已删除 {count} 篇对标笔记'
+            if tasks:
+                message+=f'和 {len(tasks)} 个关联任务'
+            QMessageBox.information(self,'删除完成',message+'。')
+        self.busy(lambda:self.service.delete_notes(track,keys,confirmed_tasks=[t['id'] for t in tasks]),
+                  success,operation='删除对标笔记')
 
-    def show_note(self,*args):
+    def locate_note_image(self, note_id, version, asset):
+        if self.future is not None or not self.navigate('对标笔记'):
+            return
+        self.search.clear()
+        for row in range(self.note_list.count()):
+            item = self.note_list.item(row)
+            if item.data(Qt.UserRole)['id'] == note_id:
+                with QSignalBlocker(self.note_list):
+                    self.note_list.setCurrentRow(row)
+                self.note_list.scrollToItem(item)
+                self.show_note(source_version=version, source_asset=asset)
+                return
+        self.status.setText('当前资料库找不到这篇来源笔记。')
+
+    def show_note(self,*args,source_version=None,source_asset=None):
         self.clear_note_detail()
         item=self.note_list.currentItem()
         if not item:return
@@ -564,7 +604,19 @@ class LibraryWidget(QWidget):
                     or current is None or current.data(Qt.UserRole)['id']!=key):return
             self.versions,self.version_paths,self.note_sampling=data;self.version.blockSignals(True);self.version.clear()
             for i,v in enumerate(self.versions):self.version.addItem(('最新版本' if i==0 else '历史版本')+' · '+v['created'][:19])
+            if source_version:
+                index = next((i for i, v in enumerate(self.versions) if v['id']==source_version), -1)
+                if index >= 0:
+                    self.version.setCurrentIndex(index)
             self.version.blockSignals(False);self.show_version()
+            if source_asset and self.version.currentIndex() >= 0:
+                assets = json.loads(self.versions[self.version.currentIndex()]['images'])
+                if source_asset in assets:
+                    self.note_gallery.setCurrentRow(assets.index(source_asset))
+                    self.note_gallery.scrollToItem(self.note_gallery.currentItem())
+                    self.note_gallery.setFocus()
+                else:
+                    self.status.setText('这张来源图已从资料库移除。')
         self.busy(work,finish)
     def show_version(self,*args):
         i=self.version.currentIndex()
@@ -579,6 +631,40 @@ class LibraryWidget(QWidget):
             control.setText('移出随机池' if enabled else '恢复随机');control.setEnabled(i==0)
             self.sampling_labels[field].setText('参与随机' if enabled else '已移出随机池')
         self.note_gallery.set_images(self.version_paths[i])
+
+    def delete_note_image(self):
+        index, row = self.version.currentIndex(), self.note_gallery.currentRow()
+        if self.future is not None or not 0 <= index < len(self.versions) or row < 0:
+            return
+        version = self.versions[index]
+        assets = json.loads(version['images'])
+        if row >= len(assets):
+            return
+        asset = assets[row]
+        prompt = QMessageBox(QMessageBox.Warning, '永久删除来源图',
+            f'从「{version["title"] or "未命名笔记"}」的全部版本永久删除所选来源图？\n'
+            '该笔记以后取材时将跳过此图。其他笔记和已建立的任务保留各自引用。此操作无法撤销。',
+            parent=self)
+        prompt.setTextFormat(Qt.PlainText)
+        pixmap = QPixmap(str(self.version_paths[index][row]))
+        if not pixmap.isNull():
+            prompt.setIconPixmap(pixmap.scaled(128,128,Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        remove = prompt.addButton('永久删除',QMessageBox.DestructiveRole)
+        cancel = prompt.addButton('取消',QMessageBox.RejectRole)
+        prompt.setDefaultButton(cancel)
+        prompt.setEscapeButton(cancel)
+        prompt.exec()
+        if prompt.clickedButton() != remove:
+            return
+        track, key = self.current_track(), version['note_id']
+
+        def done(result):
+            changed, failed = result
+            self.reload_edited_note(key)
+            self.status.success(f'已从来源笔记的 {changed} 个版本中删除该图。'
+                                + ('本地文件清理失败。' if failed else ''))
+
+        self.busy(lambda:self.service.delete_note_image(track,key,version['id'],asset),done,operation='删除来源图')
 
     def toggle_sampling(self,field):
         if self.future is not None or self.version.currentIndex()!=0 or not self.versions:return

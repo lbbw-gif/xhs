@@ -128,6 +128,14 @@ class Library:
     def list_products(self, track):
         return self.query('SELECT * FROM products WHERE track_id=? ORDER BY updated DESC,id',(track,))
 
+    def product_preview_paths(self, product, references=None):
+        if references is None:
+            references = self.paths(product['images'])
+        if references:
+            return references
+        from .qianfan_products import gallery_paths
+        return gallery_paths(self, product['id'])
+
     def delete_product(self, track, product_id):
         """Remove an unused product and its unreferenced managed images."""
         def delete(c):
@@ -152,6 +160,10 @@ class Library:
                                    (product_id,)).fetchone()
             settings = json.loads(preference[0]) if preference else {}
             candidates = set(json.loads(product[0]))
+            candidates.update(asset for asset, in c.execute(
+                'SELECT asset FROM qianfan_product_images WHERE product_id=? AND asset IS NOT NULL', (product_id,)))
+            candidates.update(asset for asset, in c.execute(
+                'SELECT asset FROM qianfan_product_references WHERE product_id=?', (product_id,)))
             candidates.update(settings.get('product_assets', ()))
             candidates.update(settings.get('wearing_assets', ()))
             c.execute('DELETE FROM skill_preferences WHERE product_id=?', (product_id,))
@@ -215,8 +227,23 @@ class Library:
             FROM notes n JOIN note_versions v ON v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id)
             WHERE n.track_id=? ORDER BY v.rowid DESC''',(track,))
 
-    def delete_notes(self, track, keys):
-        """Delete confirmed unused notes and all versions; never remove image files."""
+    @staticmethod
+    def _linked_note_tasks(c, keys):
+        return rows(c, '''WITH chosen AS (
+                SELECT id FROM note_versions WHERE note_id IN (SELECT value FROM json_each(?))
+            ), linked AS (
+                SELECT id FROM drafts WHERE source_version_id IN (SELECT id FROM chosen)
+                UNION SELECT draft_id FROM draft_sources WHERE version_id IN (SELECT id FROM chosen)
+            )
+            SELECT d.id, COALESCE(cd.title,'') AS title FROM linked
+            JOIN drafts d ON d.id=linked.id LEFT JOIN copy_drafts cd ON cd.draft_id=d.id
+            ORDER BY d.created,d.id''', (encode(keys),))
+
+    def linked_note_tasks(self, keys):
+        return self.db.submit(lambda c:self._linked_note_tasks(c, keys)).result()
+
+    def delete_notes(self, track, keys, *, confirmed_tasks=None):
+        """Delete the selected notes and any explicitly confirmed linked task records."""
         keys=list(dict.fromkeys(keys))
         if not keys:raise ValueError('请先勾选对标笔记。')
         def delete(c):
@@ -224,13 +251,14 @@ class Library:
             for key in keys:
                 if not c.execute('SELECT 1 FROM notes WHERE id=? AND track_id=?',(key,track)).fetchone():
                     raise ValueError('笔记不存在或不属于当前赛道，请刷新后重试。')
-                linked=c.execute('SELECT d.id FROM drafts d JOIN note_versions v ON v.id=d.source_version_id '
-                                 'WHERE v.note_id=?',(key,)).fetchall()
-                linked += c.execute('SELECT s.draft_id FROM draft_sources s JOIN note_versions v ON v.id=s.version_id WHERE v.note_id=?',(key,)).fetchall()
-                if linked:
-                    raise ValueError(f'所勾选笔记仍被 {len(linked)} 个任务引用（'+
-                                     '、'.join(r[0][:8] for r in linked[:5])+ '）。整批未删除。'
-                                     '请到内容制作将筛选设为“全部”、清空搜索，先处理这些任务；已发布或待核实任务的来源资料需保留。')
+            linked = [row['id'] for row in self._linked_note_tasks(c, keys)]
+            if confirmed_tasks is None and linked:
+                raise ValueError(f'所勾选笔记仍被 {len(linked)} 个任务引用，整批未删除。')
+            if confirmed_tasks is not None and set(confirmed_tasks) != set(linked):
+                raise ValueError('关联任务已变化，整批未删除。请重新确认删除范围。')
+            if linked:
+                from .production import Production
+                Production(self).delete_task_records(c, track, linked, source_cascade=True)
             for key in keys:
                 c.execute('DELETE FROM note_versions WHERE note_id=?',(key,))
                 c.execute('DELETE FROM notes WHERE id=?',(key,))
@@ -239,6 +267,43 @@ class Library:
 
     def note_versions(self, note_id):
         return self.query('SELECT * FROM note_versions WHERE note_id=? ORDER BY rowid DESC',(note_id,))
+
+    def note_image_source(self, track, version, asset):
+        found = self.query('''SELECT v.id, v.note_id, v.title, v.images FROM note_versions v
+            JOIN notes n ON n.id=v.note_id WHERE v.id=? AND n.track_id=?''', (version, track))
+        if found and asset in json.loads(found[0]['images']):
+            source = found[0]
+            return dict(source, position=json.loads(source['images']).index(asset) + 1)
+        return None
+
+    def delete_note_image(self, track, note_id, version, asset):
+        """Remove the selected asset from every version of this one reference note."""
+        def remove(c):
+            c.execute('BEGIN IMMEDIATE')
+            source = c.execute('''SELECT v.images FROM note_versions v JOIN notes n ON n.id=v.note_id
+                WHERE v.id=? AND n.id=? AND n.track_id=?''', (version, note_id, track)).fetchone()
+            if not source or asset not in json.loads(source[0]):
+                raise ValueError('来源图片已变化，请重新选择。')
+            changed = 0
+            versions = c.execute('SELECT id,images,warnings FROM note_versions WHERE note_id=?', (note_id,)).fetchall()
+            for version_id, images_json, warnings_json in versions:
+                images = json.loads(images_json)
+                if asset not in images:
+                    continue
+                remaining = [item for item in images if item != asset]
+                warnings = json.loads(warnings_json)
+                if not remaining and '无图片，可稍后补充' not in warnings:
+                    warnings.append('无图片，可稍后补充')
+                c.execute('UPDATE note_versions SET images=?,warnings=? WHERE id=?',
+                          (encode(remaining), encode(warnings), version_id))
+                changed += 1
+            paths, _ = self.remove_unreferenced_assets(c, {asset})
+            return changed, paths
+
+        with self.lock:
+            changed, paths = self.db.submit(remove).result()
+            _, failed = self.unlink_managed_images(paths)
+        return changed, bool(failed)
 
     def sampling_state(self, track, note_id):
         from .field_sampling import state

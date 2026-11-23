@@ -3,7 +3,7 @@ import time
 from threading import Event
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox
 from PySide6.QtCore import Qt
 from PIL import Image
 
@@ -33,6 +33,53 @@ def seed(w, tmp_path, *, external_id='00001'):
     w.service.import_items(track, [Candidate('note', 'n1', '参考笔记', '原文', images=[ImageInput(p) for p in photos[:2]], source_key='n1', fingerprint='v1')])
     w.refresh_all(track); settle(w)
     return track, other, product, photos
+
+
+def test_image_management_locates_and_removes_exact_source(tmp_path, monkeypatch):
+    window = MainWindow(Runtime(tmp_path/'data'))
+    host, ui = window.library, window.library.production
+    try:
+        track, _, product, paths = seed(host, tmp_path)
+        note, = host.service.list_notes(track)
+        original, = host.service.note_versions(note['id'])
+        draft, = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 1))
+        asset = ui.service.detail(track, draft)['slots'][1]['source_asset_id']
+        host.service.save_note(track, note['id'], original['id'], '新版标题', '正文', '', '')
+        host.service.import_items(track, [Candidate('note', 'other', '另一篇笔记', '正文',
+            images=[ImageInput(paths[1])], source_key='other', fingerprint='v1')])
+        host.refresh_all(track)
+        settle(host)
+        ui.reload(draft)
+        settle(host)
+        assert host.navigate('任务编排')
+        panel = ui.content_flow.panel
+        panel.gallery.setCurrentRow(1)
+        panel.update_image_source_action()
+        assert panel.image_source_action.isEnabled() and '第 2 张' in panel.image_source_action.text()
+        panel.image_source_action.trigger()
+        settle(host)
+        assert host.navigation.current == '对标笔记'
+        assert host.versions[host.version.currentIndex()]['id'] == original['id']
+        assert host.note_gallery.currentRow() == 1
+
+        def choose(dialog, role):
+            next(button for button in dialog.buttons() if dialog.buttonRole(button)==role).click()
+
+        monkeypatch.setattr(QMessageBox, 'exec', lambda dialog: choose(dialog, QMessageBox.RejectRole))
+        host.delete_note_image_button.click()
+        assert host.note_gallery.count() == 2
+        monkeypatch.setattr(QMessageBox, 'exec', lambda dialog: choose(dialog, QMessageBox.DestructiveRole))
+        host.delete_note_image_button.click()
+        settle(host)
+        assert host.note_gallery.count() == 1
+        assert all(asset not in v['images'] for v in host.service.note_versions(note['id']))
+        other = next(row for row in host.service.list_notes(track) if row['id']!=note['id'])
+        assert asset in other['images']
+        assert ui.service.detail(track, draft)['slots'][1]['source_asset_id'] == asset
+        assert host.service.paths([asset])[0].is_file()
+    finally:
+        window.close()
+        host.close_service()
 
 
 def test_library_search_does_not_hide_tasks_or_change_selection(tmp_path):

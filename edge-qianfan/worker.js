@@ -90,3 +90,20 @@ chrome.storage.local.get('binding').then(saved => {
   binding ??= saved.binding;
   connect();
 });
+
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (!['push_store', 'push_product', 'push_status'].includes(message?.method) ||
+      !sender.tab || sender.frameId !== 0 ||
+      sender.url?.split(/[?#]/)[0] !== 'https://ark.xiaohongshu.com/app-item/list/shelf') return;
+  const sendProduct = async () => {
+    const saved = await chrome.storage.local.get('binding');
+    binding ??= saved.binding;
+    if (!binding) return {state: 'unavailable', error: '请先在扩展设置中绑定小红书助手。'};
+    const {method, id, store, product} = message;
+    return native(method, {id, store, product});
+  };
+  sendProduct().then(reply, () => reply({
+    state: 'unavailable', error: '无法连接小红书助手，请核对千帆扩展绑定。'
+  }));
+  return true;
+});

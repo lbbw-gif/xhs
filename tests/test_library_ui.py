@@ -172,11 +172,17 @@ def test_notes_delete_ui_then_product_and_track_complete_flow(tmp_path,monkeypat
         settle(w);track=w.service.save_track('完整清理')
         w.service.import_items(track,[Candidate('note','n','对标','正文',source_key='n',fingerprint='v1')])
         product=w.service.save_product(track,'p');p=Production(w.service)
-        keys=p.create_plan(p.preview(track,product,'spread',5,1))
+        keys=p.create_plan(p.preview(track,product,'spread',5,2))
+        w.service.db.submit(lambda c: c.execute(
+            'INSERT INTO publication_records VALUES (?,?,?,?,?)',
+            ('sent',keys[1],'succeeded','{}','now'))).result()
         w.refresh_all(track);settle(w)
         messages=[];accepted=False
         def confirm(dialog):
             assert dialog.defaultButton().text()=='取消'
+            if dialog.windowTitle()=='删除对标笔记':
+                assert '2 个关联任务' in dialog.text()
+                assert all(key[:8] in dialog.detailedText() for key in keys)
             next(b for b in dialog.buttons() if (dialog.buttonRole(b)==QMessageBox.AcceptRole if accepted else b.text()=='取消')).click()
             return 0
         monkeypatch.setattr(QMessageBox,'exec',confirm)
@@ -186,10 +192,8 @@ def test_notes_delete_ui_then_product_and_track_complete_flow(tmp_path,monkeypat
         w.check_notes(True);w.delete_notes();settle(w)
         assert w.note_list.count()==1
         accepted=True;w.delete_notes();settle(w)
-        assert '任务引用' in messages[-1] and keys[0][:8] in messages[-1]
-        ui=w.production;ui.check_tasks(True);ui.delete_checked_tasks();settle(w)
-        w.note_list.setCurrentRow(0);settle(w);w.check_notes(True)
-        w.delete_notes();settle(w)
+        assert not messages and not p.list_drafts(track)
+        assert not w.service.query('SELECT * FROM publication_records')
         assert w.note_list.count()==0 and w.note_text.toPlainText()=='' and w.note_gallery.count()==0
         w.product_list.setCurrentRow(0);w.delete_product();settle(w)
         w.refresh_managed_tracks();assert w.track_list.item(0,1).text()=='0'

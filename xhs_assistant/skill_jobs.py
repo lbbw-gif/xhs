@@ -113,6 +113,12 @@ class SkillJobs:
         if record and not manual_notes.ENABLED:
             value['product_paths']=list(map(str,self.library.paths(json.loads(record[0]['images']))))
             value['product_size']=record[0]['specs']
+            if not value['product_paths']:
+                from .qianfan_products import selected
+                chosen = selected(self.library, product)
+                value['product_paths'] = list(map(str, self.library.paths([item['asset'] for item in chosen if item['role'] == 'product'])))
+                if not value.get('wearing_paths'):
+                    value['wearing_paths'] = list(map(str, self.library.paths([item['asset'] for item in chosen if item['role'] == 'wearing'])))
         return value
 
     def save_references(self, track, product_id, config):

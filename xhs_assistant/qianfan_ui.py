@@ -1,7 +1,11 @@
 """Browse the local platform ledger and confirm a candidate against a draft."""
 from datetime import date, datetime
 from difflib import SequenceMatcher
+from hashlib import sha256
 import json
+import os
+import sys
+from time import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
@@ -41,6 +45,7 @@ class QianfanWidget(QWidget):
         self.auto_retry_after = None
         self.timer = QTimer(self, interval=5000)
         self.timer.timeout.connect(self.poll)
+        self.timer.timeout.connect(self.poll_products)
         self.timer.start()
 
     def settings(self):
@@ -161,6 +166,81 @@ class QianfanWidget(QWidget):
                 # A launch or result-processing error may leave no database run.
                 self.auto_retry_after = moment + edge.RETRY_INTERVAL
                 self.start(target)
+
+    def poll_products(self):
+        from . import manual_notes
+        if manual_notes.ENABLED or os.environ.get('XHS_OFFLINE_SERVICES') == '1':
+            return
+        settings = self.settings()
+        if not settings.get('store') or not edge.valid_binding(settings.get('binding')):
+            return
+        try:
+            root = edge.mailbox()
+            extension = settings.get('extension')
+            inbox = edge.product_inbox(root, extension, settings['binding'])
+            if not edge.owns_product_bridge(root, extension):
+                return
+            library = self.host.service
+            target = sha256(str(library.root).encode()).hexdigest()
+            ready = inbox / 'ready.json'
+            receiver = {'target': target, 'store': settings['store'], 'program': sys.executable}
+            if not ready.is_file() or json.loads(ready.read_text(encoding='utf-8')) != receiver:
+                edge.write_json(ready, receiver)
+            else:
+                ready.touch()
+            if self.host.future is not None:
+                return
+            for receipt in inbox.glob('*.result'):
+                if time() - receipt.stat().st_mtime > 86400:
+                    receipt.unlink(missing_ok=True)
+            for queued in sorted(inbox.glob('*.request'), key=lambda path: path.stat().st_mtime):
+                envelope = json.loads(queued.read_text(encoding='utf-8'))
+                if envelope.get('target') != target:
+                    continue
+                receipt = queued.with_suffix('.result')
+                if receipt.is_file():
+                    queued.unlink(missing_ok=True)
+                    continue
+                if time() - queued.stat().st_mtime > 600:
+                    stored = library.query('SELECT draft_id FROM qianfan_product_pushes WHERE id=?', (queued.stem,))
+                    result = ({'state': 'done', 'draft_id': stored[0]['draft_id']} if stored else
+                              {'state': 'failed', 'error': '接收超时，请重新推送。'})
+                    edge.write_json(receipt, result)
+                    queued.unlink(missing_ok=True)
+                    continue
+                track = self.host.current_track()
+
+                def work():
+                    from .qianfan_products import push
+                    return push(library, track, queued.stem, envelope['product'])
+
+                def reply(value):
+                    edge.write_json(receipt, value)
+                    queued.unlink(missing_ok=True)
+
+                def done(value):
+                    reply({'state': 'done', 'draft_id': value['draft_id']})
+                    if value['product_id'] and not self.host.current_track():
+                        self.host.refresh_all(value['track_id'], pushed=value)
+                        return
+                    if value['track_id'] == self.host.current_track() and value['product_id']:
+                        self.host.production.skill_workspace.refresh_product_views(reload=False)
+                        self.host.production.creation_finished([value['draft_id']], product_id=value['product_id'])
+                    track_name = library.query('SELECT name FROM tracks WHERE id=?', (value['track_id'],))
+                    label = track_name[0]['name'] if track_name else ''
+                    self.host.status.setText(f'千帆商品已加入「{label}」的任务清单。')
+
+                def failed(exc):
+                    stored = library.query('SELECT draft_id FROM qianfan_product_pushes WHERE id=?', (queued.stem,))
+                    if stored:
+                        reply({'state': 'done', 'draft_id': stored[0]['draft_id']})
+                    else:
+                        reply({'state': 'failed', 'error': str(exc)})
+
+                self.host.busy(work, done, failed)
+                break
+        except (OSError, ValueError, KeyError) as exc:
+            self.status.setText(str(exc))
 
     def show_preview(self, entries):
         self.table.setRowCount(len(entries))

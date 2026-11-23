@@ -523,10 +523,10 @@ class ProductionWidget(QWidget):
         self.summary.clear()
         self.empty_tasks.show()
 
-    def reload(self, selected=None):
+    def reload(self, selected=None, *, product_id=None):
         if not self.flush_copy(): return
         if selected is None: selected = self.copy.key
-        track = self.host.current_track(); product = self.products.currentData()
+        track = self.host.current_track(); product = product_id or self.products.currentData()
         self.clear()
         if not track: return
         service = self.service
@@ -536,7 +536,7 @@ class ProductionWidget(QWidget):
             products = self.host.service.list_products(track)
             if manual_notes.ENABLED: products=[p for p in products if p['id']=='manual-notes:'+track]
             return products, service.list_drafts(track), {p['id']: service.statistics(track, p['id']) for p in products}, {
-                p['id']: self.host.service.paths(p['images']) for p in products}, self.host.service.db.get('last_content_product:'+track)
+                p['id']: self.host.service.product_preview_paths(p) for p in products}, self.host.service.db.get('last_content_product:'+track)
         def finish(value):
             if track != self.host.current_track(): return
             products, self.records, self.stats, paths, remembered = value
@@ -623,13 +623,13 @@ class ProductionWidget(QWidget):
         self.host.plan_form.result.setText('创建后直接进入任务编排，逐篇编辑或重新取材。')
         self.host.plan_form.exec()
 
-    def creation_finished(self, keys):
+    def creation_finished(self, keys, *, product_id=None):
         with QSignalBlocker(self.search), QSignalBlocker(self.task_filter):
             self.search.clear()
             self.task_filter.setCurrentIndex(self.task_filter.findData('制作中'))
         with QSignalBlocker(self.queue_only): self.queue_only.setChecked(False)
         self.active_filter='制作中'; self.active_queue_only=False
-        self.reload(keys[0])
+        self.reload(keys[0], product_id=product_id)
 
     def resample(self, kind):
         if self.host.future is not None or not self.detail or not self.flush_copy():return

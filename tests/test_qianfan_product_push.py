@@ -1,0 +1,312 @@
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+from uuid import uuid4
+
+import pytest
+from PIL import Image
+from PySide6.QtGui import QPixmap
+from playwright.sync_api import expect, sync_playwright
+
+from offline_browser import OfflineBrowser, launch_offline
+from test_codex_formal import fake, wait
+from test_codex_queue import pump
+from test_production_ui import settle
+from xhs_assistant import qianfan_edge as edge
+from xhs_assistant import qianfan_products
+from xhs_assistant.app import MainWindow
+from xhs_assistant.codex_queue import CodexQueue
+from xhs_assistant.codex_runtime import CodexRuntime, settings
+from xhs_assistant.importers import Candidate, ImageInput
+from xhs_assistant.library import Library, sha
+from xhs_assistant.product_widgets import PRODUCT_ROLE
+from xhs_assistant.qianfan_products import gallery, push, selected
+from xhs_assistant.storage import Runtime
+
+
+@pytest.fixture
+def sample(tmp_path):
+    runtime = Runtime(tmp_path / 'data')
+    library = Library(runtime)
+    track = library.save_track('测试耳饰')
+    images = {}
+    for number, color in enumerate(('red', 'blue', 'green', 'yellow', 'purple'), 1):
+        image = tmp_path / f'material-{number}.jpg'
+        Image.new('RGB', (32, 48), color).save(image)
+        images[image.stem] = image
+    source = ImageInput(str(images['material-1']))
+    library.import_items(track, [Candidate(
+        'note', 'sample', '试用耳饰', '这是一篇测试文案。', images=[source], source_key='sample', fingerprint='v1')])
+    product = {'id': 'a' * 24, 'name': '测试商品', 'images': list(images)}
+    downloads = []
+
+    def fetch(material, path):
+        downloads.append(material)
+        path.write_bytes(images[material].read_bytes())
+
+    yield library, track, images, product, downloads, fetch
+    runtime.close()
+
+
+def test_retry_and_reuse_existing_product_without_replacing_references(sample):
+    library, track, images, product, downloads, fetch = sample
+    key = library.save_product(track, product['id'], '手工商品', specs='2 cm',
+                               images=[ImageInput(str(images['material-1'])), ImageInput(str(images['material-3']))])
+    request_id = uuid4().hex
+
+    def interrupted(material, path):
+        if material == 'material-2':
+            raise OSError('synthetic interruption')
+        fetch(material, path)
+
+    with pytest.raises(ValueError, match='还有 1 张'):
+        push(library, track, request_id, product, fetch=interrupted)
+    assert not library.query('SELECT id FROM drafts')
+    receipt = push(library, track, request_id, product, fetch=fetch)
+    assert downloads == ['material-1', 'material-3', 'material-4', 'material-5', 'material-2']
+    assert push(library, track, request_id, product, fetch=fetch) == receipt
+    assert len(library.query('SELECT id FROM drafts')) == 1
+    assert [row['asset'] for row in gallery(library, key)] == [sha(image) for image in images.values()]
+    previous, = library.list_products(track)
+    assert previous['name'] == '手工商品' and previous['specs'] == '2 cm'
+    assert json.loads(previous['images']) == [sha(images[key]) for key in ('material-1', 'material-3')]
+
+
+def test_native_product_request_honors_binding_and_waits_for_receipt(tmp_path, monkeypatch):
+    extension, binding = 'a' * 32, 'b' * 32
+    key = uuid4().hex
+    inbox = edge.product_inbox(tmp_path, extension, binding)
+    edge.write_json(inbox / 'ready.json', {'store': '测试店铺', 'target': 'test-target'})
+    product = {'id': 'a' * 24, 'name': '耳饰', 'images': ['material-1'], 'published_count': 123}
+    message = dict(method='push_product', id=key, store='测试店铺', product=product)
+    assert edge.request(tmp_path, extension, 'c' * 32, message)['state'] == 'unavailable'
+    assert edge.request(tmp_path, extension, binding, {**message, 'store': '另一店铺'})['state'] == 'failed'
+    assert edge.request(tmp_path, extension, binding, message) == {'state': 'queued'}
+    queued = json.loads((inbox / f'{key}.request').read_text(encoding='utf-8'))
+    assert set(queued['product']) == {'id', 'name', 'images'}
+    assert edge.request(tmp_path, extension, binding, {'method': 'push_status', 'id': key}) == {'state': 'queued'}
+    edge.write_json(inbox / f'{key}.result', {'state': 'done', 'draft_id': 'test-draft'})
+    assert edge.request(tmp_path, extension, binding, message)['state'] == 'done'
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    edge.write_json(tmp_path / 'native-host.json', {'path': 'other.exe', 'allowed_origins': [f'chrome-extension://{extension}/']})
+    assert edge.request(tmp_path, extension, binding, {'method': 'push_store'})['state'] == 'unavailable'
+    edge.write_json(tmp_path / 'native-host.json', {'path': sys.executable, 'allowed_origins': [f'chrome-extension://{extension}/']})
+    assert edge.request(tmp_path, extension, binding, {'method': 'push_store'})['state'] == 'unavailable'
+    edge.write_json(inbox / 'ready.json', {'store': '测试店铺', 'target': 'test-target', 'program': sys.executable})
+    assert edge.request(tmp_path, extension, binding, {'method': 'push_store'})['state'] == 'ready'
+
+
+def test_status_preserves_slow_requests_and_reads_receipt_after_queue_drains(tmp_path, monkeypatch):
+    extension, binding, key = 'a' * 32, 'b' * 32, uuid4().hex
+    inbox = edge.product_inbox(tmp_path, extension, binding)
+    pending = inbox / f'{key}.request'
+    receipt = pending.with_suffix('.result')
+    message = {'method': 'push_status', 'id': key}
+    assert edge.request(tmp_path, extension, binding, message)['state'] == 'unknown'
+    edge.write_json(pending, {})
+    os.utime(pending, (edge.epoch() - 601,) * 2)
+    assert edge.request(tmp_path, extension, binding, message) == {'state': 'queued'}
+
+    original_is_file = Path.is_file
+    done = {'state': 'done', 'draft_id': 'test-draft'}
+
+    def drain(path):
+        if path == pending:
+            edge.write_json(receipt, done)
+            pending.unlink()
+        return original_is_file(path)
+
+    monkeypatch.setattr(Path, 'is_file', drain)
+    assert edge.request(tmp_path, extension, binding, message) == done
+
+
+@pytest.mark.parametrize('empty_library', [False, True])
+def test_desktop_receives_push_and_selects_created_task(sample, tmp_path, monkeypatch, empty_library):
+    library, track, images, product, _, fetch = sample
+    if empty_library:
+        library = Library(Runtime(tmp_path / 'empty'))
+        track = None
+    monkeypatch.delenv('XHS_OFFLINE_SERVICES')
+    mailbox = tmp_path / 'mailbox'
+    monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+    monkeypatch.setattr(qianfan_products, 'push',
+                        lambda lib, target, key, data: push(lib, target, key, data, fetch=fetch))
+    extension, binding = 'a' * 32, 'b' * 32
+    library.db.set('qianfan_edge', json.dumps(dict(store='测试店铺', extension=extension, binding=binding)))
+    window = MainWindow(library.runtime)
+    host = window.library
+    try:
+        settle(host)
+        assert host.current_track() == track
+        host.qianfan.poll_products()
+        key = uuid4().hex
+        message = dict(method='push_product', id=key, store='测试店铺', product=product)
+        assert edge.request(mailbox, extension, binding, message) == {'state': 'queued'}
+        inbox = edge.product_inbox(mailbox, extension, binding)
+        request_path = inbox / f'{key}.request'
+        envelope = json.loads(request_path.read_text(encoding='utf-8'))
+        host.qianfan.poll_products()
+        settle(host)
+        receipt = edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key})
+        assert receipt['state'] == 'done'
+        assert host.production.copy.key == receipt['draft_id']
+        assert host.production.tasks.count() == 1
+        previews = host.production.products.currentData(PRODUCT_ROLE)['paths']
+        assert len(previews) == len(images) and not QPixmap(previews[0]).isNull()
+        assert host.production.detail['product_paths'] == []
+        assert host.production.copy.product_gallery.count() == len(images)
+        if empty_library:
+            assert host.tracks.currentText() == '默认'
+        host.product_list.setCurrentRow(0)
+        assert host.product_gallery.count() == len(images)
+        if not empty_library:
+            # A restart can leave the request after the draft commits but before its receipt is written.
+            (inbox / f'{key}.result').unlink()
+            edge.write_json(request_path, envelope)
+            os.utime(request_path, (edge.epoch() - 601,) * 2)
+            host.qianfan.poll_products()
+            assert edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key}) == receipt
+            assert len(library.query('SELECT id FROM drafts')) == 1
+    finally:
+        window.close()
+        host.close_service()
+
+
+def test_shelf_button_requires_one_checked_product_and_uses_list_response(offline_test_boundary):
+    url = 'https://ark.xiaohongshu.com/app-item/list/shelf'
+    api = 'https://ark.xiaohongshu.com/api/edith/product/search_item_v2'
+    key = 'a' * 24
+    materials = ['material-1', 'material-2']
+    payload = {'data': {'items': [{'item_id': key, 'item_name': '测试商品', 'product_note_num': 6,
+        'images': [{'material_id': material, 'link': f'https://qimg.xiaohongshu.com/material_space/{material}'}
+                   for material in materials]}]}}
+    html = f'''<header><a id="datacenter-navigation-entry">千帆数据</a><div>店铺分</div>
+      <div id="current-store">另一店铺</div></header>
+      <div>测试店铺</div><button>导出查询结果</button><table><tbody>
+      <tr><td><input type="checkbox"></td><td class="product-info-cell">商品ID: {key}</td></tr>
+      <tr><td><input type="checkbox"></td><td class="product-info-cell">商品ID: {'b' * 24}</td></tr>
+      </tbody></table><script>window.loaded = fetch({json.dumps(api)})</script>'''
+    extension = Path(__file__).resolve().parents[1] / 'edge-qianfan'
+    with socket.socket() as proxy, sync_playwright() as pw:
+        proxy.bind(('127.0.0.1', 0))
+        browser = launch_offline(pw, offline_test_boundary,
+            Path('C:/Program Files/Google/Chrome/Application/chrome.exe'), proxy.getsockname()[1])
+        try:
+            context = OfflineBrowser(browser).new_context()
+            context.route(url, lambda route: route.fulfill(content_type='text/html; charset=utf-8', body=html))
+            context.route(api, lambda route: route.fulfill(json=payload))
+            page = context.new_page()
+            page.add_init_script('''window.sent = [];
+              window.chrome.runtime = {sendMessage: async message => {
+                window.sent.push(message);
+                if (message.method === 'push_store') return {state: 'ready', store: '测试店铺'};
+                const previous = localStorage.getItem('firstAttempt');
+                if (!previous) {
+                  localStorage.setItem('firstAttempt', message.id);
+                  return {state: 'unknown'};
+                }
+                return {state: previous === message.id ? 'done' : 'failed'};
+              }};
+              window.chrome.storage = {local: {
+                get: async key => ({[key]: localStorage.getItem(key)}),
+                set: async values => { for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value); },
+                remove: async key => localStorage.removeItem(key),
+              }};''')
+            page.add_init_script(path=extension / 'shelf-response.js')
+            page.add_init_script(path=extension / 'shelf.js')
+            page.goto(url)
+            button = page.get_by_role('button', name='推送到小红书助手')
+            expect(button).to_be_disabled()
+            checked = page.get_by_role('checkbox')
+            checked.first.check()
+            expect(button).to_be_enabled()
+            checked.last.check()
+            expect(button).to_be_disabled()
+            checked.last.uncheck()
+            expect(button).to_be_enabled()
+            button.evaluate('button => button.click()')
+            assert page.evaluate('window.sent.length') == 0
+            button.click()
+            expect(page.get_by_role('status')).to_have_text('当前千帆店铺与助手绑定的店铺不一致。')
+            assert page.evaluate('window.sent.length') == 1
+            page.locator('#current-store').evaluate("element => element.textContent = '测试店铺'")
+            button.click()
+            expect(page.get_by_role('status')).to_have_text('助手仍在处理，再次推送可检查结果。')
+            page.reload()
+            checked.first.check()
+            page.locator('#current-store').evaluate("element => element.textContent = '测试店铺'")
+            button.click()
+            expect(page.get_by_role('status')).to_have_text('已推送，任务已创建')
+            message = page.evaluate('window.sent[1]')
+            assert message['product'] == {'id': key, 'name': '测试商品', 'images': materials}
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize('bulk', [False, True])
+def test_first_ai_turn_selects_once_and_only_selected_images_are_reattached(sample, tmp_path, bulk):
+    library, track, images, product, downloads, fetch = sample
+    receipt = push(library, track, uuid4().hex, product, fetch=fetch)
+    original, generated = fake(tmp_path)
+    script = tmp_path / 'choose.py'
+    script.write_text('''
+import json, sys
+from pathlib import Path
+directory = Path(sys.argv[1])
+payload = json.loads((directory / 'request.json').read_text(encoding='utf-8'))
+result = {k: payload[k] for k in ('batch_id', 'round_id', 'request_sha256', 'kind', 'slot_id')}
+result.update(product_images=[3], wearing_image=5, visual_observations=['fixture']*5)
+(directory / 'result.json').write_text(json.dumps(result), encoding='utf-8')
+print(json.dumps(dict(type='thread.started', thread_id=sys.argv[2])))
+print(json.dumps(dict(type='turn.completed')))
+''', encoding='utf-8')
+
+    session_ids, copy_started = {}, []
+    overlap_on_second = []
+    def launch(args, directory, payload, session):
+        group = jobs.shared_session(payload['batch_id'])['group_id']
+        session = session or session_ids.setdefault(group, str(uuid4()))
+        if payload['kind'] == 'reference':
+            assert payload['target'] is None and len(payload['references']) == 5
+            return [sys.executable, str(script), str(directory), session]
+        assert [item['sha256'] for item in payload['references']] == [
+            sha(images['material-3']), sha(images['material-5'])]
+        if bulk:
+            if len(copy_started) == 1:
+                overlap_on_second.append(any(worker.record and worker.record['batch_id']==copy_started[0]
+                                             for worker in queue.active))
+            copy_started.append(payload['batch_id'])
+        return original(args, directory, payload, session)
+
+    runner = CodexRuntime(library, command_override=launch, generated_root=generated)
+    jobs = runner.jobs
+    if bulk:
+        jobs.production.create_plan(jobs.production.preview(track, receipt['product_id'], 'boost', None, 2))
+        queue = CodexQueue(runner, None)
+        try:
+            queue.submit(jobs.production.list_drafts(track), 'copy', ['title'])
+            queue.dispatch()
+            assert len(queue.active) == 1 and queue.reference_draft
+            pump(lambda: not queue.pending)
+            assert [item['state'] for item in queue.items] == ['succeeded'] * 3
+            assert overlap_on_second == [True]
+            assert sum(row['kind']=='reference' for item in queue.items for row in jobs.rounds(item['batch'])) == 1
+            assert len(session_ids) == 2
+        finally:
+            queue.shutdown()
+        return
+    batch = jobs.prepare(track, receipt['draft_id'], settings(library))
+    runner.start(batch['id'], 'copy')
+    wait(runner)
+    assert [(row['kind'], row['state']) for row in jobs.rounds(batch['id'])] == [
+        ('reference', 'succeeded'), ('copy', 'succeeded')]
+    assert [item['role'] for item in selected(library, receipt['product_id'])] == ['product', 'wearing']
+    jobs.adopt_copy(batch['id'], jobs.copies(batch['id'])[0]['id'])
+    slot = jobs.production.detail(track, receipt['draft_id'])['slots'][0]['id']
+    runner.start(batch['id'], 'image', slot=slot)
+    wait(runner)
+    assert jobs.rounds(batch['id'])[-1]['state'] == 'succeeded'
+    assert len(downloads) == 5
+    runner.shutdown()

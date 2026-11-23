@@ -113,7 +113,7 @@ class ReviewPreview(QWidget):
         self.product.setText('关联商品\n'+(product.get('name') or product.get('external_id') or '未选择商品')+'\n'+product.get('external_id', ''))
         from . import manual_notes
         if manual_notes.ENABLED:self.product.setText('普通图文笔记\n本次发布不挂商品')
-        paths=detail.get('product_paths',[]) if detail else []
+        paths=detail.get('product_preview_paths',detail.get('product_paths',[])) if detail else []
         pix=QPixmap(str(paths[0])) if paths else QPixmap()
         self.product_image.clear()
         if pix.isNull():self.product_image.setText('暂无图片')

@@ -97,6 +97,13 @@ _IMAGE_ROUND_FLOW = '''看完本轮附图，把商品替换、保留项和获准
 
 
 def schema(image_count=None,kind=None):
+    if kind == 'reference':
+        props = {field: {'type': 'string'} for field in ('batch_id', 'round_id', 'request_sha256', 'kind')}
+        props.update(slot_id={'type': 'null'}, product_images={'type': 'array', 'items': {'type': 'integer'},
+                      'minItems': 1, 'maxItems': 2}, wearing_image={'type': ['integer', 'null']},
+                     visual_observations={'type': 'array', 'items': {'type': 'string'},
+                                          'minItems': image_count, 'maxItems': image_count})
+        return {'type': 'object', 'properties': props, 'required': list(props), 'additionalProperties': False}
     props = {f:dict(type='string') for f in ('batch_id','round_id','request_sha256','kind','title','body','topics','feedback_applied')}
     props['slot_id'] = dict(type=['string','null'])
     props['visual_observations'] = dict(type='array',items=dict(type='string'))
@@ -133,6 +140,18 @@ def command(config, root, directory, session, paths, image):
 
 
 def prompt(payload, root):
+    if payload['kind'] == 'reference':
+        product = payload['product']
+        identity = {key: payload[key] for key in ('batch_id', 'round_id', 'request_sha256', 'kind', 'slot_id')}
+        return ('这是商品参考图筛选。只观察本轮按顺序附上的图库图片，输出 JSON，不生成图片、不调用工具。'
+                '选择一张最清楚展示指定商品外形、结构和颜色的图片。如果另一张清楚展示必要的背面、耳扣或结构，'
+                '可以再选一张。若有同款、能看清佩戴位置、连接及比例的图片，另选一张佩戴参考。'
+                '不要选择重复图片、其他款式、难以辨认的远景或纯文字图。没有可信佩戴图时 wearing_image 填 null。'
+                '若一张清晰佩戴图已经足以展示商品外观且没有独立细节图，可以列为商品参考一次。'
+                'product_images 和 wearing_image 使用从 1 开始的附图序号，不能重复。'
+                'visual_observations 按附图逐张简述所见，用实际画面判断，不依据旧会话。\n'
+                + json.dumps({'identity': identity, 'product': product['name'],
+                              'external_id': product['external_id'], 'count': len(payload['references'])}, ensure_ascii=False))
     policy = '''你在处理小红书助手中用户主动发起的一轮任务。只使用本轮 JSON 与附图，不读取其他任务、配置或凭据。
 禁止使用 shell、浏览器、连接器、子代理、外部 API。遵守指定 JSON Schema；所有身份字段逐字返回。
 只完成本轮，不自动进入下一阶段，不等待用户在此会话确认。不编造商品材质、功效、价格。
@@ -221,6 +240,7 @@ def session_prompt(payload,root,include_rules,limit=5):
 class CodexRuntime(QObject):
     changed = Signal()
     completed = Signal(object)
+    reference_ready = Signal()
 
     def __init__(self, library, parent=None, *, command_override=None, generated_root=None):
         super().__init__(parent)
@@ -241,9 +261,21 @@ class CodexRuntime(QObject):
 
     def start(self, batch_id, kind, **kwargs):
         if self.running: raise ValueError('Codex 正在处理，请先等待或停止。')
+        self.after_reference = None
         try:
+            batch = self.jobs.batch(batch_id)
+            if kind in ('copy', 'image') and json.loads(batch['request']).get('reference_candidates'):
+                from .qianfan_products import selected
+                if not selected(self.jobs.library, batch['product_id']):
+                    detail, current = self.jobs.compatible(batch)
+                    kwargs.setdefault('expected', dict(copy=current['revision'], image=detail['draft']['revision']))
+                    self.after_reference = (kind, kwargs)
+                    reference = {key: kwargs[key] for key in ('expected_config', 'parallel', 'daily_day') if key in kwargs}
+                    reference['expected'] = {**kwargs['expected'], 'for_image': kind == 'image'}
+                    return self._start(batch_id, 'reference', **reference)
             return self._start(batch_id, kind, **kwargs)
         except (ValueError, OSError) as exc:
+            self.after_reference = None
             from .codex_sessions import SessionDeferred
             if not isinstance(exc,SessionDeferred):
                 self.jobs.release_unused_session(batch_id)
@@ -273,9 +305,11 @@ class CodexRuntime(QObject):
             self.directory.mkdir(parents=True,exist_ok=False)
             payload = json.loads(record['request'])
             attached=attached_images(payload)
-            write_json(self.directory/'request.json',payload); write_json(self.directory/'schema.json',schema(len(attached),kind if payload.get('image_review_required') else None))
+            schema_kind = kind if kind == 'reference' or payload.get('image_review_required') else None
+            write_json(self.directory/'request.json',payload); write_json(self.directory/'schema.json',schema(len(attached),schema_kind))
             shared=self.jobs.shared_session(batch_id)
-            self.prompt_bytes = (prompt(payload,root) if shared['legacy'] else session_prompt(payload,root,shared['include_rules'],shared['limit'])).encode('utf-8')
+            self.prompt_bytes = (prompt(payload,root) if shared['legacy'] or kind == 'reference'
+                                 else session_prompt(payload,root,shared['include_rules'],shared['limit'])).encode('utf-8')
             (self.directory/'prompt.txt').write_bytes(self.prompt_bytes)
             batch = self.jobs.batch(batch_id)
             # Text also observes one target alongside actual product references.
@@ -398,7 +432,9 @@ class CodexRuntime(QObject):
             count=len(observations) if isinstance(observations,list) else 0
             detail=f'AI 附图说明不完整：本轮提供 {len(self.attached)} 张参考／目标图，返回 {count} 条说明，要求每张各一条非空说明。'
             stage='文案结果尚未接收为候选；本轮不生成图片。' if self.record['kind']=='copy' else '图片结果尚未接收为候选。'
-            if self.record['kind']=='copy':raise ValueError(detail+stage+'原始返回已保留，未自动重试。')
+            if self.record['kind']!='image':
+                stage = '未保存参考图。' if self.record['kind']=='reference' else stage
+                raise ValueError(detail + stage + '原始返回已保留，未自动重试。')
         request = json.loads(self.record['request'])
         for field in ('batch_id','request_sha256','kind','slot_id'):
             if result.get(field)!=request[field]:raise ValueError('返回身份不匹配：'+field)
@@ -424,7 +460,10 @@ class CodexRuntime(QObject):
             from .skill_jobs import safe_path, verify_image
             verify_image(safe_path(self.root,item['path']),item['sha256'])
         new = self.image_files(batch['session_id'])-self.before
-        if self.record['kind']=='copy':
+        if self.record['kind']=='reference':
+            if new:
+                raise ValueError('选图阶段出现意外成图，参考未保存。')
+        elif self.record['kind']=='copy':
             if new or result.get('image_status')!='not_requested' or result.get('image_path') is not None or result.get('image_tool') is not None or result.get('image_error') is not None:
                 raise ValueError('文案阶段出现图片结果，拒绝采用。')
         else:
@@ -511,7 +550,20 @@ class CodexRuntime(QObject):
             except OSError as error:outcome.update(state='logging_error',error='本轮记录写入失败，已停止后续：'+str(error))
             self.record = None
             if self.lock: self.lock.unlock(); self.lock = None
-            self.changed.emit(); self.completed.emit(outcome)
+        if record['kind'] == 'reference' and self.after_reference:
+            next_kind, options = self.after_reference
+            self.after_reference = None
+            if outcome['state'] == 'succeeded':
+                try:
+                    self._start(record['batch_id'], next_kind, **options)
+                    self.reference_ready.emit()
+                    return
+                except (ValueError, OSError) as exc:
+                    outcome.update(state='failed', error=str(exc))
+            else:
+                outcome['reference_failed'] = True
+            outcome['kind'] = next_kind
+        self.changed.emit(); self.completed.emit(outcome)
 
     def shutdown(self):
         if self.process:

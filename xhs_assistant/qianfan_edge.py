@@ -1,5 +1,6 @@
 """Native Messaging mailbox. Browser processes never open the business database."""
 from datetime import datetime, time, timedelta
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,8 @@ def pending(root, extension, binding):
 
 
 def request(root, extension, binding, message):
+    if message.get('method') in ('push_store', 'push_product', 'push_status'):
+        return product_request(root, extension, binding, message)
     job = pending(root, extension, binding)
     if not job:
         return {}
@@ -63,6 +66,74 @@ def request(root, extension, binding, message):
         write_json(root / (job['id'] + '.json'), message['result'])
         return {'accepted': True}
     return {}
+
+
+def product_inbox(root, extension, binding):
+    if not valid_binding(binding) or not re.fullmatch('[a-p]{32}', extension or ''):
+        raise ValueError('请先绑定千帆 Edge 扩展。')
+    identity = sha256(f'{extension}.{binding}'.encode('ascii')).hexdigest()[:32]
+    return root / 'product-push' / identity
+
+
+def owns_product_bridge(root, extension):
+    if not getattr(sys, 'frozen', False):
+        return True
+    try:
+        registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return (registered.get('path') == sys.executable
+            and registered.get('allowed_origins') == [f'chrome-extension://{extension}/'])
+
+
+def product_request(root, extension, binding, message):
+    from .qianfan_products import validate
+
+    method = message['method']
+    key = message.get('id', '')
+    if method != 'push_store' and not valid_binding(key):
+        return {'state': 'failed', 'error': '推送编号无效。'}
+    inbox = product_inbox(root, extension, binding)
+    receipt = inbox / f'{key}.result'
+    queued = inbox / f'{key}.request'
+
+    def read_receipt():
+        try:
+            return json.loads(receipt.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return None
+
+    try:
+        if not owns_product_bridge(root, extension):
+            return {'state': 'unavailable', 'error': '请在当前助手里重新确认千帆扩展绑定。'}
+        result = read_receipt()
+        if result is not None:
+            return result
+        if queued.is_file():
+            return {'state': 'queued'}
+        # The desktop writes the receipt before removing the request.
+        result = read_receipt()
+        if result is not None:
+            return result
+        if method == 'push_status':
+            return {'state': 'unknown', 'error': '暂未查到推送结果，再次推送可继续确认。'}
+        ready = inbox / 'ready.json'
+        if not ready.is_file() or epoch() - ready.stat().st_mtime > 20:
+            return {'state': 'unavailable', 'error': '请打开新版小红书助手并确认千帆扩展已绑定。'}
+        target = json.loads(ready.read_text(encoding='utf-8'))
+        if getattr(sys, 'frozen', False) and target.get('program') != sys.executable:
+            return {'state': 'unavailable', 'error': '正在切换推送接收程序，请稍后再推送。'}
+        if method == 'push_store':
+            return {'state': 'ready', 'store': target['store']}
+        if message.get('store') != target['store']:
+            return {'state': 'failed', 'error': '当前千帆店铺与助手绑定的店铺不一致。'}
+        product_id, name, images = validate(message.get('product'))
+        write_json(queued, {'target': target['target'], 'product': {'id': product_id, 'name': name, 'images': images}})
+        return {'state': 'queued'}
+    except (OSError, json.JSONDecodeError, KeyError) as exc:
+        return {'state': 'unknown', 'error': str(exc)}
+    except ValueError as exc:
+        return {'state': 'failed', 'error': str(exc)}
 
 
 def send(output, response):

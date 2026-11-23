@@ -24,6 +24,7 @@ async function test() {
       connectNative: () => port,
       onInstalled: event(),
       onStartup: event(),
+      onMessage: event(),
       sendNativeMessage: async (_, message) => {
         assert.equal(message.binding, binding);
         if (message.method === 'next') return pending || {};

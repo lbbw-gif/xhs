@@ -27,26 +27,39 @@ class Production:
 
     def delete_tasks(self, track, keys, *, report_images=False):
         """Delete a confirmed batch and clean up its exclusive final images."""
-        from .publication_plans import remove_task_history
         keys = list(dict.fromkeys(keys))
         if not keys: raise ValueError('请先选择任务。')
+
         def delete(c):
             c.execute('BEGIN IMMEDIATE')
-            items = set()
-            final_assets, source_assets, live_files = set(), set(), []
-            for key in keys:
-                draft = c.execute('SELECT item_id FROM drafts WHERE id=? AND track_id=?', (key,track)).fetchone()
-                if not draft: raise ValueError('任务不存在或不属于当前赛道，请刷新后重试。')
-                if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
-                    raise ValueError('Codex 正在处理，请先停止后再删除任务。')
-                if c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state='uncertain'", (key,)).fetchone():
-                    raise ValueError('包含发布结果待核实的任务，不能删除；整批任务均已保留。')
-                for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'"),
-                                      ('browser_fill_attempts', "'running'")):
-                    if c.execute(f'SELECT 1 FROM {table} WHERE draft_id=? AND state IN ({states})', (key,)).fetchone():
-                        raise ValueError('任务正在处理或填写，请停止并等待结束后再删除；整批任务均已保留。')
-                items.add(draft[0])
-            for key in keys:
+            return self.delete_task_records(c, track, keys)
+
+        with self.library.lock:
+            paths = self.db.submit(delete).result()
+            removed, failed = self.library.unlink_managed_images(paths)
+            if failed:
+                self.library.runtime.logger.warning('笔记已删除，成稿图片未能清理：%s', failed)
+            return (len(keys), removed, failed) if report_images else len(keys)
+
+    def delete_task_records(self, c, track, keys, *, source_cascade=False):
+        """Delete task records in the caller's transaction."""
+        from .publication_plans import remove_task_history
+        items = set()
+        final_assets, source_assets, live_files = set(), set(), []
+        for key in keys:
+            draft = c.execute('SELECT item_id FROM drafts WHERE id=? AND track_id=?', (key,track)).fetchone()
+            if not draft: raise ValueError('任务不存在或不属于当前赛道，请刷新后重试。')
+            if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
+                raise ValueError('Codex 正在处理，请先停止后再删除任务。')
+            if not source_cascade and c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state='uncertain'", (key,)).fetchone():
+                raise ValueError('包含发布结果待核实的任务，不能删除；整批任务均已保留。')
+            for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'"),
+                                  ('browser_fill_attempts', "'running'")):
+                if c.execute(f'SELECT 1 FROM {table} WHERE draft_id=? AND state IN ({states})', (key,)).fetchone():
+                    raise ValueError('任务正在处理或填写，请停止并等待结束后再删除；整批任务均已保留。')
+            items.add(draft[0])
+        for key in keys:
+            if not source_cascade:
                 source_assets.update(asset for (asset,) in c.execute(
                     'SELECT source_asset_id FROM image_slots WHERE draft_id=? AND source_asset_id IS NOT NULL', (key,)))
                 published = c.execute('''SELECT COALESCE(a.snapshot, json_extract(r.evidence, '$.snapshot')) FROM publication_records r
@@ -65,33 +78,29 @@ class Production:
                     files = live.current_files(versions, verify=True)
                     live_files.extend(path for path in files
                                       if path.parent == live.output and path.resolve() == path)
-                remove_task_history(c, key)
-                c.execute('DELETE FROM app_meta WHERE key=?', ('image_creative:'+key,))
-                c.execute('''DELETE FROM app_meta WHERE key IN (
-                    SELECT 'publication_attempt_gap:' || id FROM browser_fill_attempts WHERE draft_id=?
-                    UNION SELECT 'mobile_live_review:' || id FROM reviews WHERE draft_id=?)''', (key,key))
-                for table in ('provenance_checks','publication_queue','publication_records','browser_fill_attempts','reviews',
-                              'image_jobs','copy_jobs','copy_history','copy_drafts','draft_revisions'):
-                    c.execute(f'DELETE FROM {table} WHERE draft_id=?', (key,))
-                c.execute('UPDATE image_slots SET adopted_version_id=NULL WHERE draft_id=?', (key,))
-                c.execute('DELETE FROM image_versions WHERE slot_id IN (SELECT id FROM image_slots WHERE draft_id=?)', (key,))
-                c.execute('DELETE FROM image_slots WHERE draft_id=?', (key,))
-                c.execute('DELETE FROM drafts WHERE id=?', (key,))
-                c.execute('DELETE FROM operation_events WHERE task_id=?', (key,))
-                c.execute("INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)",
-                          (now(),'内容制作',key,'信息','删除任务','已删除本地任务及其版本记录。'))
-            for item in items:
-                plan = c.execute('SELECT plan_id FROM plan_items WHERE id=?', (item,)).fetchone()[0]
-                c.execute('DELETE FROM plan_items WHERE id=? AND NOT EXISTS(SELECT 1 FROM drafts WHERE item_id=?)', (item,item))
-                c.execute('DELETE FROM production_plans WHERE id=? AND NOT EXISTS(SELECT 1 FROM plan_items WHERE plan_id=?)', (plan,plan))
-            paths, _ = self.library.remove_unreferenced_assets(c, final_assets - source_assets)
-            return paths + live_files
-        with self.library.lock:
-            paths = self.db.submit(delete).result()
-            removed, failed = self.library.unlink_managed_images(paths)
-            if failed:
-                self.library.runtime.logger.warning('笔记已删除，成稿图片未能清理：%s', failed)
-            return (len(keys), removed, failed) if report_images else len(keys)
+            remove_task_history(c, key, detach_idle=source_cascade)
+            c.execute('DELETE FROM app_meta WHERE key=?', ('image_creative:'+key,))
+            c.execute('''DELETE FROM app_meta WHERE key IN (
+                SELECT 'publication_attempt_gap:' || id FROM browser_fill_attempts WHERE draft_id=?
+                UNION SELECT 'mobile_live_review:' || id FROM reviews WHERE draft_id=?)''', (key,key))
+            for table in ('provenance_checks','publication_queue','publication_records','browser_fill_attempts','reviews',
+                          'image_jobs','copy_jobs','copy_history','copy_drafts','draft_revisions'):
+                c.execute(f'DELETE FROM {table} WHERE draft_id=?', (key,))
+            c.execute('UPDATE image_slots SET adopted_version_id=NULL WHERE draft_id=?', (key,))
+            c.execute('DELETE FROM image_versions WHERE slot_id IN (SELECT id FROM image_slots WHERE draft_id=?)', (key,))
+            c.execute('DELETE FROM image_slots WHERE draft_id=?', (key,))
+            c.execute('DELETE FROM drafts WHERE id=?', (key,))
+            c.execute('DELETE FROM operation_events WHERE task_id=?', (key,))
+            c.execute("INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)",
+                      (now(),'内容制作',key,'信息','删除任务','已删除本地任务及其版本记录。'))
+        for item in items:
+            plan = c.execute('SELECT plan_id FROM plan_items WHERE id=?', (item,)).fetchone()[0]
+            c.execute('DELETE FROM plan_items WHERE id=? AND NOT EXISTS(SELECT 1 FROM drafts WHERE item_id=?)', (item,item))
+            c.execute('DELETE FROM production_plans WHERE id=? AND NOT EXISTS(SELECT 1 FROM plan_items WHERE plan_id=?)', (plan,plan))
+        if source_cascade:
+            return []
+        paths, _ = self.library.remove_unreferenced_assets(c, final_assets - source_assets)
+        return paths + live_files
 
     def __init__(self, library):
         self.library = library
@@ -167,7 +176,7 @@ class Production:
         c.execute('INSERT INTO draft_revisions VALUES (?,?,?,?,?,?)',
                   (uuid4().hex, draft_id, draft['revision'], encode({'draft': draft, 'slots': slots}), reason, now()))
 
-    def create_plan(self, preview):
+    def create_plan(self, preview, *, shelf_request=None):
         with self.library.lock:
             track, product_id = preview['track'], preview['product_id']
             product = self.product(track, product_id)
@@ -180,6 +189,10 @@ class Production:
             statistics = self.statistics(track, product_id, target)
             plan, item = uuid4().hex, uuid4().hex
             def save(c):
+                if shelf_request:
+                    existing = c.execute('SELECT draft_id FROM qianfan_product_pushes WHERE id=?', (shelf_request,)).fetchone()
+                    if existing:
+                        return [existing[0]]
                 c.execute('INSERT INTO production_plans VALUES (?,?,?,?)', (plan, track, mode, now()))
                 c.execute('INSERT INTO plan_items VALUES (?,?,?,?,?,?,?)',
                           (item, plan, product_id, target, len(entries), encode(statistics), encode(product)))
@@ -231,6 +244,8 @@ class Production:
                         row=rows(c,'SELECT * FROM copy_drafts WHERE draft_id=?',(key,))[0]
                         Copywriting.update(c,key,row,values,'采用创建前独立取材',sources)
                     keys.append(key)
+                if shelf_request:
+                    c.execute('INSERT INTO qianfan_product_pushes VALUES (?,?,?)', (shelf_request, keys[0], track))
                 return keys
             return self.db.submit(save).result()
 
@@ -271,7 +286,9 @@ class Production:
             asset = selected or slot['source_asset_id']
             slot['path'] = self.library.paths([asset])[0] if asset else None
         source = self.library.query('SELECT * FROM note_versions WHERE id=?', (draft['source_version_id'],))
-        return {'draft': draft, 'product': product, 'product_paths': self.library.paths(product['images']),
+        references = self.library.paths(product['images'])
+        return {'draft': draft, 'product': product, 'product_paths': references,
+                'product_preview_paths': self.library.product_preview_paths(product, references),
                 'slots': slots, 'source': source[0] if source else None,
                 'revisions': self.library.query('SELECT * FROM draft_revisions WHERE draft_id=? ORDER BY revision DESC', (draft_id,))}
 

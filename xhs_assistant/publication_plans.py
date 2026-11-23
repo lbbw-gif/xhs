@@ -57,13 +57,19 @@ def assert_unreserved(c, key):
         raise ValueError('成稿已被发布计划占用，请先在计划中移除或结束计划。')
 
 
-def remove_task_history(c, draft):
+def remove_task_history(c, draft, *, detach_idle=False):
     for item in rows(c, '''SELECT i.id,i.plan_id,i.sequence,p.state,i.state AS item_state
             FROM publication_plan_items i JOIN publication_plans p ON p.id=i.plan_id
             WHERE i.draft_id=?''', (draft,)):
-        if item['state'] not in TERMINAL or item['item_state'] in ('running', 'uncertain'):
+        if detach_idle:
+            if (item['state'] == 'running' or item['item_state'] == 'running' or c.execute(
+                    'SELECT 1 FROM publication_execution_owner WHERE plan_id=?', (item['plan_id'],)).fetchone()):
+                raise ValueError('关联发布计划正在执行，请等它结束或暂停后再删除。')
+        elif item['state'] not in TERMINAL or item['item_state'] in ('running', 'uncertain'):
             raise ValueError('任务被未结束的发布计划引用，不能删除。请先结束计划。')
         plan, sequence = item['plan_id'], item['sequence']
+        if detach_idle:
+            c.execute('DELETE FROM publication_reservations WHERE item_id=?', (item['id'],))
         c.execute('DELETE FROM publication_item_images WHERE item_id=?', (item['id'],))
         c.execute('DELETE FROM publication_plan_items WHERE id=?', (item['id'],))
         if not c.execute('SELECT 1 FROM publication_plan_items WHERE plan_id=?', (plan,)).fetchone():
@@ -77,6 +83,8 @@ def remove_task_history(c, draft):
         c.execute('UPDATE publication_plan_windows SET quantity=? WHERE plan_id=? AND sequence=?',
                   (len(siblings),plan,sequence))
         c.execute('UPDATE publication_plans SET revision=revision+1,updated=? WHERE id=?', (now(),plan))
+        if detach_idle and item['state'] == 'paused':
+            _settle(c, plan)
     c.execute('DELETE FROM publication_draft_targets WHERE draft_id=?', (draft,))
 
 

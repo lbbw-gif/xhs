@@ -113,7 +113,7 @@ def test_qianfan_daily_dispatch_migration_keeps_legacy_evidence(setup, tmp_path)
         receipt, = runtime.db.submit(read).result()
         assert receipt['draft_id'] == draft and receipt['sent_at'] == '2026-11-19T11:00:00+08:00'
         assert runtime.db.health().result()['schema_version'] == SCHEMA_VERSION
-        assert len(list((copied_root / 'backups').glob('before-v23-*.sqlite3'))) == 1
+        assert len(list((copied_root / 'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'))) == 1
     finally:
         runtime.close()
 

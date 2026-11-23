@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 23
+VERSION = 24
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -173,5 +173,8 @@ def migrate(conn, path, version):
         if version < 23:
             from .qianfan import install_dispatch_days
             install_dispatch_days(conn)
+        if version < 24:
+            from .qianfan_products import install
+            install(conn)
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

@@ -29,6 +29,7 @@ class CodexQueue(QObject):
         self.workers = [CodexRuntime(self.library, self) for _ in range(2)]
         for worker in self.workers:
             worker.completed.connect(lambda result, runner=worker: self.completed(runner, result))
+            worker.reference_ready.connect(self.resume_after_reference)
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.dispatch)
         interrupted = [item for item in self.items if item['state'] == 'running']
@@ -52,6 +53,15 @@ class CodexQueue(QObject):
     @property
     def running(self):
         return bool(self.active)
+
+    @property
+    def reference_draft(self):
+        return next((item['draft'] for worker, (item, _) in self.active.items()
+                     if worker.record and worker.record['kind']=='reference'), None)
+
+    def resume_after_reference(self):
+        if self.enabled and not self.closing:
+            self.timer.start(0)
 
     def holds(self, draft):
         return any(item['draft'] == draft and item['state'] in ('queued', 'running') for item in self.items)
@@ -188,7 +198,7 @@ class CodexQueue(QObject):
         jobs = self.primary.jobs
         occupied = {lane for _, lane in self.active.values()}
         for worker in self.workers:
-            if worker in self.active:
+            if worker in self.active or self.reference_draft:
                 continue
             for item in self.items:
                 if item['state'] != 'queued':
@@ -237,6 +247,10 @@ class CodexQueue(QObject):
             item['state'] = 'succeeded' if item['done'] == len(item['rounds']) else 'queued'
         else:
             item.update(state='failed', error=result.get('error', '本轮未完成，请核对后手动重试。'))
+            if result.get('reference_failed'):
+                for pending in self.items:
+                    if pending['state'] == 'queued':
+                        pending.update(state='failed', error=item['error'])
         if not self.running and not any(item['state'] == 'queued' for item in self.items):
             self.enabled = False
         self.save()
