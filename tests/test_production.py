@@ -173,6 +173,41 @@ def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch, mode):
     assert s.statistics(track, product, 5)['published'] == 1
 
 
+@pytest.mark.parametrize('sent_at,dispatch_title,second_draft,linked', [
+    ('2026-11-19T23:55:00+08:00', '星星耳扣', False, True),
+    ('2026-11-20T00:09:00+08:00', '星星耳扣', False, False),
+    ('2026-11-20T00:21:00+08:00', '星星耳扣', False, False),
+    ('2026-11-17T23:59:00+08:00', '星星耳扣', False, False),
+    ('2026-11-19T23:55:00+08:00', '星星耳扣✨', False, False),
+    ('2026-11-19T23:55:00+08:00', '星星耳扣', True, False),
+    ('2026-11-19T23:55:00+08:00', '星星耳扣', 'already_linked', True),
+])
+def test_qianfan_window_preserves_exact_unique_matching(setup, sent_at, dispatch_title, second_draft, linked):
+    from xhs_assistant.qianfan import reconcile, record_dispatch
+
+    library, production, track, _, product, _ = setup
+    drafts = create(production, track, product, 2 if second_draft else 1)
+    note = 'a' * 24
+    external = 'b' * 24
+
+    def seed_and_reconcile(c):
+        c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                  (note, '', '账号昵称', '星星耳扣', '2026-11-20T00:05:00'))
+        c.execute('INSERT INTO qianfan_products VALUES (?,?)', (note, external))
+        record_dispatch(c, drafts[0], 'v1', 'nickname:账号昵称', external, dispatch_title, sent_at, '{}')
+        if second_draft:
+            record_dispatch(c, drafts[1], 'v1', 'nickname:账号昵称', external, dispatch_title,
+                            '2026-11-18T23:55:00+08:00', '{}')
+        if second_draft == 'already_linked':
+            c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,?)',
+                      ('c' * 24, '', '账号昵称', '星星耳扣', '2026-11-19T00:05:00', drafts[1]))
+        reconcile(c)
+
+    library.db.submit(seed_and_reconcile).result()
+    assert library.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (note,)) == [
+        {'draft_id': drafts[0] if linked else None}]
+
+
 def test_qianfan_recollect_repairs_only_legacy_misread_account(setup, monkeypatch):
     from datetime import date
     from xhs_assistant import qianfan

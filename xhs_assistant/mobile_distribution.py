@@ -406,16 +406,22 @@ class MobileDistribution:
             timestamp = now()
             folder = account['folder']
             times_by_day = {}
+            confirmations = previous.get('qianfan_confirmations', {})
             if previous.get('folder') == folder:
                 times_by_day.update(previous.get('times_by_day', {}))
                 for sent_at in (previous.get('first_time', previous['time']), previous['time']):
                     times_by_day.setdefault(day(sent_at).isoformat(), sent_at)
             sent_day = day(timestamp).isoformat()
             times_by_day[sent_day] = min(timestamp, times_by_day.get(sent_day, timestamp), key=beijing_time)
+            author = self._qianfan_author(account)
+            if author and product_id:
+                author_times = confirmations.setdefault(author, {})
+                author_times[sent_day] = min(timestamp, author_times.get(sent_day, timestamp), key=beijing_time)
             history = self._last_dispatch(c, key, current)
             history.setdefault(account['id'], {})[folder] = timestamp
             records[account['id']] = dict(state='written', folder=folder, time=timestamp,
-                                          times_by_day=times_by_day, pickup_id=pickup.id)
+                                          times_by_day=times_by_day, pickup_id=pickup.id,
+                                          qianfan_confirmations=confirmations)
             set_meta(c, record_key, records)
             set_meta(c, 'mobile_last_dispatch:' + key, history)
             self._record_qianfan_dispatch(c, key, version, account, product_id, snapshot, timestamp)
@@ -424,14 +430,20 @@ class MobileDistribution:
             self.db.submit(save).result()
 
     @staticmethod
-    def _record_qianfan_dispatch(c, key, version, account, product_id, snapshot, timestamp):
-        from .qianfan import nickname_key, record_dispatch
-
+    def _qianfan_author(account):
+        from .qianfan import nickname_key
         nickname = account.get('platform_name')
-        author = account.get('platform_id') or (nickname_key(nickname) if nickname else '')
+        return account.get('platform_id') or (nickname_key(nickname) if nickname else '')
+
+    @staticmethod
+    def _record_qianfan_dispatch(c, key, version, account, product_id, snapshot, timestamp):
+        from .qianfan import reconcile, record_dispatch
+
+        author = MobileDistribution._qianfan_author(account)
         if author and product_id:
             record_dispatch(c, key, version, author, product_id, snapshot['copy']['title'],
                             timestamp, encode(snapshot))
+            reconcile(c)
 
     def account_status(self, track, key, motion):
         def read(c):

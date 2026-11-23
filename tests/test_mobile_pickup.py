@@ -322,6 +322,42 @@ def test_cross_day_pickup_reconciles_using_first_delivery_on_publication_day(
     ]
 
 
+@pytest.mark.parametrize('confirmation, linked', [
+    ('2026-11-21T00:02:00+08:00', True),
+    ('2026-11-21T00:15:00+08:00', False),
+])
+def test_qianfan_reconciliation_runs_when_pickup_is_confirmed_after_collection(
+        confirmed, monkeypatch, confirmation, linked):
+    distribution, context, account, _ = confirmed
+    library = distribution.library
+    _, draft, _ = context
+    note = 'a' * 24
+    snapshot = Review(library).preview(context[0], draft)['snapshot']
+
+    def save_collected_note(c):
+        c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+                  (note, '', '隔离账号', snapshot['copy']['title'], '2026-11-20T23:59:00'))
+        c.execute('INSERT INTO qianfan_products VALUES (?,?)', (note, snapshot['product']['external_id']))
+
+    library.db.submit(save_collected_note).result()
+    distribution.bind_qianfan(account['id'], nickname='隔离账号')
+    account, = distribution.accounts()
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: '2026-11-21T00:00:00+08:00')
+    assert distribution.distribute(*context, [account])[0]['state'] == 'written'
+    assert library.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (note,)) == [{'draft_id': None}]
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: confirmation)
+    pickup = distribution.prepare_pickup(*context, account)
+    try:
+        distribution.confirm_pickup(pickup)
+        distribution.confirm_pickup(pickup)
+    finally:
+        pickup.close()
+
+    assert library.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (note,)) == [
+        {'draft_id': draft if linked else None}]
+    assert library.query('SELECT draft_id FROM publication_records') == ([{'draft_id': draft}] if linked else [])
+
+
 def test_dialog_selection_retry_and_close(confirmed, monkeypatch):
     distribution, context, account, _ = confirmed
     link = MobileDistributionDialog(None, distribution, '隔离成稿')

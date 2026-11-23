@@ -1,12 +1,14 @@
 """Browse the local platform ledger and confirm a candidate against a draft."""
 from datetime import date, datetime
+from difflib import SequenceMatcher
 import json
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .qianfan import BEIJING, START, Qianfan, collected_accounts, matching_dispatches, missing, note_identity, yesterday
+from .qianfan import (BEIJING, START, Qianfan, beijing_time, collected_accounts, dispatch_in_window,
+                      matching_dispatches, missing, note_identity, title_key, yesterday)
 from . import qianfan_edge as edge
 
 
@@ -205,19 +207,26 @@ class QianfanWidget(QWidget):
             self.status.setText('找不到同商品的已确认本地成稿。')
             return
         account = self.host.service.query(
-            'SELECT id,account_name,account_id,published_at FROM qianfan_notes WHERE id=?', (note,))[0]
+            'SELECT id,account_name,account_id,published_at,title FROM qianfan_notes WHERE id=?', (note,))[0]
         dispatches = self.host.service.db.submit(lambda c: matching_dispatches(c, account, collected_accounts(c))).result()
+        published = beijing_time(account['published_at'])
+        title = title_key(account['title'])
+
+        def rank(dispatch):
+            sent_at = beijing_time(dispatch['sent_at'])
+            similarity = SequenceMatcher(None, title, title_key(dispatch['title'])).ratio()
+            return not dispatch_in_window(dispatch, published), -similarity, abs(sent_at - published)
+
         sent = {}
-        for dispatch in dispatches:
+        for dispatch in sorted(dispatches, key=rank):
             sent.setdefault(dispatch['draft_id'], dispatch)
-        choices.sort(key=lambda item: item['id'] not in sent)
+        choices.sort(key=lambda item: (0, rank(sent[item['id']])) if item['id'] in sent else (1, ()))
         labels = []
-        from .qianfan import day
         for item in choices:
             dispatch = sent.get(item['id'])
             snapshot = json.loads(item['snapshot'])
             title = dispatch['title'] if dispatch else snapshot['copy']['title']
-            stamp = f"分发 {day(dispatch['sent_at'])}" if dispatch else '无匹配分发记录'
+            stamp = f"分发 {beijing_time(dispatch['sent_at']):%Y-%m-%d %H:%M:%S}" if dispatch else '无匹配分发记录'
             labels.append(f"{title} · {stamp} · {item['id']}")
         summary = ' · '.join(self.table.item(row, col).text() for col in (0, 2, 3, 4))
         label, ok = QInputDialog.getItem(self, '确认关联成稿', summary, labels, editable=False)

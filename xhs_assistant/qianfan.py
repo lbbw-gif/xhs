@@ -10,6 +10,8 @@ from .library import encode, now, rows
 START = date(2026, 11, 13)
 BEIJING = timezone(timedelta(hours=8))
 NOTE_ID = re.compile(r'[0-9a-f]{24}')
+DISPATCH_LOOKBACK = timedelta(days=2)
+LATE_CONFIRMATION = timedelta(minutes=15)
 
 
 def misread_note_id(note_id, account_id, account_name):
@@ -70,6 +72,18 @@ def title_key(title):
     return ' '.join(unicodedata.normalize('NFC', title).split())
 
 
+def dispatch_window(published):
+    start = published.replace(hour=0, minute=0, second=0, microsecond=0) - DISPATCH_LOOKBACK
+    return start, published + LATE_CONFIRMATION
+
+
+def dispatch_in_window(dispatch, published):
+    start, end = dispatch_window(published)
+    sent = beijing_time(dispatch['sent_at'])
+    cutoff = end if dispatch.get('pickup_confirmation') else published
+    return start <= sent <= cutoff
+
+
 def collected_accounts(c):
     accounts = {}
     for note_id, account_id, name in c.execute('SELECT id,account_id,account_name FROM qianfan_notes'):
@@ -86,6 +100,46 @@ def nickname_key(name):
     return 'nickname:' + name
 
 
+def late_pickup_dispatches(c, deliveries, accounts, published, cutoff):
+    from .mobile_distribution import ACCOUNTS, LIVE_FORMATS, get_meta, package_version
+
+    phones = {}
+    for phone in get_meta(c, ACCOUNTS, []):
+        name = phone.get('platform_name')
+        platform_id = phone.get('platform_id')
+        if platform_id:
+            phones.setdefault(platform_id, set()).add(phone['id'])
+        if name and len(known := accounts.get(name, set())) <= 1:
+            if not platform_id or not known or known == {platform_id}:
+                phones.setdefault(nickname_key(name), set()).add(phone['id'])
+                for identity in known:
+                    phones.setdefault(identity, set()).add(phone['id'])
+
+    by_delivery = {}
+    for dispatch in deliveries:
+        key = (dispatch['draft_id'], dispatch['version'], dispatch['account_id'])
+        by_delivery.setdefault(key, []).append(dispatch)
+    for (_, version, author), entries in by_delivery.items():
+        recorded = {beijing_time(entry['sent_at']) for entry in entries}
+        phone_ids = phones.get(author, ())
+        for profile in LIVE_FORMATS:
+            key = 'mobile_pickup_dispatch:' + package_version(version, profile)
+            receipts = get_meta(c, key, {})
+            times = set()
+            for phone_id, receipt in receipts.items():
+                if receipt.get('state') != 'written' or not receipt.get('time'):
+                    continue
+                times.update(receipt.get('qianfan_confirmations', {}).get(author, {}).values())
+                if len(phone_ids) == 1 and phone_id in phone_ids:
+                    # Legacy receipts must corroborate the ledger's timestamp for this author.
+                    legacy_times = {receipt['time'], receipt.get('first_time', receipt['time']),
+                                    *receipt.get('times_by_day', {}).values()}
+                    times.update(sent for sent in legacy_times if beijing_time(sent) in recorded)
+            for sent_at in sorted(times, key=beijing_time):
+                if published < beijing_time(sent_at) <= cutoff:
+                    yield dict(entries[0], sent_at=sent_at, pickup_confirmation=True)
+
+
 def matching_dispatches(c, note, accounts):
     name = note['account_name'].strip()
     known = accounts.get(name, set())
@@ -96,7 +150,9 @@ def matching_dispatches(c, note, accounts):
         keys.update(known)
     if name and len(known) <= 1:
         keys.add(nickname_key(name))
-    return [d for d in rows(c, '''WITH deliveries AS (
+    published = beijing_time(note['published_at'])
+    start, end = dispatch_window(published)
+    deliveries = [d for d in rows(c, '''WITH deliveries AS (
         SELECT d.* FROM qianfan_dispatch d JOIN qianfan_products p
         ON p.product_id=d.product_id WHERE p.note_id=?
     )
@@ -104,8 +160,11 @@ def matching_dispatches(c, note, accounts):
     UNION ALL
     SELECT d.draft_id,d.version,d.account_id,d.product_id,d.title,dd.sent_at,d.snapshot
     FROM deliveries d JOIN qianfan_dispatch_days dd USING (draft_id,version,account_id)
-    WHERE dd.sent_day=? ORDER BY sent_at DESC''', (note['id'], day(note['published_at']).isoformat()))
+    WHERE dd.sent_day BETWEEN ? AND ? ORDER BY sent_at DESC''',
+                              (note['id'], start.date().isoformat(), end.date().isoformat()))
         if d['account_id'] in keys]
+    deliveries.extend(late_pickup_dispatches(c, deliveries.copy(), accounts, published, end))
+    return deliveries
 
 
 def yesterday():
@@ -155,17 +214,18 @@ def reconcile(c):
     matches = {}
     owners = {}
     accounts = collected_accounts(c)
+    linked = {draft for (draft,) in c.execute('SELECT draft_id FROM qianfan_notes WHERE draft_id IS NOT NULL')}
     for note in rows(c, 'SELECT * FROM qianfan_notes WHERE draft_id IS NULL'):
         if misread_note_id(note['id'], note['account_id'], note['account_name']):
             continue
+        title = title_key(note['title'])
+        published = beijing_time(note['published_at'])
         dispatches = matching_dispatches(c, note, accounts)
         for dispatch in dispatches:
-            sent = beijing_time(dispatch['sent_at'])
-            published = beijing_time(note['published_at'])
-            if (sent.date() != published.date() or sent > published or not title_key(dispatch['title'])
-                    or title_key(dispatch['title']) != title_key(note['title'])):
-                continue
             draft = dispatch['draft_id']
+            if (draft in linked or not title or title_key(dispatch['title']) != title
+                    or not dispatch_in_window(dispatch, published)):
+                continue
             matches.setdefault(note['id'], (note, {}))[1].setdefault(draft, {})[dispatch['version']] = dispatch
             owners.setdefault(draft, set()).add(note['id'])
     for note, choices in matches.values():
