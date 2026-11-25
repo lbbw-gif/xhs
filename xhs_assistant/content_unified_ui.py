@@ -1078,6 +1078,8 @@ class ContentWorkspace(LegacyFlow):
         self.web_queue = action('加入网页版发布清单', self.add_current_to_web, self.footer.layout())
         self.mobile_dispatch = action('分发到手机', self.distribute_mobile, self.footer.layout())
         self.mobile_dispatch.setObjectName('flowPrimary')
+        self.live_export = action('', self.export_live, self.footer.layout())
+        self.live_export.setObjectName('flowPrimary')
         ui.layout().setSpacing(6);ui.layout().setContentsMargins(8,8,8,8)
         ui.products.setFixedHeight(48)
         self.steps.layout().setContentsMargins(12,6,12,6)
@@ -1102,7 +1104,6 @@ class ContentWorkspace(LegacyFlow):
         self.live_motion.currentTextChanged.connect(self.live_motion_changed)
         tools.addWidget(motion_label)
         tools.addWidget(self.live_motion)
-        self.live_export = action('', self.export_live, tools)
         self.live_open = action('打开成品目录', self.open_live_output, tools)
         self.live_open.hide()
         tools.addStretch()
@@ -1229,8 +1230,15 @@ class ContentWorkspace(LegacyFlow):
                 feedback = f'{"已核对已有成品" if reused else "已生成并回读"} {count} 张安卓实况 · 每张 3 秒'
             self.live_result = (service.output, versions, motion, feedback)
             self.refresh()
-            if error is not None and self.index != LIVE_STAGE:
-                self.message.setText(feedback)
+            if error is not None:
+                if self.index != LIVE_STAGE:
+                    self.message.setText(feedback)
+                return
+            if self.index == LIVE_STAGE:
+                current = self.live_context()
+                if (current and current[0].output == service.output and current[1:] == (track, versions)
+                        and self.live_motion.currentText() == motion):
+                    self.switch(3)
 
         controls = ui.local_controls() + [self.primary, self.live_export, self.live_motion,
                                           self.live_open, self.live_preview]
@@ -1311,7 +1319,7 @@ class ContentWorkspace(LegacyFlow):
             self.mobile_dispatch.setEnabled(enabled)
             self.web_queue.setVisible(self.index == 3 and confirmed)
             self.web_queue.setEnabled(enabled and not state.get('queued'))
-            self.primary.setVisible(not confirmed)
+            self.primary.setVisible(not confirmed and (self.index != LIVE_STAGE or live_done))
             if self.index==0:enabled=enabled and combined
             elif self.index==2:enabled=enabled and (state.get('clean') or bool(self.clean_cards.selected()))
             elif self.index==LIVE_STAGE:enabled=enabled and live_done and not self.live_running
@@ -1320,12 +1328,13 @@ class ContentWorkspace(LegacyFlow):
             self.message.setText(('文案：'+('已审核' if state.get('copy') else '待审核')+'　图片：'+('全部已审核' if state.get('images') else '待审核')+'　两项完成后才能继续') if detail and self.index==0 else f"本地处理完成 {state.get('processed',0)} / {state.get('total',0)} 张" if self.index==2 else '成稿已确认，请选择分发或加入网页版发布清单。' if confirmed else '核对最终图片与文案后确认成稿。' if detail else '选择一篇笔记开始')
             ui.processing.setVisible(self.index==2);ui.single_processing.setVisible(self.index==2)
             if self.index==2:self.clean_cards.refresh()
+            self.live_export.setVisible(self.index == LIVE_STAGE)
             if self.index==LIVE_STAGE:
                 self.refresh_live_result(files)
                 self.live_export.setText(f"一键生成安卓 Live（{state.get('total', 0)} 张）")
                 self.live_export.setEnabled(not self.live_running and ui.host.future is None and not busy)
-                self.message.setText('可选择图片播放实况，也可以进入成稿预览。' if live_done else
-                                     '可直接点击「一键生成安卓 Live」，调整动效后会自动记住。')
+                self.message.setText('可选择图片播放实况。生成完成后将进入成稿预览。' if live_done else
+                                     '生成完成后将进入成稿预览，镜头动效会自动记住。')
             self.clean_hint.setText(f"已采用 {state.get('made',0)} / {state.get('total',0)} 张；本地处理与官方检测分别记录。原图和历史版本保留。")
             self.panel.refresh()
             if self.index==0 and self.panel.legacy_input_note:

@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from threading import Event
@@ -33,6 +34,54 @@ def seed(w, tmp_path, *, external_id='00001'):
     w.service.import_items(track, [Candidate('note', 'n1', '参考笔记', '原文', images=[ImageInput(p) for p in photos[:2]], source_key='n1', fingerprint='v1')])
     w.refresh_all(track); settle(w)
     return track, other, product, photos
+
+
+def test_start_creation_uses_selected_reference_and_current_product(tmp_path):
+    window = MainWindow(Runtime(tmp_path/'data'))
+    host, ui = window.library, window.library.production
+    try:
+        track, _, product, photos = seed(host, tmp_path)
+        other_product = host.service.save_product(track, 'other', name='另一个商品')
+        host.service.import_items(track, [Candidate('note', 'n2', '较新笔记', '另一篇正文',
+                                  images=[ImageInput(photos[2])], source_key='n2', fingerprint='v1')])
+        older = host.service.list_notes(track)[1]
+        original = host.service.note_versions(older['id'])[0]
+        edited_version = host.service.save_note(track, older['id'], original['id'],
+                                                '编辑过的较早笔记', '编辑后的正文', '耳饰', original['link'])
+        host.service.set_sampling_enabled(track, older['id'], 'title', False)
+        host.refresh_all(track)
+        settle(host)
+        ui.products.setCurrentIndex(ui.products.findData(other_product))
+        settle(host)
+        assert ui.products.currentData() != product
+        assert host.navigate('对标笔记')
+        assert [host.note_list.item(i).data(Qt.UserRole)['external_id'] for i in range(2)] == ['n2', 'n1']
+        assert not host.start_creation_button.isEnabled()
+        host.note_list.setCurrentRow(1)
+        settle(host)
+        host.version.setCurrentIndex(1)
+        assert not host.start_creation_button.isEnabled()
+        host.version.setCurrentIndex(0)
+        assert host.start_creation_button.isEnabled()
+        host.start_creation_button.click()
+        settle(host)
+
+        assert host.navigation.current == '任务编排'
+        assert ui.products.currentData() == other_product
+        draft, = ui.service.list_drafts(track)
+        assert ui.copy.key == draft['id'] and draft['product_id'] == other_product
+        assert draft['source_version_id'] == edited_version
+        assert ui.copy.current['title'] == '编辑过的较早笔记'
+        assert ui.copy.current['body'] == '编辑后的正文'
+        assert ui.copy.current['topics'] == '耳饰'
+        assert [slot['source_asset_id'] for slot in ui.active_slots()] == json.loads(original['images'])
+
+        host.service.import_items(track, [Candidate('note', 'n1', '重新导入的笔记', '新版本',
+                                  source_key='n1', fingerprint='v2')])
+        assert [note['external_id'] for note in host.service.list_notes(track)] == ['n1', 'n2']
+    finally:
+        window.close()
+        host.close_service()
 
 
 def test_image_management_locates_and_removes_exact_source(tmp_path, monkeypatch):

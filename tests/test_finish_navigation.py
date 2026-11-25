@@ -6,8 +6,8 @@ from xhs_assistant.review import Review
 from xhs_assistant.storage import Runtime
 
 
-@pytest.mark.parametrize('search_current_only', [False, True])
-def test_finish_follows_confirmed_note_to_pending_distribution(tmp_path, monkeypatch, search_current_only):
+@pytest.mark.parametrize('search_current_only', [False, True], ids=['next-task-visible', 'only-current-visible'])
+def test_finish_follows_the_visible_task_list(tmp_path, monkeypatch, search_current_only):
     window = MainWindow(Runtime(tmp_path / 'data'))
     host = window.library
     ui = host.production
@@ -42,8 +42,10 @@ def test_finish_follows_confirmed_note_to_pending_distribution(tmp_path, monkeyp
         expected_motion = ui.content_flow.live_motion.currentText()
         ui.content_flow.finish(dict(ui.detail['draft']))
         settle(host)
-        assert ui.task_filter.currentData() == '待发布', ui.content_flow.message.text()
-        assert ui.tasks.count() == 1 and ui.copy.key == keys[0]
+        expected_category, expected_key = ('待发布', keys[0]) if search_current_only else ('制作中', keys[1])
+        assert ui.task_filter.currentData() == expected_category, ui.content_flow.message.text()
+        assert ui.tasks.count() == 1 and ui.copy.key == expected_key
+        assert ui.detail['draft']['id'] == expected_key
         assert done == {keys[0]}
 
         ui.search.clear()

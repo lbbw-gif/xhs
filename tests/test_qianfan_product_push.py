@@ -21,8 +21,9 @@ from xhs_assistant.codex_queue import CodexQueue
 from xhs_assistant.codex_runtime import CodexRuntime, settings
 from xhs_assistant.importers import Candidate, ImageInput
 from xhs_assistant.library import Library, sha
+from xhs_assistant.production import Production
 from xhs_assistant.product_widgets import PRODUCT_ROLE
-from xhs_assistant.qianfan_products import gallery, push, selected
+from xhs_assistant.qianfan_products import gallery, push, push_receipt, selected
 from xhs_assistant.storage import Runtime
 
 
@@ -65,13 +66,52 @@ def test_retry_and_reuse_existing_product_without_replacing_references(sample):
         push(library, track, request_id, product, fetch=interrupted)
     assert not library.query('SELECT id FROM drafts')
     receipt = push(library, track, request_id, product, fetch=fetch)
+    assert receipt == {'track_id': track, 'product_id': key}
     assert downloads == ['material-1', 'material-3', 'material-4', 'material-5', 'material-2']
     assert push(library, track, request_id, product, fetch=fetch) == receipt
-    assert len(library.query('SELECT id FROM drafts')) == 1
+    assert not library.query('SELECT id FROM drafts')
+    assert not library.query('SELECT id FROM production_plans')
     assert [row['asset'] for row in gallery(library, key)] == [sha(image) for image in images.values()]
     previous, = library.list_products(track)
     assert previous['name'] == '手工商品' and previous['specs'] == '2 cm'
     assert json.loads(previous['images']) == [sha(images[key]) for key in ('material-1', 'material-3')]
+
+
+def test_schema_upgrade_keeps_legacy_push_receipts_and_their_tasks(sample):
+    library, track, _, product, downloads, fetch = sample
+    key = library.save_product(track, product['id'], '旧商品')
+    production = Production(library)
+    draft, = production.create_plan(production.preview(track, key, 'boost', None, 1))
+    request_id = uuid4().hex
+    orphaned_request_id = uuid4().hex
+
+    def use_legacy_schema(c):
+        c.execute('DROP TABLE qianfan_product_receipts')
+        c.execute('INSERT INTO qianfan_product_pushes VALUES (?,?,?)', (request_id, draft, track))
+        c.execute('INSERT INTO qianfan_product_pushes VALUES (?,?,?)', (orphaned_request_id, uuid4().hex, track))
+        c.execute('PRAGMA user_version=24')
+
+    library.db.submit(use_legacy_schema).result()
+    root = library.root
+    library.runtime.close()
+    with_legacy_receipt = Runtime(root)
+    try:
+        reopened = Library(with_legacy_receipt)
+        assert push_receipt(reopened, request_id) == {'track_id': track, 'product_id': key}
+        assert push(reopened, track, request_id, product, fetch=fetch)['product_id'] == key
+        assert not downloads
+        assert reopened.query('SELECT id FROM drafts') == [{'id': draft}]
+        assert list((root / 'backups').glob('before-v25-*.sqlite3'))
+        assert push_receipt(reopened, orphaned_request_id) is None
+        assert not reopened.query('SELECT id FROM qianfan_product_receipts WHERE id=?', (orphaned_request_id,))
+
+        # An earlier v25 build may already have materialized the orphan with a NULL product ID.
+        reopened.db.submit(lambda c: c.execute('INSERT INTO qianfan_product_receipts VALUES (?,?,NULL)',
+                                               (orphaned_request_id, track))).result()
+        assert push(reopened, track, orphaned_request_id, product, fetch=fetch)['product_id'] == key
+        assert downloads == product['images']
+    finally:
+        with_legacy_receipt.close()
 
 
 def test_native_product_request_honors_binding_and_waits_for_receipt(tmp_path, monkeypatch):
@@ -87,7 +127,7 @@ def test_native_product_request_honors_binding_and_waits_for_receipt(tmp_path, m
     queued = json.loads((inbox / f'{key}.request').read_text(encoding='utf-8'))
     assert set(queued['product']) == {'id', 'name', 'images'}
     assert edge.request(tmp_path, extension, binding, {'method': 'push_status', 'id': key}) == {'state': 'queued'}
-    edge.write_json(inbox / f'{key}.result', {'state': 'done', 'draft_id': 'test-draft'})
+    edge.write_json(inbox / f'{key}.result', {'state': 'done', 'product_id': 'test-product'})
     assert edge.request(tmp_path, extension, binding, message)['state'] == 'done'
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     edge.write_json(tmp_path / 'native-host.json', {'path': 'other.exe', 'allowed_origins': [f'chrome-extension://{extension}/']})
@@ -110,7 +150,7 @@ def test_status_preserves_slow_requests_and_reads_receipt_after_queue_drains(tmp
     assert edge.request(tmp_path, extension, binding, message) == {'state': 'queued'}
 
     original_is_file = Path.is_file
-    done = {'state': 'done', 'draft_id': 'test-draft'}
+    done = {'state': 'done', 'product_id': 'test-product'}
 
     def drain(path):
         if path == pending:
@@ -123,7 +163,7 @@ def test_status_preserves_slow_requests_and_reads_receipt_after_queue_drains(tmp
 
 
 @pytest.mark.parametrize('empty_library', [False, True])
-def test_desktop_receives_push_and_selects_created_task(sample, tmp_path, monkeypatch, empty_library):
+def test_desktop_receives_push_and_displays_product_without_creating_tasks(sample, tmp_path, monkeypatch, empty_library):
     library, track, images, product, _, fetch = sample
     if empty_library:
         library = Library(Runtime(tmp_path / 'empty'))
@@ -150,25 +190,39 @@ def test_desktop_receives_push_and_selects_created_task(sample, tmp_path, monkey
         host.qianfan.poll_products()
         settle(host)
         receipt = edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key})
-        assert receipt['state'] == 'done'
-        assert host.production.copy.key == receipt['draft_id']
-        assert host.production.tasks.count() == 1
+        products = library.list_products(host.current_track())
+        assert receipt == {'state': 'done', 'product_id': products[0]['id']}
+        assert products[0]['external_id'] == product['id']
+        assert host.production.tasks.count() == 0
+        assert not library.query('SELECT id FROM drafts')
         previews = host.production.products.currentData(PRODUCT_ROLE)['paths']
         assert len(previews) == len(images) and not QPixmap(previews[0]).isNull()
-        assert host.production.detail['product_paths'] == []
-        assert host.production.copy.product_gallery.count() == len(images)
         if empty_library:
             assert host.tracks.currentText() == '默认'
         host.product_list.setCurrentRow(0)
         assert host.product_gallery.count() == len(images)
         if not empty_library:
-            # A restart can leave the request after the draft commits but before its receipt is written.
-            (inbox / f'{key}.result').unlink()
+            # A restart can leave the request after the product receipt commits to the database.
+            result_path = inbox / f'{key}.result'
+            result_path.unlink()
             edge.write_json(request_path, envelope)
             os.utime(request_path, (edge.epoch() - 601,) * 2)
             host.qianfan.poll_products()
             assert edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key}) == receipt
-            assert len(library.query('SELECT id FROM drafts')) == 1
+
+            library.delete_product(track, receipt['product_id'])
+            os.utime(result_path, (edge.epoch() - 86401,) * 2)
+            host.qianfan.poll_products()
+            assert edge.request(mailbox, extension, binding, message) == {'state': 'queued'}
+            host.qianfan.poll_products()
+            settle(host)
+            replacement, = library.list_products(track)
+            assert replacement['id'] != receipt['product_id'] and replacement['external_id'] == product['id']
+            assert edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key}) == {
+                'state': 'done', 'product_id': replacement['id']}
+            assert push_receipt(library, key) == {'track_id': track, 'product_id': replacement['id']}
+            assert len(gallery(library, replacement['id'])) == len(images)
+            assert not library.query('SELECT id FROM drafts')
     finally:
         window.close()
         host.close_service()
@@ -238,7 +292,7 @@ def test_shelf_button_requires_one_checked_product_and_uses_list_response(offlin
             checked.first.check()
             page.locator('#current-store').evaluate("element => element.textContent = '测试店铺'")
             button.click()
-            expect(page.get_by_role('status')).to_have_text('已推送，任务已创建')
+            expect(page.get_by_role('status')).to_have_text('已推送，商品已入库')
             message = page.evaluate('window.sent[1]')
             assert message['product'] == {'id': key, 'name': '测试商品', 'images': materials}
         finally:
@@ -282,8 +336,8 @@ print(json.dumps(dict(type='turn.completed')))
 
     runner = CodexRuntime(library, command_override=launch, generated_root=generated)
     jobs = runner.jobs
+    keys = jobs.production.create_plan(jobs.production.preview(track, receipt['product_id'], 'boost', None, 3 if bulk else 1))
     if bulk:
-        jobs.production.create_plan(jobs.production.preview(track, receipt['product_id'], 'boost', None, 2))
         queue = CodexQueue(runner, None)
         try:
             queue.submit(jobs.production.list_drafts(track), 'copy', ['title'])
@@ -297,14 +351,15 @@ print(json.dumps(dict(type='turn.completed')))
         finally:
             queue.shutdown()
         return
-    batch = jobs.prepare(track, receipt['draft_id'], settings(library))
+    draft, = keys
+    batch = jobs.prepare(track, draft, settings(library))
     runner.start(batch['id'], 'copy')
     wait(runner)
     assert [(row['kind'], row['state']) for row in jobs.rounds(batch['id'])] == [
         ('reference', 'succeeded'), ('copy', 'succeeded')]
     assert [item['role'] for item in selected(library, receipt['product_id'])] == ['product', 'wearing']
     jobs.adopt_copy(batch['id'], jobs.copies(batch['id'])[0]['id'])
-    slot = jobs.production.detail(track, receipt['draft_id'])['slots'][0]['id']
+    slot = jobs.production.detail(track, draft)['slots'][0]['id']
     runner.start(batch['id'], 'image', slot=slot)
     wait(runner)
     assert jobs.rounds(batch['id'])[-1]['state'] == 'succeeded'

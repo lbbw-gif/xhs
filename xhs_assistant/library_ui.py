@@ -178,6 +178,9 @@ class LibraryWidget(QWidget):
         actions=QHBoxLayout();ndv.addLayout(actions)
         self.edit_note_button=button('编辑笔记',self.edit_note,actions)
         self.restore_note_button=button('恢复此版本',self.restore_note,actions);actions.addStretch()
+        self.start_creation_button = button('开始创作', self.start_note_creation, actions)
+        self.start_creation_button.setToolTip('使用笔记的最新版本，为内容制作中当前选中的商品创建任务。')
+        self.start_creation_button.setEnabled(False)
         form=QFormLayout();ndv.addLayout(form,1)
         self.note_title=QLineEdit();self.note_text=QPlainTextEdit();self.note_topics=QPlainTextEdit();self.note_link=QLineEdit()
         self.note_topics.setMaximumHeight(90)
@@ -445,7 +448,7 @@ class LibraryWidget(QWidget):
         track=self.current_track()
         if not track: QMessageBox.information(self,'选择赛道','请先新建并选择一个赛道。')
         return track
-    def refresh_all(self,selected=None,*,pushed=None):
+    def refresh_all(self,selected=None):
         def finish(data):
             old=selected or self.current_track();self.shop.setText(data['shop']['name']);self.shop.setToolTip(data['shop']['name'])
             self.tracks.blockSignals(True);self.tracks.clear()
@@ -454,9 +457,9 @@ class LibraryWidget(QWidget):
             i=self.tracks.findData(old)
             if i>=0:self.tracks.setCurrentIndex(i)
             self.render_tracks(data['tracks'])
-            self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh(pushed=pushed)
+            self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
-    def refresh(self,*args,pushed=None):
+    def refresh(self,*args):
         if hasattr(self,'plan_workspace') and self.plan_workspace.context != self.plan_workspace.current_context():
             if not self.plan_workspace.can_leave():
                 with QSignalBlocker(self.tracks):self.tracks.setCurrentIndex(self.tracks.findData(self.plan_workspace.context[1]))
@@ -479,10 +482,7 @@ class LibraryWidget(QWidget):
         def finish(value):
             self.products,self.notes,self.product_paths=value;self.render_lists()
             self.status.clear()
-            if pushed and pushed['track_id'] == track:
-                self.production.creation_finished([pushed['draft_id']], product_id=pushed['product_id'])
-            else:
-                self.production.reload()
+            self.production.reload()
         self.busy(load,finish)
     def render_lists(self,*args):
         # Clear/populate without selection signals starting a load for an outgoing item.
@@ -531,6 +531,7 @@ class LibraryWidget(QWidget):
         self.version.clear();self.note_text.clear();self.note_gallery.clear()
         self.note_title.clear();self.note_topics.clear();self.note_link.clear();self.note_warning.clear()
         self.edit_note_button.setEnabled(False);self.restore_note_button.setEnabled(False)
+        self.start_creation_button.setEnabled(False)
         self.note_sampling={}
         for field,control in self.sampling_buttons.items():
             control.setEnabled(False);self.sampling_labels[field].clear()
@@ -626,11 +627,31 @@ class LibraryWidget(QWidget):
         self.note_topics.setPlainText(v['topics']);self.note_link.setText(v['link'])
         self.note_warning.setText('需核对：'+'；'.join(warnings) if warnings else '')
         self.edit_note_button.setEnabled(i==0);self.restore_note_button.setEnabled(i>0)
+        self.start_creation_button.setEnabled(i == 0)
         for field,control in self.sampling_buttons.items():
             enabled=self.note_sampling.get(field,{}).get('enabled',True)
             control.setText('移出随机池' if enabled else '恢复随机');control.setEnabled(i==0)
             self.sampling_labels[field].setText('参与随机' if enabled else '已移出随机池')
         self.note_gallery.set_images(self.version_paths[i])
+
+    def start_note_creation(self):
+        if self.future is not None or self.version.currentIndex() != 0 or not self.versions:
+            return
+        track = self.current_track()
+        product = self.production.products.currentData()
+        if not product:
+            self.status.setText('当前赛道还没有商品，请先到商品库添加商品。')
+            return
+        version = self.versions[0]['id']
+
+        def done(keys):
+            if self.navigate('任务编排'):
+                self.production.creation_finished(keys, product_id=product)
+
+        controls = [self.start_creation_button, self.note_list, self.version, self.search,
+                    self.tracks, *self.navigation.controls]
+        self.busy(lambda: self.production.service.create_from_note(track, product, version), done,
+                  lambda exc: self.status.setText(f'创建任务失败：{exc}'), controls=controls)
 
     def delete_note_image(self):
         index, row = self.version.currentIndex(), self.note_gallery.currentRow()

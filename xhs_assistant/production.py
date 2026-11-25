@@ -176,7 +176,16 @@ class Production:
         c.execute('INSERT INTO draft_revisions VALUES (?,?,?,?,?,?)',
                   (uuid4().hex, draft_id, draft['revision'], encode({'draft': draft, 'slots': slots}), reason, now()))
 
-    def create_plan(self, preview, *, shelf_request=None):
+    def create_from_note(self, track, product_id, version_id):
+        found = self.library.query('''SELECT v.images FROM note_versions v JOIN notes n ON n.id=v.note_id
+            WHERE v.id=? AND n.track_id=?''', (version_id, track))
+        if not found:
+            raise ValueError('对标笔记不存在或不属于当前赛道。')
+        entry = dict(source_version_id=version_id, images=json.loads(found[0]['images']))
+        return self.create_plan(dict(track=track, product_id=product_id, mode='boost', target=None,
+                                     entries=[entry]), explicit_reference=True)
+
+    def create_plan(self, preview, *, explicit_reference=False):
         with self.library.lock:
             track, product_id = preview['track'], preview['product_id']
             product = self.product(track, product_id)
@@ -189,10 +198,6 @@ class Production:
             statistics = self.statistics(track, product_id, target)
             plan, item = uuid4().hex, uuid4().hex
             def save(c):
-                if shelf_request:
-                    existing = c.execute('SELECT draft_id FROM qianfan_product_pushes WHERE id=?', (shelf_request,)).fetchone()
-                    if existing:
-                        return [existing[0]]
                 c.execute('INSERT INTO production_plans VALUES (?,?,?,?)', (plan, track, mode, now()))
                 c.execute('INSERT INTO plan_items VALUES (?,?,?,?,?,?,?)',
                           (item, plan, product_id, target, len(entries), encode(statistics), encode(product)))
@@ -215,7 +220,7 @@ class Production:
                         c.execute('INSERT INTO image_slots VALUES (?,?,?,?,?,?)', (uuid4().hex, key, asset, pos, 1, None))
                     self._snapshot(c, key, '创建制作任务')
                     from .copywriting import seed_copy
-                    seed_copy(c, key)
+                    seed_copy(c, key, explicit_reference=explicit_reference)
                     if 'values' in entry:
                         from .copywriting import Copywriting
                         from .topics import Topics, clean_body, parse_topics
@@ -244,8 +249,6 @@ class Production:
                         row=rows(c,'SELECT * FROM copy_drafts WHERE draft_id=?',(key,))[0]
                         Copywriting.update(c,key,row,values,'采用创建前独立取材',sources)
                     keys.append(key)
-                if shelf_request:
-                    c.execute('INSERT INTO qianfan_product_pushes VALUES (?,?,?)', (shelf_request, keys[0], track))
                 return keys
             return self.db.submit(save).result()
 

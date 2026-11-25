@@ -2,13 +2,18 @@
 from datetime import date, datetime
 from difflib import SequenceMatcher
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
+from pathlib import Path
 import sys
 from time import time
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+from openpyxl import Workbook
+from openpyxl.styles import Font
+from openpyxl.utils.exceptions import IllegalCharacterError
+from PySide6.QtCore import QIODevice, QSaveFile, QStandardPaths, Qt, QTimer
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .qianfan import (BEIJING, START, Qianfan, beijing_time, collected_accounts, dispatch_in_window,
@@ -28,6 +33,7 @@ class QianfanWidget(QWidget):
         self.search.returnPressed.connect(self.refresh)
         controls.addWidget(self.search, 1)
         for label, action in [('查询', self.refresh), ('复制笔记 ID 和商品 ID', self.copy_ids),
+                              ('导出 Excel', self.export_excel),
                               ('确认关联成稿', self.associate), ('配置 / 暂停采集', self.configure),
                               ('立即采集', lambda: self.start(yesterday())), ('补采指定日期', self.backfill)]:
             button = QPushButton(label)
@@ -171,6 +177,7 @@ class QianfanWidget(QWidget):
         from . import manual_notes
         if manual_notes.ENABLED or os.environ.get('XHS_OFFLINE_SERVICES') == '1':
             return
+        from .qianfan_products import push, push_receipt
         settings = self.settings()
         if not settings.get('store') or not edge.valid_binding(settings.get('binding')):
             return
@@ -202,8 +209,8 @@ class QianfanWidget(QWidget):
                     queued.unlink(missing_ok=True)
                     continue
                 if time() - queued.stat().st_mtime > 600:
-                    stored = library.query('SELECT draft_id FROM qianfan_product_pushes WHERE id=?', (queued.stem,))
-                    result = ({'state': 'done', 'draft_id': stored[0]['draft_id']} if stored else
+                    stored = push_receipt(library, queued.stem)
+                    result = ({'state': 'done', 'product_id': stored['product_id']} if stored else
                               {'state': 'failed', 'error': '接收超时，请重新推送。'})
                     edge.write_json(receipt, result)
                     queued.unlink(missing_ok=True)
@@ -211,7 +218,6 @@ class QianfanWidget(QWidget):
                 track = self.host.current_track()
 
                 def work():
-                    from .qianfan_products import push
                     return push(library, track, queued.stem, envelope['product'])
 
                 def reply(value):
@@ -219,21 +225,23 @@ class QianfanWidget(QWidget):
                     queued.unlink(missing_ok=True)
 
                 def done(value):
-                    reply({'state': 'done', 'draft_id': value['draft_id']})
+                    reply({'state': 'done', 'product_id': value['product_id']})
                     if value['product_id'] and not self.host.current_track():
-                        self.host.refresh_all(value['track_id'], pushed=value)
+                        self.host.refresh_all(value['track_id'])
                         return
                     if value['track_id'] == self.host.current_track() and value['product_id']:
                         self.host.production.skill_workspace.refresh_product_views(reload=False)
-                        self.host.production.creation_finished([value['draft_id']], product_id=value['product_id'])
+                        self.host.refresh_managed_tracks()
+                        self.host.production.reload()
                     track_name = library.query('SELECT name FROM tracks WHERE id=?', (value['track_id'],))
                     label = track_name[0]['name'] if track_name else ''
-                    self.host.status.setText(f'千帆商品已加入「{label}」的任务清单。')
+                    if value['product_id']:
+                        self.host.status.setText(f'千帆商品已保存到「{label}」的商品库。')
 
                 def failed(exc):
-                    stored = library.query('SELECT draft_id FROM qianfan_product_pushes WHERE id=?', (queued.stem,))
+                    stored = push_receipt(library, queued.stem)
                     if stored:
-                        reply({'state': 'done', 'draft_id': stored[0]['draft_id']})
+                        reply({'state': 'done', 'product_id': stored['product_id']})
                     else:
                         reply({'state': 'failed', 'error': str(exc)})
 
@@ -266,6 +274,77 @@ class QianfanWidget(QWidget):
                 self.table.setItem(index, col, QTableWidgetItem(str(row[key] or '')))
         self.status.setText(f'{len(ledger)} 篇 · 欠采 {len(absent)} 天' +
                             (f' · 最早欠采 {absent[0]}' if absent else ''))
+
+    def export_excel(self):
+        table = self.table
+        row_count = table.rowCount()
+        if not row_count:
+            self.status.setText('当前列表没有可导出的商品笔记。')
+            return
+
+        columns = range(table.columnCount())
+        headers = [table.horizontalHeaderItem(column).text() for column in columns]
+        rows = [[table.item(row, column).text() for column in columns] for row in range(row_count)]
+        folder = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or str(Path.home())
+        dialog = QFileDialog(self, '导出商品笔记', folder, 'Excel 工作簿 (*.xlsx)')
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        dialog.setDefaultSuffix('xlsx')
+        dialog.selectFile(f'商品笔记-{datetime.now(BEIJING):%Y%m%d}.xlsx')
+        try:
+            if not dialog.exec():
+                return
+            path = dialog.selectedFiles()[0]
+        finally:
+            dialog.deleteLater()
+        if Path(path).suffix.lower() != '.xlsx':
+            self.status.setText('请使用 .xlsx 扩展名保存商品笔记。')
+            return
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = '商品笔记'
+        sheet.append(headers)
+        for cell in sheet[1]:
+            cell.font = Font(bold=True)
+        for row_number, values in enumerate(rows, start=2):
+            for column, value in enumerate(values, start=1):
+                cell = sheet.cell(row_number, column)
+                if column == 5 and value:
+                    try:
+                        cell.value = beijing_time(value).replace(tzinfo=None)
+                    except ValueError:
+                        pass
+                    else:
+                        cell.number_format = 'yyyy-mm-dd hh:mm:ss'
+                        continue
+                # Keep IDs and titles as literal text, including values beginning with '='.
+                try:
+                    cell.value = value
+                except IllegalCharacterError:
+                    self.status.setText(f'导出失败：第 {row_number - 1} 条笔记的「{headers[column - 1]}」含有 Excel 无法保存的控制字符。')
+                    return
+                cell.data_type = 's'
+        for column, width in zip('ABCDEF', (36, 30, 20, 36, 22, 34)):
+            sheet.column_dimensions[column].width = width
+        sheet.freeze_panes = 'A2'
+        sheet.auto_filter.ref = sheet.dimensions
+
+        try:
+            with BytesIO() as output:
+                workbook.save(output)
+                data = output.getvalue()
+            target = QSaveFile(path)
+            if not target.open(QIODevice.WriteOnly):
+                raise OSError(target.errorString())
+            if target.write(data) != len(data):
+                target.cancelWriting()
+                raise OSError(target.errorString())
+            if not target.commit():
+                raise OSError(target.errorString())
+        except (OSError, ValueError) as exc:
+            self.status.setText(f'导出失败：{exc}')
+            return
+        self.status.setText(f'已导出 {row_count} 篇商品笔记 · {Path(path).name}')
 
     def copy_ids(self):
         row = self.table.currentRow()

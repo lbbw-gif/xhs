@@ -15,13 +15,13 @@ def copy_was_edited(c, key):
     return bool(c.execute("SELECT 1 FROM copy_history WHERE draft_id=? AND (reason='手动编辑' OR reason LIKE '采用 AI 结果 %' OR reason LIKE '采用 Codex 结果 %') LIMIT 1", (key,)).fetchone())
 
 
-def seed_copy(c, key):
+def seed_copy(c, key, *, explicit_reference=False):
     if c.execute('SELECT 1 FROM copy_drafts WHERE draft_id=?', (key,)).fetchone(): return
     source = rows(c, '''SELECT v.* FROM drafts d JOIN note_versions v ON v.id=d.source_version_id WHERE d.id=?''', (key,))
     source = source[0] if source else {}
     from .field_sampling import allowed, state
-    if source:source['sampling']=state(c,source['note_id'])
-    available={f for f in FIELDS if source and allowed(source,f)}
+    if source and not explicit_reference:source['sampling']=state(c,source['note_id'])
+    available={f for f in FIELDS if source and (explicit_reference or allowed(source,f))}
     values={f:source[f] if f in available else '' for f in FIELDS}
     sources={f:source['id'] if f in available else None for f in FIELDS}
     c.execute('INSERT INTO copy_drafts VALUES (?,?,?,?,?,?,?)',

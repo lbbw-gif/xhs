@@ -148,11 +148,25 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert flow.index == LIVE_STAGE
         settle(h)
         assert not exports and not flow.live_open.isVisible() and not flow.primary.isEnabled()
+        footer = flow.footer.layout()
+        assert flow.live_export.isVisible() and footer.indexOf(flow.live_export) == footer.count() - 1
         flow.live_motion.setCurrentText('缓慢缩小')
         assert not exports and not flow.primary.isEnabled()
+        with monkeypatch.context() as failure_patch:
+            def fail_generate(*args):
+                raise ValueError('模拟 Live 生成失败')
+
+            failure_patch.setattr('xhs_assistant.note_android_live.NoteAndroidLive.generate', fail_generate)
+            flow.live_export.click()
+            settle(h)
+            assert flow.index == LIVE_STAGE and flow.live_export.isEnabled()
+            assert '模拟 Live 生成失败' in flow.live_feedback.text()
         flow.live_export.click()
         settle(h)
         assert exports == [(track, keys[0], '缓慢缩小')]
+        assert flow.index == 3 and ui.workspaces.currentIndex() == 3
+        assert flow.live_export.isHidden() and flow.primary.text() == '确认成稿'
+        flow.switch(LIVE_STAGE)
         assert flow.live_open.isVisible()
         assert flow.live_preview.gallery.count() == count and flow.live_preview.play_button.isEnabled()
         assert flow.live_preview.still.current_path.endswith('01_MP.jpg')
@@ -169,6 +183,8 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
                             lambda url: opened.append(url.toLocalFile()))
         flow.live_export.click()
         settle(h)
+        assert flow.index == 3 and flow.live_export.isHidden()
+        flow.switch(LIVE_STAGE)
         assert not opened and '已核对已有成品' in flow.live_feedback.text()
         assert flow.live_preview.still.current_path.endswith('02_MP.jpg')
         flow.live_open.click()

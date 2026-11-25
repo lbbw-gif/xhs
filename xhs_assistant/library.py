@@ -225,7 +225,8 @@ class Library:
         return self.query('''SELECT n.*,v.title,v.body,v.topics,v.images,v.warnings,v.created,
             (SELECT count(*) FROM note_versions z WHERE z.note_id=n.id) AS versions
             FROM notes n JOIN note_versions v ON v.rowid=(SELECT max(rowid) FROM note_versions WHERE note_id=n.id)
-            WHERE n.track_id=? ORDER BY v.rowid DESC''',(track,))
+            WHERE n.track_id=? ORDER BY COALESCE((SELECT max(i.rowid) FROM note_versions i
+                WHERE i.note_id=n.id AND i.fingerprint NOT LIKE 'manual:%'),v.rowid) DESC''',(track,))
 
     @staticmethod
     def _linked_note_tasks(c, keys):

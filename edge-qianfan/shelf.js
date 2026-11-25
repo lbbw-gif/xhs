@@ -101,7 +101,7 @@
       }
       if (result?.state === 'done') {
         await chrome.storage.local.remove(retryKey);
-        status.textContent = '已推送，任务已创建';
+        status.textContent = '已推送，商品已入库';
       } else {
         if (result?.state === 'failed') await chrome.storage.local.remove(retryKey);
         throw Error(result?.error || '助手仍在处理，再次推送可检查结果。');

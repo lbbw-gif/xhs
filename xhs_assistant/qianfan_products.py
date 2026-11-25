@@ -9,7 +9,6 @@ from PIL import Image
 
 from .importers import ImageInput
 from .library import sha
-from .production import Production
 
 
 CDN = 'https://qimg.xiaohongshu.com/material_space/'
@@ -31,6 +30,20 @@ def install(c):
         asset TEXT NOT NULL REFERENCES assets(id), PRIMARY KEY(product_id,position))''')
     c.execute('''CREATE TABLE IF NOT EXISTS qianfan_product_pushes (
         id TEXT PRIMARY KEY, draft_id TEXT NOT NULL, track_id TEXT NOT NULL)''')
+
+
+def install_receipts(c):
+    c.execute('''CREATE TABLE IF NOT EXISTS qianfan_product_receipts (
+        id TEXT PRIMARY KEY, track_id TEXT NOT NULL, product_id TEXT)''')
+    c.execute('''INSERT OR IGNORE INTO qianfan_product_receipts(id,track_id,product_id)
+        SELECT q.id,q.track_id,d.product_id FROM qianfan_product_pushes q
+        JOIN drafts d ON d.id=q.draft_id JOIN products p ON p.id=d.product_id''')
+
+
+def push_receipt(library, request_id):
+    receipts = library.query('''SELECT r.track_id,p.id AS product_id FROM qianfan_product_receipts r
+        JOIN products p ON p.id=r.product_id WHERE r.id=?''', (request_id,))
+    return receipts[0] if receipts else None
 
 
 def validate(product):
@@ -109,10 +122,9 @@ def reference_choices(candidates, result):
 def push(library, track, request_id, product, *, fetch=download):
     external_id, name, materials = validate(product)
     with library.lock:
-        receipt = library.query('''SELECT q.draft_id,q.track_id,d.product_id FROM qianfan_product_pushes q
-            LEFT JOIN drafts d ON d.id=q.draft_id WHERE q.id=?''', (request_id,))
-        if receipt:
-            return receipt[0]
+        receipt = push_receipt(library, request_id)
+        if receipt is not None:
+            return receipt
         found = library.query('SELECT id,track_id FROM products WHERE external_id=?', (external_id,))
         if found:
             key, track = found[0]['id'], found[0]['track_id']
@@ -161,7 +173,13 @@ def push(library, track, request_id, product, *, fetch=download):
         raise ValueError(f'还有 {len(failures)} 张主图未下载成功。'
                          + '、'.join(failures[:3]) + '。再次推送时会复用已保存的图片。')
 
-    production = Production(library)
-    preview = production.preview(track, key, 'boost', None, 1)
-    draft, = production.create_plan(preview, shelf_request=request_id)
-    return dict(draft_id=draft, track_id=track, product_id=key)
+    with library.lock:
+        library.db.submit(lambda c: c.execute('''INSERT INTO qianfan_product_receipts(id,track_id,product_id)
+            SELECT ?,track_id,id FROM products WHERE id=?
+            ON CONFLICT(id) DO UPDATE SET track_id=excluded.track_id,product_id=excluded.product_id
+            WHERE NOT EXISTS (SELECT 1 FROM products p WHERE p.id=qianfan_product_receipts.product_id)''',
+            (request_id, key))).result()
+        receipt = push_receipt(library, request_id)
+        if receipt is None:
+            raise ValueError('商品已删除，请重新推送。')
+        return receipt
