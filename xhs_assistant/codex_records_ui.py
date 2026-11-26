@@ -68,9 +68,15 @@ def round_view(directory):
         elif event.get('type') in ('error','turn.failed'):
             conversation.append(('连接恢复过程（非最终结论）：' if is_transport_notice(event) else '错误：')+json.dumps(event.get('error',event.get('message',event)),ensure_ascii=False))
         if event.get('type')=='turn.completed':usage=event.get('usage') or {}
-    checked=obj(directory/'validated-result.json') or obj(directory/'result.json')
-    if isinstance(checked,dict) and isinstance(checked.get('image_review'),dict):
-        conversation.append('生成后检查（模型报告，仍需人工核对）：\n'+json.dumps(checked['image_review'],ensure_ascii=False,indent=2))
+    checked=obj(directory/'validated-result.json')
+    reported=checked or obj(directory/'result.json')
+    if isinstance(reported,dict) and isinstance(reported.get('image_review'),dict):
+        conversation.append('生成后检查（模型报告，仍需人工核对）：\n'+json.dumps(reported['image_review'],ensure_ascii=False,indent=2))
+    warnings=checked.get('handoff_warnings') if isinstance(checked,dict) else None
+    if isinstance(warnings,list):
+        messages=[warning for warning in warnings if isinstance(warning,str) and warning.strip()]
+        if messages:
+            conversation.append('本地图片交接：\n'+'\n'.join(messages))
     if process.get('error'):conversation.append(('暂未生成图片／待补充信息：' if process.get('state')=='needs_input' else '软件校验 / 收尾：')+process['error'])
     recovered=obj(directory/'handoff-recovery.json')
     if recovered.get('state')=='awaiting_review':conversation.append('图片交接已恢复为待审核候选；没有重新生成。原轮次日志保持原状。')

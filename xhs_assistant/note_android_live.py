@@ -8,12 +8,14 @@ from shutil import copyfile, rmtree
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from uuid import uuid4
 
-from .android_motion import BatchOptions, _ffmpeg, _prepare_clip, split_motion_photo, write_motion_photo
-from .android_photo_metadata import PRESET_TAGS, _read, load_camera_presets, prepare_metadata
+from .android_motion import BatchOptions, _ffmpeg, _prepare_clip, split_motion_photo, without_motion_index, write_motion_photo
+from .android_photo_metadata import GPS_TAGS, PRESET_TAGS, _read, load_camera_presets, prepare_metadata
 from .content_audits import media, require
 from .library import sha
 from .local_live import DURATION, MOTIONS
+from .photo_location import locate_image, note_anchor, read_config
 from .storage import program_dir, write_json
 
 DEFAULT_MOTION = "缓慢放大"
@@ -89,7 +91,7 @@ class NoteAndroidLive:
             return signature["motion"]
         return None
 
-    def current_files(self, versions, motion=None, *, verify=False):
+    def current_files(self, versions, motion=None, *, verify=False, connection=None, check_location=True):
         saved = self.saved_batch()
         signature = saved.get("signature")
         if not versions or not isinstance(signature, dict) or signature.get("format") != 1:
@@ -97,6 +99,8 @@ class NoteAndroidLive:
         if batch_profile(saved) not in (None, *LIVE_PROFILES):
             return ()
         if signature.get("motion") not in MOTIONS or (motion and signature["motion"] != motion):
+            return ()
+        if check_location and signature.get("location") != note_anchor(self.library, self.key, connection):
             return ()
         images = signature.get("images")
         if not isinstance(images, list) or any(not isinstance(row, list) or len(row) != 3 for row in images):
@@ -111,6 +115,28 @@ class NoteAndroidLive:
         if verify and not self._reusable(saved, signature, names, output):
             return ()
         return files
+
+    def export_jpeg(self, track, motion, destination):
+        """Export still covers with the exact same reviewed location as the Live files."""
+        with self.library.lock:
+            snapshot = self.library.db.submit(lambda c: self._snapshot(c, track)).result()
+            versions = [row['adopted_version_id'] for row in snapshot]
+            files = self.current_files(versions, motion, verify=True)
+            if not files:
+                raise ValueError('请先生成当前笔记的安卓 Live 并核对成品。')
+            hashes = self.saved_batch()['files']
+            with TemporaryDirectory(prefix='jpg-', dir=destination) as temporary:
+                staged = Path(temporary) / 'jpg'
+                staged.mkdir()
+                for number, file in enumerate(files, 1):
+                    data = file.read_bytes()
+                    if sha256(data).hexdigest() != hashes[file.name]:
+                        raise ValueError('成稿图片已变化，请重新核对。')
+                    cover, _ = split_motion_photo(data)
+                    (staged / f'{number:02d}.jpg').write_bytes(without_motion_index(cover))
+                target = Path(destination) / f'成稿JPG-{uuid4().hex[:8]}'
+                staged.rename(target)
+        return target
 
     def existing_output(self):
         return self.output if self.output.is_dir() or not self.legacy_output.is_dir() else self.legacy_output
@@ -207,7 +233,11 @@ class NoteAndroidLive:
     def _generate(self, track, motion, progress):
         with self.library.lock:
             snapshot = self.library.db.submit(lambda c: self._snapshot(c, track)).result()
-            if self.reorder_cached(snapshot, motion=motion):
+            anchor = note_anchor(self.library, self.key)
+            self._restore_interrupted_swap()
+            saved_signature = self.saved_batch().get('signature')
+            if (isinstance(saved_signature, dict) and saved_signature.get('location') == anchor
+                    and self.reorder_cached(snapshot, motion=motion)):
                 return self.output, True, len(snapshot)
         self.work.mkdir(parents=True, exist_ok=True)
         ffmpeg, exiftool, presets_path = tool_paths()
@@ -221,6 +251,8 @@ class NoteAndroidLive:
             format=1, profile=profile, motion=motion, presets=sha(presets_path),
             images=image_signature(snapshot),
         )
+        if anchor is not None:
+            signature['location'] = anchor
         previous_output = self.existing_output()
         reused = self._reusable(self.saved_batch(), signature, names, previous_output)
         if not reused and not (ffmpeg.is_file() and exiftool.is_file()):
@@ -237,10 +269,15 @@ class NoteAndroidLive:
             staged = Path(temp) / "output"
             if not reused:
                 staged.mkdir()
+                web_key = read_config()['web_key'] if anchor is not None else None
                 for number, (row, name) in enumerate(zip(snapshot, names), 1):
                     progress(number, len(names))
                     try:
-                        self._render(row, staged, name, options, ffmpeg, exiftool)
+                        if anchor is None:
+                            self._render(row, staged, name, options, ffmpeg, exiftool)
+                        else:
+                            location = locate_image(anchor, self.key, row, web_key)
+                            self._render(row, staged, name, options, ffmpeg, exiftool, location=location)
                     except Exception as exc:
                         raise ValueError(f"第 {number} 张（{name}）：{exc}") from exc
                 receipt = dict(signature=signature, files={name: sha(staged / name) for name in names})
@@ -254,6 +291,8 @@ class NoteAndroidLive:
                     raise ValueError(f"当前审核或图片已变化，本批结果未同步。{exc}") from exc
                 if current != snapshot:
                     raise ValueError("当前图片版本或顺序已变化，本批结果未同步。")
+                if note_anchor(self.library, self.key, c) != anchor:
+                    raise ValueError("当前笔记位置已变化，本批结果未同步。")
                 if not reused:
                     self._publish(staged, receipt)
 
@@ -261,7 +300,7 @@ class NoteAndroidLive:
                 self.library.db.submit(finish).result()
         return previous_output if reused else self.output, reused, len(names)
 
-    def _render(self, row, staged, name, options, ffmpeg, exiftool):
+    def _render(self, row, staged, name, options, ffmpeg, exiftool, *, location=None):
         source = self.library.root / row["path"]
         stop = Event()
         with TemporaryDirectory(prefix="photo-", dir=staged.parent) as temp:
@@ -272,13 +311,14 @@ class NoteAndroidLive:
             if sha(source_copy) != row["sha256"]:
                 raise ValueError("图片文件已变化，请重新核对。")
             cover, video, _ = _prepare_clip(source_copy, folder, options, ffmpeg, stop, DURATION, False)
-            prepare_metadata(exiftool, source_copy, cover, preserve=True, presets=options.camera_presets)
+            prepare_metadata(exiftool, source_copy, cover, preserve=True, presets=options.camera_presets, location=location)
             path = staged / name
             write_motion_photo(staged, name.removesuffix("_MP.jpg"), options.profiles[0], cover.read_bytes(),
                                video, DURATION, None)
-            expected = _read(exiftool, folder, cover.name, PHOTO_TAGS)
-            actual = _read(exiftool, folder, str(path), PHOTO_TAGS)
-            if expected != actual or len(actual) != len(PHOTO_TAGS):
+            tags = PHOTO_TAGS + tuple(f'-GPS:{tag}' for tag in GPS_TAGS) if location is not None else PHOTO_TAGS
+            expected = _read(exiftool, folder, cover.name, tags)
+            actual = _read(exiftool, folder, str(path), tags)
+            if expected != actual or len(actual) != len(tags):
                 raise ValueError("成品照片元数据回读不一致。")
             embedded = folder / "embedded.mp4"
             _, packed_video = split_motion_photo(path.read_bytes())

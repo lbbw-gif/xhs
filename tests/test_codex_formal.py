@@ -57,7 +57,8 @@ if request['kind']=='copy':
     v.update(request.get('candidate') or {})
     for field in request['fields']:v[field]=('反馈已修改' if request['feedback'] else '候选')+field
 r={k:request[k] for k in ('batch_id','round_id','request_sha256','kind','slot_id')}
-r.update(v,feedback_applied=request['feedback'],visual_observations=['synthetic fixture']*(len(request['references'])+bool(request['target'])),image_status='not_requested',image_path=None,image_tool=None,image_error=None)
+r.update(v,feedback_applied=request['feedback'],image_status='not_requested',image_path=None,image_tool=None,image_error=None)
+if request['kind']!='image':r['visual_observations']=['synthetic fixture']*(len(request['references'])+bool(request['target']))
 if mode=='merged_observations':r['visual_observations']=['商品和佩戴参考合并说明','目标图说明']
 if mode=='blank_observation':r['visual_observations'][0]=' '
 if mode=='extra_observation':r['visual_observations'].append('多余说明')
@@ -65,16 +66,9 @@ if request['kind']=='image' and mode not in ('needs_input','reconnect_needs_inpu
     path=root/session/(request['round_id']+'.png');path.parent.mkdir(parents=True,exist_ok=True)
     Image.new('RGB',(96,128),(['blue','orange','purple','cyan'][request['round_no']%4] if mode=='variant' else 'blue')).save(path)
     r.update(image_status='generated',image_path=str(path.resolve()),image_tool='synthetic-test')
-    r['image_review']=dict(state='ready',target_count=1,expected_count=1,result_count=1,checks={f:'synthetic fixture: checked' for f in ('count_and_position','product_shape','scale_and_attachment','scene_preservation','marks_and_text')})
-    if mode=='review_problem':r['image_review']['result_count']=2
-    if mode=='review_feedback' and request['round_no']==2:
-        r['image_review']['state']='needs_review'
-        r['image_review']['checks']['product_shape']='耳环右侧轮廓与商品参考不一致'
-    if mode=='reference_layout':r['image_review']['target_count']=6
-    if mode=='missing_review':r.pop('image_review')
+    if mode=='review_problem':r['image_review']=dict(state='needs_review',target_count=1,expected_count=1,result_count=2)
 if request['kind']=='image' and mode in ('needs_input','reconnect_needs_input'):
     r.update(image_status='unavailable',image_error='未调用图像工具：六件大珍珠的原位置存在挤叠风险，请补充可靠尺寸或佩戴位置依据。')
-    r['image_review']=dict(state='needs_review',target_count=6,expected_count=None,result_count=None,checks={f:'无成品，尚未核验' for f in ('count_and_position','product_shape','scale_and_attachment','scene_preservation','marks_and_text')})
 if mode=='reconnect_bad_identity':r['batch_id']='wrong'
 if mode=='reconnect_bad_observations':r['visual_observations']=[]
 if mode=='identity':r['batch_id']='wrong'

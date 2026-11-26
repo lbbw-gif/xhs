@@ -225,18 +225,18 @@ class QianfanWidget(QWidget):
                     queued.unlink(missing_ok=True)
 
                 def done(value):
-                    reply({'state': 'done', 'product_id': value['product_id']})
-                    if value['product_id'] and not self.host.current_track():
-                        self.host.refresh_all(value['track_id'])
+                    product_id, track_id = value['product_id'], value['track_id']
+                    reply({'state': 'done', 'product_id': product_id})
+                    if track_id != self.host.current_track():
+                        library.db.set('last_content_product:' + track_id, product_id)
+                        self.host.refresh_all(track_id)
                         return
-                    if value['track_id'] == self.host.current_track() and value['product_id']:
-                        self.host.production.skill_workspace.refresh_product_views(reload=False)
-                        self.host.refresh_managed_tracks()
-                        self.host.production.reload()
-                    track_name = library.query('SELECT name FROM tracks WHERE id=?', (value['track_id'],))
+                    self.host.production.skill_workspace.refresh_product_views(reload=False)
+                    self.host.refresh_managed_tracks()
+                    self.host.production.reload(product_id=product_id)
+                    track_name = library.query('SELECT name FROM tracks WHERE id=?', (track_id,))
                     label = track_name[0]['name'] if track_name else ''
-                    if value['product_id']:
-                        self.host.status.setText(f'千帆商品已保存到「{label}」的商品库。')
+                    self.host.status.setText(f'千帆商品已保存到「{label}」的商品库。')
 
                 def failed(exc):
                     stored = push_receipt(library, queued.stem)

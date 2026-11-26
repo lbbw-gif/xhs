@@ -17,6 +17,7 @@ from .codex_jobs import CodexJobs
 from .codex_runtime import CodexRuntime, settings, validate_settings, DEFAULTS
 from .local_live import MOTIONS
 from .note_android_live import DEFAULT_MOTION, NoteAndroidLive
+from .photo_location import note_anchor, save_anchor
 from .mobile_distribution import MobileDistribution
 from . import image_creative, manual_notes
 
@@ -31,27 +32,6 @@ def text(value):
 
 def action(caption, callback, layout):
     item=QPushButton(caption);item.clicked.connect(callback);layout.addWidget(item);return item
-
-
-def image_redo_suggestion(review):
-    if not review or review.get('state') != 'needs_review':
-        return ''
-    notes = []
-    expected = review.get('expected_count', review.get('target_count'))
-    actual = review.get('result_count')
-    if type(expected) is int and type(actual) is int and expected != actual:
-        notes.append(f'按原图和商品参考核对位置，将成品耳饰件数从 {actual} 件调整为预期的 {expected} 件。')
-    issues = review.get('issues', [])
-    if any(issue.startswith('成片画幅 ') for issue in issues):
-        notes.append('保持最初原图的画幅比例。')
-    if review.get('model_state') == 'needs_review' or 'model_state' not in review:
-        checks = list(dict.fromkeys(
-            ' '.join(value.split()) for value in review.get('checks', {}).values()
-            if value.strip() and value.strip() != '未提供，需人工核对'
-        ))
-        if checks:
-            notes.append('对照上一版自检记录核对并修正其中的偏差，保留符合要求的部分。自检记录：' + '；'.join(checks))
-    return ' '.join(notes)
 
 
 class CodexSettings(QDialog):
@@ -433,7 +413,6 @@ class UnifiedPanel(QWidget):
         self.creative_controls.setVisible(not manual_notes.ENABLED)
         box.addWidget(self.creative_controls)
         self.photo=ImagePreview();self.photo.setMinimumHeight(140);box.addWidget(self.photo,1)
-        self.image_quality=text('');self.image_quality.hide();box.addWidget(self.image_quality)
         self.recover_image=action('恢复已有图片（不重新生成）',self.recover_pending_image,box);self.recover_image.hide()
         row=QHBoxLayout();box.addLayout(row)
         action('放大对比',self.enlarge,row)
@@ -719,8 +698,7 @@ class UnifiedPanel(QWidget):
             try:before,_=self.ui.service.original_image(slot)
             except (ValueError,OSError):before=None
             if candidate:after=self.ui.host.service.root/candidate['path']
-            views[slot['id']]=dict(before=before,after=after,candidate_id=candidate['id'] if candidate else None,
-                                  review=candidate.get('image_review') if candidate else None)
+            views[slot['id']]=dict(before=before,after=after,candidate_id=candidate['id'] if candidate else None)
         return views
 
     def select_slot(self,*_):
@@ -738,22 +716,8 @@ class UnifiedPanel(QWidget):
 
     def show_photo(self):
         slot=self.selected_slot()
-        self.image_quality.clear();self.image_quality.setToolTip('');self.image_quality.hide()
         if not slot:self.photo.display();return
         view=self.image_views[slot['id']];before=view['before'];after=view['after'];selected=bool(view['candidate_id'])
-        review=view['review']
-        if review and review.get('state')=='needs_review':
-            issues = review.get('issues', [])
-            detail = '\n'.join([*issues, *review.get('checks', {}).values()])
-            planned='expected_count' in review;before_count=review.get('expected_count') if planned else review.get('target_count');after_count=review.get('result_count')
-            count_note=f"耳饰件数：{'预期' if planned else '原图'} {before_count if before_count is not None else '未知'}，成品 {after_count if after_count is not None else '未知'}。" if before_count!=after_count else ''
-            summary = count_note+'生成后自检待复核，请对照原图与参考图检查后再审核。'
-            self.image_quality.setText('\n'.join([summary, *issues]))
-            self.image_quality.setToolTip(detail)
-            self.image_quality.show()
-        elif review and review.get('state')=='ready':
-            self.image_quality.setText('生成后自检通过，请核对后审核。')
-            self.image_quality.show()
         if before is None or (not selected and not slot['adopted_version_id']) or Path(before).resolve()==Path(after).resolve():self.photo.display(after)
         else:self.photo.set_comparison(before,after)
         caption='按住看最初原图' if self.photo.comparison else '最初原图不可用' if before is None else '当前图片' if selected or slot['adopted_version_id'] else '当前原图'
@@ -904,12 +868,7 @@ class UnifiedPanel(QWidget):
     def choose_image(self,*_):
         slot=self.selected_slot();candidate=self.versions.currentData()
         if self.batch and slot:
-            previous = self.image_views.get(slot['id'], {})
             feedback = self.image_feedback.text()
-            if not feedback.strip() or feedback == image_redo_suggestion(previous.get('review')):
-                selected = next((item for item in self.jobs.images(self.batch['id'])
-                                 if item['id'] == candidate), {})
-                feedback = image_redo_suggestion(selected.get('image_review')) if self.redo.isChecked() else ''
             self.execute(lambda:self.jobs.select_image(self.batch['id'],slot['id'],candidate_id=candidate,
                                                       clear=candidate is None,feedback=feedback))
         self.show_photo()
@@ -918,11 +877,6 @@ class UnifiedPanel(QWidget):
         slot=self.selected_slot()
         if slot:
             expanded=self.image_feedback_toggle.isChecked();feedback=self.image_feedback.text()
-            suggestion = image_redo_suggestion(self.image_views.get(slot['id'], {}).get('review'))
-            if value and not feedback.strip():
-                feedback = suggestion
-            elif not value and feedback == suggestion:
-                feedback = ''
             self.execute(lambda:self.jobs.select_image(self.ensure_batch(),slot['id'],redo=value,feedback=feedback))
             self.select_slot()
             if expanded:self.image_feedback_toggle.setChecked(True)
@@ -1080,6 +1034,7 @@ class ContentWorkspace(LegacyFlow):
         self.mobile_dispatch.setObjectName('flowPrimary')
         self.live_export = action('', self.export_live, self.footer.layout())
         self.live_export.setObjectName('flowPrimary')
+        self.jpg_export = action('导出 JPG', self.export_jpeg, self.review_preview.image_toolbar)
         ui.layout().setSpacing(6);ui.layout().setContentsMargins(8,8,8,8)
         ui.products.setFixedHeight(48)
         self.steps.layout().setContentsMargins(12,6,12,6)
@@ -1106,6 +1061,10 @@ class ContentWorkspace(LegacyFlow):
         tools.addWidget(self.live_motion)
         self.live_open = action('打开成品目录', self.open_live_output, tools)
         self.live_open.hide()
+        tools.addWidget(text('地址'))
+        self.live_address = text('未设置')
+        tools.addWidget(self.live_address)
+        self.live_choose_location = action('设置位置', self.choose_live_location, tools)
         tools.addStretch()
         self.live_feedback = text('')
         layout.addWidget(self.live_feedback)
@@ -1194,6 +1153,33 @@ class ContentWorkspace(LegacyFlow):
         if context and context[0].existing_output().is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(context[0].existing_output())))
 
+    def choose_live_location(self):
+        context = self.live_context()
+        if self.index != LIVE_STAGE or not context or self.live_running or self.ui.host.future is not None:
+            return
+        from .capture_location_ui import LocationDialog
+        service, track, _ = context
+        dialog = LocationDialog(self.ui, note_anchor(service.library, service.key),
+                                lambda location: save_anchor(service.library, track, service.key, location))
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self.live_result = None
+        self.refresh()
+
+    def export_jpeg(self):
+        context = self.live_context()
+        if self.index != 3 or not context or self.ui.host.future is not None:
+            return
+        folder = QFileDialog.getExistingDirectory(self.ui, '选择成稿 JPG 保存位置')
+        if not folder:
+            return
+        service, track, _ = context
+        motion = self.live_motion.currentText()
+        self.ui.host.busy(lambda: service.export_jpeg(track, motion, folder),
+                          lambda path: self.message.setText(f'JPG 已导出到 {path}'),
+                          lambda error: self.message.setText(f'JPG 导出失败：{error}'),
+                          controls=self.ui.local_controls() + [self.jpg_export, self.primary])
+
     def show_live_progress(self):
         try:
             while True:
@@ -1241,7 +1227,7 @@ class ContentWorkspace(LegacyFlow):
                     self.switch(3)
 
         controls = ui.local_controls() + [self.primary, self.live_export, self.live_motion,
-                                          self.live_open, self.live_preview]
+                                          self.live_open, self.live_preview, self.live_choose_location]
         if not ui.host.busy(lambda: service.generate(track, motion, lambda *args: self.live_updates.put(args)),
                             complete, lambda exc: complete(error=exc), controls=controls):
             complete(error='请先完成当前操作，再重新生成。')
@@ -1331,6 +1317,9 @@ class ContentWorkspace(LegacyFlow):
             self.live_export.setVisible(self.index == LIVE_STAGE)
             if self.index==LIVE_STAGE:
                 self.refresh_live_result(files)
+                anchor = note_anchor(ui.host.service, d['id'])
+                self.live_address.setText(anchor['address'] if anchor else '未设置')
+                self.live_choose_location.setEnabled(not self.live_running and ui.host.future is None and not busy)
                 self.live_export.setText(f"一键生成安卓 Live（{state.get('total', 0)} 张）")
                 self.live_export.setEnabled(not self.live_running and ui.host.future is None and not busy)
                 self.message.setText('可选择图片播放实况。生成完成后将进入成稿预览。' if live_done else
@@ -1348,7 +1337,9 @@ class ContentWorkspace(LegacyFlow):
             if detail:
                 from .topics import parse_topics
                 self.preview_topics.setText('  '.join('#'+t for t in parse_topics(ui.copy.values()['topics'])) or '暂无话题')
-            if self.index==3:self.review_preview.refresh(detail,ui.copy.values(),state,ui.active_slots())
+            if self.index==3:
+                self.jpg_export.setEnabled(live_done and ui.host.future is None)
+                self.review_preview.refresh(detail,ui.copy.values(),state,ui.active_slots())
             self.adapt();self.refresh_clean_sources()
         finally:self.refreshing=False
 

@@ -8,6 +8,7 @@ from content_fixtures import reviewed
 from test_image_processing import scene, submit, success_runner
 from xhs_assistant.importers import ImageInput, sha
 from xhs_assistant.note_android_live import DEFAULT_MOTION, NoteAndroidLive
+from xhs_assistant.photo_location import PhotoLocation, save_anchor
 from xhs_assistant.review import Review
 
 
@@ -46,6 +47,41 @@ def test_single_image_gate_reuse_and_corrupt_cache(scene, render_stub):
     image.write_bytes(b"incomplete")
     assert service.generate(track, DEFAULT_MOTION, report) == (service.output, False, 1)
     assert sha(image) == digest
+
+
+def test_location_change_requires_regeneration_and_failed_lookup_keeps_previous_batch(scene, render_stub, monkeypatch):
+    _, library, production, processing, track, key, settings = scene
+    jobs = submit(scene)
+    processing.run(jobs, settings, runner=success_runner)
+    service = NoteAndroidLive(library, key)
+    versions = [slot['adopted_version_id'] for slot in production.detail(track, key)['slots']]
+    service.generate(track, DEFAULT_MOTION, lambda *_: None)
+    initial = service.saved_batch()
+    anchor = PhotoLocation(120.16, 30.26, '浙江省杭州市')
+    per_image = PhotoLocation(120.158, 30.262, '验证地址')
+    save_anchor(library, track, key, anchor)
+    assert not service.current_files(versions, verify=True)
+    monkeypatch.setattr('xhs_assistant.note_android_live.read_config', lambda: {'web_key': 'stub'})
+    looked_up = []
+
+    def locate(*args):
+        looked_up.append(args)
+        if len(looked_up) == 1:
+            raise ValueError('反查失败')
+        return per_image
+
+    def render(self, row, staged, name, options, *tools, location):
+        assert location == per_image
+        render_stub(self, row, staged, name, options, *tools)
+
+    monkeypatch.setattr('xhs_assistant.note_android_live.locate_image', locate)
+    monkeypatch.setattr(NoteAndroidLive, '_render', render)
+    with pytest.raises(ValueError, match='反查失败'):
+        service.generate(track, DEFAULT_MOTION, lambda *_: None)
+    assert service.saved_batch() == initial
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, False, 1)
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, True, 1)
+    assert len(looked_up) == 2 and len(service.current_files(versions, verify=True)) == 1
 
 
 def test_order_failure_retry_and_version_change(scene, render_stub, monkeypatch, tmp_path):

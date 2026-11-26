@@ -90,20 +90,16 @@
       const target = await chrome.runtime.sendMessage({method: 'push_store'});
       if (target?.state !== 'ready') throw Error(target?.error || '请打开新版助手。');
       if (!hasStore(target.store)) throw Error('当前千帆店铺与助手绑定的店铺不一致。');
-      const retryKey = `qianfan-push:${target.store}:${productID}`;
-      const saved = await chrome.storage.local.get(retryKey);
-      const id = saved[retryKey] || crypto.randomUUID().replaceAll('-', '');
-      if (!saved[retryKey]) await chrome.storage.local.set({[retryKey]: id});
-      let result = await chrome.runtime.sendMessage({method: 'push_product', id, store: target.store, product});
+      const store = target.store;
+      let result = await chrome.runtime.sendMessage({method: 'push_product', store, product});
+      const id = result?.id;
       for (let attempt = 0; result?.state === 'queued' && attempt < 180; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 2000));
-        result = await chrome.runtime.sendMessage({method: 'push_status', id});
+        result = await chrome.runtime.sendMessage({method: 'push_status', id, store, productId: productID});
       }
       if (result?.state === 'done') {
-        await chrome.storage.local.remove(retryKey);
         status.textContent = '已推送，商品已入库';
       } else {
-        if (result?.state === 'failed') await chrome.storage.local.remove(retryKey);
         throw Error(result?.error || '助手仍在处理，再次推送可检查结果。');
       }
     } catch (error) {

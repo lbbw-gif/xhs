@@ -39,6 +39,7 @@ class ReviewPreview(QWidget):
         pictures = QFrame(); pictures.setObjectName('flowCard'); left = QVBoxLayout(pictures)
         left.setContentsMargins(20, 18, 20, 16); left.setSpacing(12)
         toolbar = QHBoxLayout(); left.addLayout(toolbar)
+        self.image_toolbar = toolbar
         self.counter = QLabel(); self.counter.setObjectName('sectionHeading'); toolbar.addWidget(self.counter, 1)
         self.zoom = QPushButton('放大检查'); toolbar.addWidget(self.zoom); self.zoom.clicked.connect(self.enlarge)
         self.open_directory = QPushButton('打开对应目录')

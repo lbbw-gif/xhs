@@ -330,7 +330,7 @@ class MobileDistribution:
         if not batch or get_meta(c, 'mobile_live_review:' + review) != batch:
             return None
         versions = [image['version_id'] for image in snapshot['images']]
-        files = live.current_files(versions, motion, verify=verify)
+        files = live.current_files(versions, motion, verify=verify, connection=c)
         if not files or Review._snapshot(c, track, key) != snapshot:
             return None
         if verify and Review(self.library).errors(snapshot):

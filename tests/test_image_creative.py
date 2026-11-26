@@ -38,9 +38,8 @@ def test_image_options_drive_current_round_and_keep_handoff(sample, tmp_path):
     rendered = session_prompt(payload, jobs.directory(batch['id']), False)
     assert '明显重组姿势' in rendered and '保留原场景' in rendered and '指定模特图（仅人物外观）' in rendered
     assert '4:5' in rendered and '只为本轮允许变化的项目确定具体改法' in rendered
-    assert '方案只写进工具指令' in rendered and '做一次视觉自检' in rendered
-    review = jobs.images(batch['id'])[0]['image_review']
-    assert review['state'] == 'needs_review' and any('比例不同' in issue for issue in review['issues'])
+    assert '方案只写进工具指令' in rendered and '出图后直接返回规定的交接 JSON' in rendered
+    assert jobs.images(batch['id'])[0]['image_review'] is None
 
     lib.db.set(image_creative.KEY + draft, json.dumps(dict(image_creative.DEFAULT, camera=1, background=1)))
     image_creative.save_levels(lib, 0, 0)
@@ -78,7 +77,7 @@ def test_medium_camera_and_background_keep_original_light_color_and_skin(workspa
         assert '沿用原图的曝光、白平衡、反差、饱和度和主光方向及软硬' in image_prompt
         assert '保留仍可见部位的毛孔、细纹、肤色起伏和发际碎发' in image_prompt
         assert '不做全脸或全身磨皮、美颜' in image_prompt
-        assert '对照原图核对三项设置、画幅、光色和可见皮肤纹理' in image_prompt
+        assert '把本轮要保留的光色和可见皮肤细节写进本次图像工具指令' in image_prompt
     only_replace_product = {k: v for k, v in payload.items() if k != 'image_creative'}
     assert '不做全脸或全身磨皮' not in prompt(only_replace_product, directory)
 
@@ -115,7 +114,7 @@ def test_creative_settings_are_visible_above_image_preview(workspace):
     assert all(combo.isVisible() for combo in controls.choices.values())
 
 
-def test_measured_aspect_ratio_warning_is_visible_in_candidate_review(workspace):
+def test_different_aspect_ratio_can_be_manually_reviewed(workspace):
     _, _, _, panel = workspace
     camera = panel.creative_controls.choices['camera']
     camera.setCurrentIndex(camera.findData(2))
@@ -125,8 +124,5 @@ def test_measured_aspect_ratio_warning_is_visible_in_candidate_review(workspace)
     finish_images(panel)
     panel.gallery.setCurrentRow(0)
     panel.show_photo()
-    warning = '成片画幅 96×128 与原图 70×80 比例不同。'
-    assert not panel.image_quality.isHidden()
-    assert warning in panel.image_quality.text()
-    assert warning in panel.image_quality.toolTip()
+    assert panel.photo.comparison and panel.adopt_images_button.isEnabled()
     assert not panel.workflow_state()['images']

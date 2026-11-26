@@ -94,7 +94,7 @@ class Review:
                 from .note_android_live import NoteAndroidLive
                 versions = [image['version_id'] for image in current['images']]
                 live = NoteAndroidLive(self.library, key)
-                if not live.current_files(versions, live_motion, verify=True):
+                if not live.current_files(versions, live_motion, verify=True, connection=c):
                     raise ValueError('请先完成当前图片的安卓 Live 生成并核对成品。')
                 live_batch = live.saved_batch()
             c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))

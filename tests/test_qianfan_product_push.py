@@ -162,12 +162,20 @@ def test_status_preserves_slow_requests_and_reads_receipt_after_queue_drains(tmp
     assert edge.request(tmp_path, extension, binding, message) == done
 
 
-@pytest.mark.parametrize('empty_library', [False, True])
-def test_desktop_receives_push_and_displays_product_without_creating_tasks(sample, tmp_path, monkeypatch, empty_library):
+@pytest.mark.parametrize('scenario', ['current-track', 'other-track', 'empty-library'])
+def test_desktop_push_selects_received_product_without_creating_tasks(sample, tmp_path, monkeypatch, scenario):
     library, track, images, product, _, fetch = sample
-    if empty_library:
+    current_track = track
+    if scenario == 'empty-library':
         library = Library(Runtime(tmp_path / 'empty'))
-        track = None
+        current_track = track = None
+    else:
+        library.save_product(track, 'current-selection', '原本选择的商品')
+        if scenario == 'other-track':
+            track = library.save_track('另一个赛道')
+            library.save_product(track, product['id'], product['name'])
+            remembered = library.save_product(track, 'previous-selection', '其他赛道原本选择的商品')
+            library.db.set('last_content_product:' + track, remembered)
     monkeypatch.delenv('XHS_OFFLINE_SERVICES')
     mailbox = tmp_path / 'mailbox'
     monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
@@ -179,7 +187,11 @@ def test_desktop_receives_push_and_displays_product_without_creating_tasks(sampl
     host = window.library
     try:
         settle(host)
-        assert host.current_track() == track
+        if current_track is not None:
+            host.tracks.setCurrentIndex(host.tracks.findData(current_track))
+            settle(host)
+        assert host.current_track() == current_track
+        selected_before_push = host.production.products.currentData()
         host.qianfan.poll_products()
         key = uuid4().hex
         message = dict(method='push_product', id=key, store='测试店铺', product=product)
@@ -190,18 +202,23 @@ def test_desktop_receives_push_and_displays_product_without_creating_tasks(sampl
         host.qianfan.poll_products()
         settle(host)
         receipt = edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key})
-        products = library.list_products(host.current_track())
-        assert receipt == {'state': 'done', 'product_id': products[0]['id']}
-        assert products[0]['external_id'] == product['id']
+        if track is not None:
+            assert host.current_track() == track
+        saved, = (row for row in library.list_products(host.current_track()) if row['external_id'] == product['id'])
+        assert receipt == {'state': 'done', 'product_id': saved['id']}
+        assert host.production.products.currentData() == saved['id'] != selected_before_push
+        assert library.db.get('last_content_product:' + host.current_track()) == saved['id']
         assert host.production.tasks.count() == 0
         assert not library.query('SELECT id FROM drafts')
         previews = host.production.products.currentData(PRODUCT_ROLE)['paths']
         assert len(previews) == len(images) and not QPixmap(previews[0]).isNull()
-        if empty_library:
+        if scenario == 'empty-library':
             assert host.tracks.currentText() == '默认'
-        host.product_list.setCurrentRow(0)
+        row = next(i for i in range(host.product_list.count())
+                   if host.product_list.item(i).data(PRODUCT_ROLE)['external_id'] == product['id'])
+        host.product_list.setCurrentRow(row)
         assert host.product_gallery.count() == len(images)
-        if not empty_library:
+        if scenario == 'current-track':
             # A restart can leave the request after the product receipt commits to the database.
             result_path = inbox / f'{key}.result'
             result_path.unlink()
@@ -216,11 +233,12 @@ def test_desktop_receives_push_and_displays_product_without_creating_tasks(sampl
             assert edge.request(mailbox, extension, binding, message) == {'state': 'queued'}
             host.qianfan.poll_products()
             settle(host)
-            replacement, = library.list_products(track)
+            replacement, = (row for row in library.list_products(track) if row['external_id'] == product['id'])
             assert replacement['id'] != receipt['product_id'] and replacement['external_id'] == product['id']
             assert edge.request(mailbox, extension, binding, {'method': 'push_status', 'id': key}) == {
                 'state': 'done', 'product_id': replacement['id']}
             assert push_receipt(library, key) == {'track_id': track, 'product_id': replacement['id']}
+            assert host.production.products.currentData() == replacement['id']
             assert len(gallery(library, replacement['id'])) == len(images)
             assert not library.query('SELECT id FROM drafts')
     finally:
@@ -256,18 +274,16 @@ def test_shelf_button_requires_one_checked_product_and_uses_list_response(offlin
               window.chrome.runtime = {sendMessage: async message => {
                 window.sent.push(message);
                 if (message.method === 'push_store') return {state: 'ready', store: '测试店铺'};
-                const previous = localStorage.getItem('firstAttempt');
-                if (!previous) {
-                  localStorage.setItem('firstAttempt', message.id);
+                if (message.method === 'push_status') return {state: message.id === 'fixture-id' ? 'done' : 'failed'};
+                if (!localStorage.getItem('firstAttempt')) {
+                  localStorage.setItem('firstAttempt', 'yes');
                   return {state: 'unknown'};
                 }
-                return {state: previous === message.id ? 'done' : 'failed'};
+                return {state: 'queued', id: 'fixture-id'};
               }};
-              window.chrome.storage = {local: {
-                get: async key => ({[key]: localStorage.getItem(key)}),
-                set: async values => { for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value); },
-                remove: async key => localStorage.removeItem(key),
-              }};''')
+              Object.defineProperty(window.chrome, 'storage', {get() {
+                throw new Error('Access to storage is not allowed from this context.');
+              }});''')
             page.add_init_script(path=extension / 'shelf-response.js')
             page.add_init_script(path=extension / 'shelf.js')
             page.goto(url)
@@ -295,6 +311,9 @@ def test_shelf_button_requires_one_checked_product_and_uses_list_response(offlin
             expect(page.get_by_role('status')).to_have_text('已推送，商品已入库')
             message = page.evaluate('window.sent[1]')
             assert message['product'] == {'id': key, 'name': '测试商品', 'images': materials}
+            assert 'id' not in message
+            assert page.evaluate('window.sent[2]') == {
+                'method': 'push_status', 'id': 'fixture-id', 'store': '测试店铺', 'productId': key}
         finally:
             browser.close()
 

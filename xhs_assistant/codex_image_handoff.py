@@ -124,24 +124,14 @@ def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch,c
     if not result.get('image_tool'):corrected['image_tool']='unknown'
     if not matches_source or result.get('image_status')!='generated':
         corrected['recovery_note']='图片按本轮实际文件交接；模型路径或状态仅保留为原始说明，未重新生成。'
-    review=dict(corrected.get('image_review') or {})
-    if request.get('source_display_size'):
-        from .image_creative import display_size
-        width,height=display_size(output)
-        source_width,source_height=request['source_display_size']
-        if width*source_height!=height*source_width:
-            issue=f'成片画幅 {width}×{height} 与原图 {source_width}×{source_height} 比例不同。'
-            review.update(state='needs_review',issues=[*review.get('issues',[]),issue])
-            corrected['image_review']=review
-    status='needs_review' if review.get('state')=='needs_review' else 'ready'
-    issues=list(review.get('issues',[]))
     receipt=dict(contract=CONTRACT,protocol_version=1,batch_id=batch['id'],draft_id=batch['draft_id'],
                  batch_request_sha256=batch['request_sha'],round_id=record['id'],request_sha256=record['request_sha'],
                  slot_id=record['slot_id'],session_id=session,executor_id=record['id'],
                  source=str(source),declared_image_path=declared,result=corrected,
                  attempt=dict(attempt=attempt_no,round_id=record['id'],request_sha256=record['request_sha'],session_id=session,
-                              output=output.relative_to(root).as_posix(),sha256=digest,**info,status=status,
-                              issues=issues,tool=corrected.get('image_tool'),model=None,created_at=datetime.now(timezone.utc).isoformat()))
+                              output=output.relative_to(root).as_posix(),sha256=digest,**info,status='ready',
+                              issues=corrected.get('handoff_warnings',[]),tool=corrected.get('image_tool'),
+                              model=None,created_at=datetime.now(timezone.utc).isoformat()))
     directory=root/'rounds'/f"{record['ordinal']:04d}-image";path=directory/'image-receipt.json'
     if path.exists():
         existing=json.loads(path.read_text(encoding='utf-8'))

@@ -42,6 +42,18 @@ def test_readable_records_include_actual_input_reply_usage_and_handle_partial_ev
 
 
 
+def test_handoff_warnings_only_come_from_validated_strings(tmp_path):
+    (tmp_path/'result.json').write_text(json.dumps({'handoff_warnings': [5, '模型伪造告警']}),encoding='utf-8')
+    (tmp_path/'process.json').write_text(json.dumps({'state': 'failed', 'error': '本轮失败'}),encoding='utf-8')
+    chat = round_view(tmp_path)['chat']
+    assert '本轮失败' in chat and '本地图片交接' not in chat
+
+    warnings = {'handoff_warnings': [5, {}, ' ', '已核对文件']}
+    (tmp_path/'validated-result.json').write_text(json.dumps(warnings),encoding='utf-8')
+    chat = round_view(tmp_path)['chat']
+    assert '本地图片交接：\n已核对文件' in chat and '模型伪造告警' not in chat
+
+
 def test_copy_original_compare_final_new_candidate_and_failed_queue_return_to_idle(tmp_path):
     w=MainWindow(Runtime(tmp_path/'ui'));h=w.library;ui=h.production
     try:

@@ -75,11 +75,11 @@ class Production:
                     from .note_android_live import NoteAndroidLive
                     live = NoteAndroidLive(self.library, key)
                     versions = [image['version_id'] for image in images]
-                    files = live.current_files(versions, verify=True)
+                    files = live.current_files(versions, verify=True, check_location=False)
                     live_files.extend(path for path in files
                                       if path.parent == live.output and path.resolve() == path)
             remove_task_history(c, key, detach_idle=source_cascade)
-            c.execute('DELETE FROM app_meta WHERE key=?', ('image_creative:'+key,))
+            c.execute('DELETE FROM app_meta WHERE key IN (?,?)', ('image_creative:'+key, 'photo_location:'+key))
             c.execute('''DELETE FROM app_meta WHERE key IN (
                 SELECT 'publication_attempt_gap:' || id FROM browser_fill_attempts WHERE draft_id=?
                 UNION SELECT 'mobile_live_review:' || id FROM reviews WHERE draft_id=?)''', (key,key))

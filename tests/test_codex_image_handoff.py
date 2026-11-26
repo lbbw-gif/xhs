@@ -34,7 +34,7 @@ def test_actual_files_not_model_path_are_the_handoff_authority(sample,tmp_path,m
     assert checked['image_path']!=raw['image_path'] or mode in ('no_tool','missing_review')
     assert manifest['state']=='awaiting_review' and len(jobs.images(batch['id']))==1
     assert not ContentProgress(lib).state(t,key)['images']
-    if mode=='missing_review':assert entry['status']=='needs_review' and entry['issues']
+    if mode=='missing_review':assert entry['status']=='ready' and not entry['issues']
 
 
 def test_old_declared_file_is_ignored_and_attempt_history_is_append_only(sample,tmp_path):
@@ -74,7 +74,7 @@ def test_stale_round_number_accepts_only_the_current_image(sample,tmp_path,mode)
     assert raw['round_id']==checked['reported_round_id']==first['id']
     if mode=='round_null_path':
         assert raw['image_path'] is None and Path(checked['saved_image']).is_file()
-    assert checked['round_id']==second['id'] and checked['image_review']['state']=='needs_review'
+    assert checked['round_id']==second['id'] and any('轮次编号有误' in warning for warning in checked['handoff_warnings'])
     assert len(jobs.images(batch['id']))==2
 
 
@@ -89,7 +89,7 @@ def test_existing_wrong_round_can_be_recovered_without_a_new_request(sample,tmp_
     runner.override=lambda *args:pytest.fail('Local recovery cannot generate')
     assert runner.recover_handoff(record['id'])
     assert jobs.round(record['id'])==record
-    assert jobs.images(batch['id'])[0]['image_review']['state']=='needs_review'
+    assert len(jobs.images(batch['id']))==1 and jobs.images(batch['id'])[0]['image_review'] is None
 
 
 def test_manifest_write_failure_resumes_local_receipt_without_generator_and_without_rewriting_old_failure(sample,tmp_path,monkeypatch):
@@ -111,7 +111,7 @@ def test_manifest_write_failure_resumes_local_receipt_without_generator_and_with
     runner.override=lambda *args:pytest.fail('Recovery must not invoke a generator')
     candidate=runner.recover_handoff(record['id']);assert candidate
     assert runner.recover_handoff(record['id'])==candidate
-    assert len(jobs.images(batch['id']))==1 and jobs.images(batch['id'])[0]['image_review']['state']=='ready'
+    assert len(jobs.images(batch['id']))==1 and jobs.images(batch['id'])[0]['image_review'] is None
     assert jobs.round(record['id'])==record and (directory/'process.json').read_bytes()==before
     assert json.loads((directory/'handoff-recovery.json').read_text(encoding='utf-8'))['ai_requests']==0
     assert not jobs.pending_handoff(batch['id']) and not ContentProgress(lib).state(t,key)['images']

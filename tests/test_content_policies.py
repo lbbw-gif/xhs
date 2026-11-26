@@ -32,8 +32,8 @@ def test_old_saved_prompts_and_existing_batch_receive_current_topic_adaptation(s
     assert topic_rule(topic_rule('旧要求'))==topic_rule('旧要求')
 
 
-@pytest.mark.parametrize('mode,state',[('ok','ready'),('review_problem','needs_review'),('missing_review','needs_review')])
-def test_image_skill_policy_quality_records_and_no_automatic_correction(sample,tmp_path,mode,state):
+@pytest.mark.parametrize('mode',['ok','review_problem'])
+def test_image_policy_returns_candidate_without_a_quality_report(sample,tmp_path,mode):
     _,lib,t,key=sample;jobs=CodexJobs(lib);batch=jobs.prepare(t,key,settings(lib));jobs.adopt_copy(batch['id'])
     detail=jobs.production.detail(t,key);slot=detail['slots'][0]['id']
     override,generated=fake(tmp_path,mode);runner=CodexRuntime(lib,command_override=override,generated_root=generated)
@@ -41,76 +41,63 @@ def test_image_skill_policy_quality_records_and_no_automatic_correction(sample,t
     record=jobs.rounds(batch['id'])[0];directory=jobs.directory(batch['id'])/'rounds/0001-image'
     sent=(directory/'prompt.txt').read_text(encoding='utf-8')
     assert IMAGE_POLICY in sent and '不自动重试' in sent and '小红书应用修图助手' in sent
+    assert '出图后直接返回规定的交接 JSON' in sent
     payload=json.loads(record['request']);payload['manual']=True
     assert IMAGE_POLICY not in prompt(payload,jobs.directory(batch['id'])) # Generic manual edits do not inherit earring-only rules.
-    assert 'target_count' in json.loads((directory/'schema.json').read_text(encoding='utf-8'))['properties']['image_review']['properties']
+    properties=json.loads((directory/'schema.json').read_text(encoding='utf-8'))['properties']
+    assert 'image_review' not in properties and 'visual_observations' not in properties
     assert len(jobs.rounds(batch['id']))==1 and len(list(generated.rglob('*.png')))==1
-    assert not ContentProgress(lib).state(t,key)['images'] # Even a ready report requires manual approval.
-    if state:
-        image=jobs.images(batch['id'])[0];assert image['image_review']['state']==state
-        assert '生成后检查' in round_view(directory)['chat']
-        if mode=='review_problem':
-            raw=json.loads((directory/'result.json').read_text())
-            assert raw['image_review']['state']=='ready' # Raw evidence stays unchanged.
-            assert image['image_review']['target_count']!=image['image_review']['result_count']
-    else:
-        assert record['state']=='failed' and '缺少完整的生成后逐项检查' in record['error']
-        assert jobs.images(batch['id'])==[] and (directory/'result.json').is_file()
+    assert record['state']=='succeeded' and not ContentProgress(lib).state(t,key)['images']
+    assert jobs.images(batch['id'])[0]['image_review'] is None
+    assert '生成后检查（模型报告' not in round_view(directory)['chat']
+    if mode=='review_problem':
+        assert json.loads((directory/'result.json').read_text())['image_review']['state']=='needs_review'
 
 
-def test_image_review_issue_is_visible_and_never_counts_as_user_approval(workspace,tmp_path):
+def test_generating_candidates_still_requires_user_approval(workspace,tmp_path):
     _,_,_,p=workspace
     p.generate.click();wait(p.runtime)
     p.runtime.override,p.runtime.generated_root=fake(tmp_path,'review_problem')
     p.confirm_generate.click();finish_images(p)
     p.gallery.setCurrentRow(0);p.show_photo();APP.processEvents()
-    assert not p.image_quality.isHidden() and '预期 1，成品 2' in p.image_quality.text()
-    assert '对照原图与参考图' in p.image_quality.text()
+    assert p.photo.comparison and p.adopt_images_button.isEnabled()
     assert not p.workflow_state()['images'] and not p.flow.primary.isEnabled()
     assert len(p.jobs.rounds(p.batch['id']))==3 # One copy and one call for each target, no automatic correction.
     p.redo.click()
-    assert '从 2 件调整为预期的 1 件' in p.image_feedback.text()
+    assert p.image_feedback.text() == ''
 
 
-def test_marking_redo_uses_selected_candidate_review_and_keeps_user_edits(workspace, tmp_path):
+def test_manual_redo_ignores_old_quality_reports_and_keeps_user_feedback(workspace, tmp_path):
     _, _, _, panel = workspace
     panel.generate.click()
     wait(panel.runtime)
-    panel.runtime.override, panel.runtime.generated_root = fake(tmp_path, 'review_feedback')
+    panel.runtime.override, panel.runtime.generated_root = fake(tmp_path)
     panel.confirm_generate.click()
     finish_images(panel)
-    panel.gallery.setCurrentRow(1)
-    assert '自检通过' in panel.image_quality.text()
-    panel.redo.click()
-    assert panel.image_feedback.text() == ''
-    panel.redo.click()
-    # Older saved candidates only have the merged review state.
-    round_id = panel.jobs.images(panel.batch['id'])[-1]['round_id']
+    panel.gallery.setCurrentRow(0)
+    candidate = panel.versions.currentData()
+    round_id = next(image['round_id'] for image in panel.jobs.images(panel.batch['id']) if image['id'] == candidate)
 
     def save_legacy_review(connection):
         result, = connection.execute('SELECT result FROM codex_rounds WHERE id=?', (round_id,)).fetchone()
         saved = json.loads(result)
-        saved['image_review'].pop('model_state')
-        saved['image_review']['issues'].append('成片画幅 96×128 与原图 120×150 比例不同。')
+        saved['image_review'] = dict(state='needs_review', expected_count=1, result_count=2,
+                                     checks={'product_shape': '旧报告中的建议'})
         connection.execute('UPDATE codex_rounds SET result=? WHERE id=?', (json.dumps(saved), round_id))
 
     panel.jobs.db.submit(save_legacy_review).result()
     panel.image_signature = None
     panel.refresh()
     panel.gallery.setCurrentRow(0)
-    assert '待复核' in panel.image_quality.text()
     assert panel.image_feedback.text() == ''
     slot = panel.selected_slot()['id']
-    candidate = panel.versions.currentData()
     panel.redo.click()
-    suggestion = panel.image_feedback.text()
-    assert '耳环右侧轮廓与商品参考不一致' in suggestion
-    assert '保持最初原图的画幅比例' in suggestion
+    assert panel.image_feedback.text() == ''
     assert len(panel.jobs.rounds(panel.batch['id'])) == 3
     panel.versions.setCurrentIndex(0)
     assert panel.image_feedback.text() == ''
     panel.versions.setCurrentIndex(panel.versions.findData(candidate))
-    assert panel.image_feedback.text() == suggestion
+    assert panel.image_feedback.text() == ''
     panel.image_feedback.setText('按商品参考调整右侧轮廓，背景保持原样')
     panel.save_image_feedback()
     panel.redo.click()

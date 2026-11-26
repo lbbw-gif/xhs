@@ -4,6 +4,7 @@ let binding;
 let running = false;
 let wakePending = false;
 let connection;
+let pushStorage = Promise.resolve();
 
 function native(method, fields) {
   return chrome.runtime.sendNativeMessage(host, {method, extension: chrome.runtime.id, binding, ...fields});
@@ -91,18 +92,47 @@ chrome.storage.local.get('binding').then(saved => {
   connect();
 });
 
+function updatePushStorage(work) {
+  const result = pushStorage.then(work);
+  pushStorage = result.catch(() => {});
+  return result;
+}
+
+async function sendProduct(message) {
+  const saved = await chrome.storage.local.get('binding');
+  binding ??= saved.binding;
+  if (!binding) return {state: 'unavailable', error: '请先在扩展设置中绑定小红书助手。'};
+  const {method, store, product} = message;
+  if (method === 'push_store') return native(method);
+
+  const productId = method === 'push_product' ? product?.id : message.productId;
+  if (typeof store !== 'string' || !store || !/^[a-f0-9]{24}$/.test(productId)) {
+    return {state: 'failed', error: '推送商品或店铺信息无效，请重新选择商品。'};
+  }
+  const key = `qianfan-push:${store}:${productId}`;
+  const id = method === 'push_product' ? await updatePushStorage(async () => {
+    const pending = (await chrome.storage.local.get(key))[key];
+    if (/^[a-f0-9]{32}$/.test(pending)) return pending;
+    const created = crypto.randomUUID().replaceAll('-', '');
+    await chrome.storage.local.set({[key]: created});
+    return created;
+  }) : message.id;
+
+  if (!/^[a-f0-9]{32}$/.test(id)) return {state: 'unknown', error: '暂未查到推送结果，请再次推送。'};
+  const result = await native(method, {id, store, product});
+  if (result?.state === 'done' || result?.state === 'failed') {
+    await updatePushStorage(async () => {
+      if ((await chrome.storage.local.get(key))[key] === id) await chrome.storage.local.remove(key);
+    });
+  }
+  return {...result, id};
+}
+
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (!['push_store', 'push_product', 'push_status'].includes(message?.method) ||
       !sender.tab || sender.frameId !== 0 ||
       sender.url?.split(/[?#]/)[0] !== 'https://ark.xiaohongshu.com/app-item/list/shelf') return;
-  const sendProduct = async () => {
-    const saved = await chrome.storage.local.get('binding');
-    binding ??= saved.binding;
-    if (!binding) return {state: 'unavailable', error: '请先在扩展设置中绑定小红书助手。'};
-    const {method, id, store, product} = message;
-    return native(method, {id, store, product});
-  };
-  sendProduct().then(reply, () => reply({
+  sendProduct(message).then(reply, () => reply({
     state: 'unavailable', error: '无法连接小红书助手，请核对千帆扩展绑定。'
   }));
   return true;

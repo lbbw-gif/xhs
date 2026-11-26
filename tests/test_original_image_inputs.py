@@ -31,7 +31,6 @@ def test_reprepare_after_adoption_and_old_ai_based_package_use_initial_original(
     record=jobs.rounds(fresh['id'])[0];payload=json.loads(record['request'])
     assert record['state']=='succeeded' and payload['target']['sha256']==initial_sha,record['error']
     assert payload['target']['path']!='input/legacy-ai.png' and payload['target']['source_version'] is None
-    assert payload['wearing_layout_policy']=='reference_priority'
     assert (root/'request.json').read_bytes()==package_bytes and sha(legacy)==legacy_sha and sha(initial)==initial_sha
     previous=payload['target'];runner.start(fresh['id'],'image',slot=slot['id'],feedback='改佩戴位置');wait(runner)
     second=json.loads(jobs.rounds(fresh['id'])[-1]['request'])
@@ -54,13 +53,10 @@ def test_imported_slot_uses_first_user_input_and_missing_original_never_falls_ba
         p.original_image(dict(source_asset_id=None,versions=[dict(origin='Codex AI 成品')]))
 
 
-def test_reference_authorized_count_change_is_not_reported_as_missing_jewelry(sample,tmp_path):
+def test_reference_authorized_count_change_remains_in_generation_prompt(sample,tmp_path):
     _,lib,t,key=sample;jobs=CodexJobs(lib);batch=jobs.prepare(t,key,settings(lib));jobs.adopt_copy(batch['id'])
-    override,generated=fake(tmp_path,'reference_layout');runner=CodexRuntime(lib,command_override=override,generated_root=generated)
+    override,generated=fake(tmp_path);runner=CodexRuntime(lib,command_override=override,generated_root=generated)
     slot=jobs.production.detail(t,key)['slots'][0]['id'];runner.start(batch['id'],'image',slot=slot);wait(runner)
-    review=jobs.images(batch['id'])[0]['image_review']
-    assert review['target_count']==6 and review['expected_count']==review['result_count']==1
-    assert review['state']=='ready'
     record=jobs.rounds(batch['id'])[0];sent=(jobs.directory(batch['id'])/'rounds/0001-image/prompt.txt').read_text(encoding='utf-8')
     assert '移除其余旧耳饰' in sent and '没有毫米数本身不是停止理由' in sent
     assert json.loads(record['request'])['target']['edit_base']=='initial_original'

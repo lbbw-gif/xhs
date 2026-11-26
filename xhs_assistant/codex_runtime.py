@@ -92,7 +92,7 @@ def attached_images(payload):
 _IMAGE_ROLES = {'product':'商品参考图','wearing':'佩戴参考图','model':'指定模特图（仅人物外观）'}
 _IMAGE_ROUND_FLOW = '''看完本轮附图，把商品替换、保留项和获准的变化直接写入同一次图像工具调用。
 方案只写进工具指令，不另外发送进度消息、方案草稿或附图复述。
-看到成图后对照原图和参考做一次视觉自检，直接返回规定的 JSON。visual_observations 每张写一句与本次编辑相关的观察；image_review 保留各项检查，合格项简写，发现偏差时写清位置和问题。缺少视觉依据就如实标记待复核。
+出图后直接返回规定的交接 JSON。不要为了自检重新读取、展示或分析成图，不返回附图观察或质量判断。旧会话中的生成后检查规则本轮停用。
 '''
 
 
@@ -106,20 +106,14 @@ def schema(image_count=None,kind=None):
         return {'type': 'object', 'properties': props, 'required': list(props), 'additionalProperties': False}
     props = {f:dict(type='string') for f in ('batch_id','round_id','request_sha256','kind','title','body','topics','feedback_applied')}
     props['slot_id'] = dict(type=['string','null'])
-    props['visual_observations'] = dict(type='array',items=dict(type='string'))
-    if image_count is not None:
-        props['visual_observations'].update(minItems=image_count,maxItems=image_count,
-            description=f'按本轮附图顺序逐张返回，必须恰好 {image_count} 条非空观察；每条只对应一张，禁止合并多图。')
+    if kind != 'image':
+        props['visual_observations'] = dict(type='array',items=dict(type='string'))
+        if image_count is not None:
+            props['visual_observations'].update(minItems=image_count,maxItems=image_count,
+                description=f'按本轮附图顺序逐张返回，必须恰好 {image_count} 条非空观察；每条只对应一张，禁止合并多图。')
     props['image_status'] = dict(type='string',enum=['not_requested','generated','unavailable','failed'])
     for field in ('image_path','image_tool','image_error'):
         props[field] = dict(type=['string','null'])
-    if kind=='image':
-        checks={name:dict(type='string') for name in ('count_and_position','product_shape','scale_and_attachment','scene_preservation','marks_and_text')}
-        review=dict(state=dict(type='string',enum=['ready','needs_review']),
-                    target_count=dict(type=['integer','null']),expected_count=dict(type=['integer','null']),result_count=dict(type=['integer','null']),
-                    checks=dict(type='object',properties=checks,required=list(checks),additionalProperties=False))
-        review['expected_count']['description']='根据商品佩戴参考和本轮授权预先确定的合理件数，不要求等于原图旧耳饰件数。'
-        props['image_review']=dict(type='object',properties=review,required=list(review),additionalProperties=False)
     return dict(type='object',properties=props,required=list(props),additionalProperties=False)
 
 
@@ -155,13 +149,15 @@ def prompt(payload, root):
     policy = '''你在处理小红书助手中用户主动发起的一轮任务。只使用本轮 JSON 与附图，不读取其他任务、配置或凭据。
 禁止使用 shell、浏览器、连接器、子代理、外部 API。遵守指定 JSON Schema；所有身份字段逐字返回。
 只完成本轮，不自动进入下一阶段，不等待用户在此会话确认。不编造商品材质、功效、价格。
-附图按 references 顺序提供商品/佩戴参考，然后提供 target（如有）。请实际观察各附图并写 visual_observations。
+附图按 references 顺序提供商品/佩戴参考，然后提供 target（如有）。
 '''
     attached=attached_images(payload)
-    policy+=f'本轮实际附图共 {len(attached)} 张，visual_observations 必须恰好 {len(attached)} 条，按下面编号一一对应，不得把商品图和佩戴图合并成一条。\n'
+    policy+=f'本轮实际附图共 {len(attached)} 张。\n'
+    if payload['kind']=='copy':
+        policy+=f'visual_observations 必须恰好 {len(attached)} 条，按下面编号逐张对应。\n'
     for i,item in enumerate(attached,1):
         role=_IMAGE_ROLES.get(item.get('role'),'当前目标原图')
-        policy+=f'附图 {i}：{role}，文件 {item["path"]}；只在 visual_observations 第 {i} 条写这张图的观察。\n'
+        policy+=f'附图 {i}：{role}，文件 {item["path"]}。\n'
     if payload['kind'] == 'copy':
         from .content_policies import COPY_POLICY
         policy += '''本轮只改文案，禁止生成图片。image_status=not_requested，image_path/image_tool/image_error=null。
@@ -182,9 +178,7 @@ def prompt(payload, root):
         if not payload.get('image_creative'):
             policy+='保留原图人物、姿态、服装、背景、构图和光照，只修改目标商品及必要局部衔接，并清理可见水印和品牌标识。\n'
         policy+='本轮 target 是未经本应用 AI 修改的最初底图。重做仍从该原图结合参考和 feedback 重新编辑，不在先前 AI 成品上累计修改。即使会话历史中有成品，也不能把它作为编辑底图；图像工具支持文件路径引用时，明确使用本轮 target 和 references 的路径，不用最近生成图代替。\n'
-        policy += '''调用 image_gen 后必须把返回值传给 generatedImage(result) 展示工具结果，再读取真实路径。
-不要假设工具返回值一定有 content 或 structuredContent；不要把 generatedImage 放在判断 content 的循环或悬空 else 里。
-本轮工具只调用一次；如果工具输出没有路径，保留真实工具名并说明缺失，由软件核验本轮会话的新文件，不得重试。
+        policy += '''本轮工具只调用一次；如果工具输出没有路径，保留真实工具名并说明缺失，由软件核验本轮会话的新文件，不得重试。
 '''
         if not payload.get('manual'):
             from .content_policies import IMAGE_POLICY, creative_image_policy
@@ -206,7 +200,8 @@ def session_prompt(payload,root,include_rules,limit=5):
             rules=prompt(sample,root).split('\n本轮输入：\n',1)[0]
             # Attachment counts, IDs and file paths belong only to this round's message.
             rules='\n'.join(line for line in rules.splitlines() if not (
-                line.startswith('本轮实际附图共') or re.match(r'附图 \d+：',line) or line.startswith(str(root))))
+                line.startswith(('本轮实际附图共', 'visual_observations 必须恰好'))
+                or re.match(r'附图 \d+：',line) or line.startswith(str(root))))
             sections.append(('文案阶段规则' if kind=='copy' else '图片阶段规则')+'\n'+rules)
         scope = '最多五篇不同笔记' if limit else '不同笔记'
         prefix=(f'本会话供{scope}复用以下通用规则。按每轮 kind 选择对应阶段，不能同时执行两个阶段。\n'
@@ -230,7 +225,9 @@ def session_prompt(payload,root,include_rules,limit=5):
     note=('继续本会话的共用规则。现在只处理下面这个任务包与轮次；相同 batch_id 为反馈/后续轮次，'
           '不同 batch_id 是独立任务，商品和图片必须重新以本轮输入为准。\n'+phase+'\n')
     attached=attached_images(payload)
-    note+=f'本轮实际附图共 {len(attached)} 张；visual_observations 恰好 {len(attached)} 条，按编号逐张对应。\n'
+    note+=f'本轮实际附图共 {len(attached)} 张。\n'
+    if payload['kind']=='copy':
+        note+=f'visual_observations 恰好 {len(attached)} 条，按编号逐张对应。\n'
     for i,item in enumerate(attached,1):
         role=_IMAGE_ROLES.get(item.get('role'),'当前目标原图')
         note+=f'附图 {i}：{role}，绝对路径 {root/item["path"]}\n'
@@ -305,8 +302,7 @@ class CodexRuntime(QObject):
             self.directory.mkdir(parents=True,exist_ok=False)
             payload = json.loads(record['request'])
             attached=attached_images(payload)
-            schema_kind = kind if kind == 'reference' or payload.get('image_review_required') else None
-            write_json(self.directory/'request.json',payload); write_json(self.directory/'schema.json',schema(len(attached),schema_kind))
+            write_json(self.directory/'request.json',payload); write_json(self.directory/'schema.json',schema(len(attached),kind))
             shared=self.jobs.shared_session(batch_id)
             self.prompt_bytes = (prompt(payload,root) if shared['legacy'] or kind == 'reference'
                                  else session_prompt(payload,root,shared['include_rules'],shared['limit'])).encode('utf-8')
@@ -427,13 +423,12 @@ class CodexRuntime(QObject):
         batch = self.jobs.batch(self.record['batch_id'])
         if not self.observed or set(self.observed) != {batch['session_id']}:
             raise ValueError('缺少本轮会话事件。')
-        observations=result.get('visual_observations')
-        if not isinstance(observations,list) or len(observations)!=len(self.attached) or any(not isinstance(v,str) or not v.strip() for v in observations):
-            count=len(observations) if isinstance(observations,list) else 0
-            detail=f'AI 附图说明不完整：本轮提供 {len(self.attached)} 张参考／目标图，返回 {count} 条说明，要求每张各一条非空说明。'
-            stage='文案结果尚未接收为候选；本轮不生成图片。' if self.record['kind']=='copy' else '图片结果尚未接收为候选。'
-            if self.record['kind']!='image':
-                stage = '未保存参考图。' if self.record['kind']=='reference' else stage
+        if self.record['kind'] != 'image':
+            observations=result.get('visual_observations')
+            if not isinstance(observations,list) or len(observations)!=len(self.attached) or any(not isinstance(v,str) or not v.strip() for v in observations):
+                count=len(observations) if isinstance(observations,list) else 0
+                detail=f'AI 附图说明不完整：本轮提供 {len(self.attached)} 张参考／目标图，返回 {count} 条说明，要求每张各一条非空说明。'
+                stage='未保存参考图。' if self.record['kind']=='reference' else '文案结果尚未接收为候选；本轮不生成图片。'
                 raise ValueError(detail + stage + '原始返回已保留，未自动重试。')
         request = json.loads(self.record['request'])
         for field in ('batch_id','request_sha256','kind','slot_id'):
@@ -469,37 +464,19 @@ class CodexRuntime(QObject):
         else:
             if any(result.get(f)!=request['values'][f] for f in ('title','body','topics')):
                 raise ValueError('图片阶段改变了已确认文案。')
+            result.pop('visual_observations', None)
+            result.pop('image_review', None)
+            result.pop('handoff_warnings', None)
             if (result.get('image_status')=='unavailable' and result.get('image_path') is None and result.get('image_tool') is None
                     and isinstance(result.get('image_error'),str) and result['image_error'].strip() and not new):
                 raise ImageNeedsInput(result['image_error'].strip())
             issues=[]
             if wrong_round:
-                issues.append('Codex 回填的轮次编号有误，程序按本轮执行记录核对成图，请人工复核。')
+                issues.append('Codex 回填的轮次编号有误，已按本轮执行记录核对成图。')
                 result['reported_round_id'] = reported_round
                 result['round_id'] = request['round_id']
-            if result.get('image_status')!='generated':issues.append('模型未确认生成成功，但本轮有真实文件，需人工核对。')
-            if not isinstance(observations,list) or len(observations)!=len(self.attached) or any(not isinstance(v,str) or not v.strip() for v in observations):
-                issues.append('附图观察说明不完整，请人工逐张核对。')
-            if request.get('image_review_required'):
-                review=result.get('image_review')
-                fields=('count_and_position','product_shape','scale_and_attachment','scene_preservation','marks_and_text')
-                if not isinstance(review,dict):review={}
-                else:review=dict(review)
-                checks=review.get('checks') if isinstance(review.get('checks'),dict) else {}
-                if review.get('state') not in ('ready','needs_review') or any(not isinstance(checks.get(f),str) or not checks[f].strip() for f in fields):
-                    issues.append('模型未提供完整质量自检；图片文件已保留，需人工核对。')
-                review['checks']={f:checks.get(f) if isinstance(checks.get(f),str) and checks[f].strip() else '未提供，需人工核对' for f in fields}
-                counts=('target_count','expected_count','result_count') if request.get('wearing_layout_policy')=='reference_priority' else ('target_count','result_count')
-                for field in counts:
-                    if type(review.get(field)) is not int or review[field]<0:
-                        review[field]=None;issues.append('耳饰件数检查不完整：'+field)
-                expected=review.get('expected_count') if request.get('wearing_layout_policy')=='reference_priority' else review.get('target_count')
-                if expected is None or review.get('result_count') is None or expected!=review['result_count']:
-                    issues.append('结果件数需人工确认。')
-                review['model_state'] = review.get('state')
-                review['state']='needs_review' if issues or review['model_state']=='needs_review' else 'ready'
-                review['issues']=issues;result['image_review']=review
-            elif issues:result['image_review']=dict(state='needs_review',issues=issues)
+            if result.get('image_status')!='generated':issues.append('模型未确认生成成功，已按本轮真实文件交接。')
+            if issues:result['handoff_warnings']=issues
             from .codex_image_handoff import collect
             checked=collect(self.jobs,self.record,result,self.generated_root,self.before,self.started_epoch,getattr(self,'ended_epoch',time.time()),wrong_round)
             result.clear();result.update(checked)

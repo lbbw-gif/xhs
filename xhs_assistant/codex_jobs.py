@@ -286,7 +286,6 @@ class CodexJobs:
             elif expected:
                 payload['copy_revision'] = expected['copy']
             if kind=='image' and not request['manual']:
-                payload['image_review_required']=True;payload['wearing_layout_policy']='reference_priority'
                 from . import image_creative
                 options = (image_creative.snapshot(self.library, batch['draft_id'])
                            if creative is None else image_creative.normalize(creative))

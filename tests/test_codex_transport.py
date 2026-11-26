@@ -25,7 +25,7 @@ def test_recovery_requires_valid_terminal_result_and_never_retries(sample,tmp_pa
     assert len(jobs.rounds(batch['id']))==1 and len(outcome)==1
     assert not (jobs.directory(batch['id'])/'execution.lock').exists()
     assert len(jobs.images(batch['id']))==(1 if expected=='succeeded' else 0)
-    if mode=='reconnect_bad_observations':assert jobs.images(batch['id'])[0]['image_review']['state']=='needs_review'
+    if mode=='reconnect_bad_observations':assert jobs.images(batch['id'])[0]['image_review'] is None
     if expected=='needs_input':
         assert not list(generated.rglob('*.png'))
         assert '未调用图像工具' in record['error'] and json.loads(record['result'])['image_status']=='unavailable'
