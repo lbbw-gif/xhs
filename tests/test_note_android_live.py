@@ -10,6 +10,7 @@ from xhs_assistant.importers import ImageInput, sha
 from xhs_assistant.note_android_live import DEFAULT_MOTION, NoteAndroidLive
 from xhs_assistant.photo_location import PhotoLocation, save_anchor
 from xhs_assistant.review import Review
+from xhs_assistant.storage import write_json
 
 
 @pytest.fixture
@@ -82,6 +83,13 @@ def test_location_change_requires_regeneration_and_failed_lookup_keeps_previous_
     assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, False, 1)
     assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, True, 1)
     assert len(looked_up) == 2 and len(service.current_files(versions, verify=True)) == 1
+    legacy = service.saved_batch()
+    legacy['signature'].pop('gps_metadata')
+    write_json(service.receipt, legacy)
+    assert len(service.current_files(versions, verify=True)) == 1
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, False, 1)
+    assert service.generate(track, DEFAULT_MOTION, lambda *_: None) == (service.output, True, 1)
+    assert len(looked_up) == 3
 
 
 def test_order_failure_retry_and_version_change(scene, render_stub, monkeypatch, tmp_path):

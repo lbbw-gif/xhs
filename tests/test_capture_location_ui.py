@@ -1,7 +1,8 @@
 from queue import Queue
 from sqlite3 import OperationalError
 
-from PySide6.QtWidgets import QDialog
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QDialog, QWidget
 
 from test_production_ui import APP
 from xhs_assistant import capture_location_ui as ui
@@ -11,12 +12,15 @@ from xhs_assistant.photo_location import PhotoLocation
 def test_picker_reopens_with_new_key_and_reports_database_failure(monkeypatch):
     config = {'web_key': 'old'}
     pickers = []
+    views = []
     saves = []
 
     class Picker:
-        def __init__(self, keys, anchor):
+        def __init__(self, keys, anchor, *, suggested=False):
             self.url = 'http://127.0.0.1/'
             self.key = keys['web_key']
+            self.anchor = anchor
+            self.suggested = suggested
             self.result = Queue()
             self.closed = False
             pickers.append(self)
@@ -24,9 +28,28 @@ def test_picker_reopens_with_new_key_and_reports_database_failure(monkeypatch):
         def close(self):
             self.closed = True
 
-    def change_key(dialog):
+    def change_key(settings):
         config['web_key'] = 'new'
-        return QDialog.Accepted
+        QTimer.singleShot(250, settings.accept)
+        return QDialog.exec(settings)
+
+    class MapView(QWidget):
+        disposed = False
+
+        def setUrl(self, url):
+            self.url = url.toString()
+
+        def stop(self):
+            pass
+
+        def deleteLater(self):
+            self.disposed = True
+            super().deleteLater()
+
+    def create_view(parent, url, on_failure):
+        view = MapView(parent)
+        views.append(view)
+        return view
 
     def save(location):
         saves.append(location)
@@ -35,25 +58,43 @@ def test_picker_reopens_with_new_key_and_reports_database_failure(monkeypatch):
 
     monkeypatch.setattr(ui, 'MapPicker', Picker)
     monkeypatch.setattr(ui, 'read_config', lambda: config.copy())
-    monkeypatch.setattr(ui.MapSettings, 'exec', change_key)
-    monkeypatch.setattr(ui.QDesktopServices, 'openUrl', lambda _: True)
-    dialog = ui.LocationDialog(None, None, save)
+    monkeypatch.setattr(ui, 'create_map_view', create_view)
+    previous = {'lng': 120, 'lat': 30, 'address': '测试位置'}
+    dialog = ui.LocationDialog(None, None, save, previous=previous)
     dialog.show()
-    dialog.open_picker()
+    assert views[0].isVisible() and views[0].url == pickers[0].url
+    assert pickers[0].anchor == previous and pickers[0].suggested and not saves
+    assert dialog.timer.isActive() and not dialog.open_map.isVisible()
+    monkeypatch.setattr(ui.MapSettings, 'exec', lambda _: QDialog.Rejected)
     dialog.open_settings()
-    assert pickers[0].closed and not dialog.timer.isActive()
-    dialog.open_picker()
-    assert [picker.key for picker in pickers] == ['old', 'new']
-
+    assert dialog.map_view is views[0] and not pickers[0].closed and dialog.timer.isActive()
+    monkeypatch.setattr(ui.MapSettings, 'exec', change_key)
     location = PhotoLocation(120, 30, '测试位置')
+    pickers[0].result.put_nowait(location)
+    dialog.open_settings()
+    assert dialog.isVisible() and not saves
+    assert pickers[0].closed and not views[0].isVisible()
+    assert [picker.key for picker in pickers] == ['old', 'new']
+    dialog.map_load_failed(views[0])
+    assert views[1].isVisible() and dialog.timer.isActive()
+
     pickers[-1].result.put_nowait(location)
     dialog.check_selection()
     assert dialog.isVisible() and '模拟写入失败' in dialog.status.text()
-    assert pickers[-1].closed
+    assert pickers[-1].closed and dialog.open_map.isVisible() and not dialog.timer.isActive()
 
     dialog.open_picker()
     pickers[-1].result.put_nowait(location)
+    def cancel_settings(settings):
+        QTimer.singleShot(250, settings.reject)
+        return QDialog.exec(settings)
+
+    monkeypatch.setattr(ui.MapSettings, 'exec', cancel_settings)
+    dialog.open_settings()
+    assert dialog.isVisible() and saves == [location] and dialog.timer.isActive()
     dialog.check_selection()
     assert saves == [location, location]
     assert dialog.result() == QDialog.Accepted and pickers[-1].closed
+    assert views[0].disposed and not views[-1].disposed
+    assert views[-1].parent() is dialog
     APP.processEvents()

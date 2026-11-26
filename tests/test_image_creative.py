@@ -37,6 +37,8 @@ def test_image_options_drive_current_round_and_keep_handoff(sample, tmp_path):
     assert jobs.batch(batch['id'])['request_sha'] == original_request
     rendered = session_prompt(payload, jobs.directory(batch['id']), False)
     assert '明显重组姿势' in rendered and '保留原场景' in rendered and '指定模特图（仅人物外观）' in rendered
+    assert '上传模特图只提供原图可见部位的外观' in rendered
+    assert '也要维持这个露出范围' in rendered
     assert '4:5' in rendered and '只为本轮允许变化的项目确定具体改法' in rendered
     assert '方案只写进工具指令' in rendered and '出图后直接返回规定的交接 JSON' in rendered
     assert jobs.images(batch['id'])[0]['image_review'] is None
@@ -52,6 +54,7 @@ def test_image_options_drive_current_round_and_keep_handoff(sample, tmp_path):
     assert 'image_creative' not in payload and [r['role'] for r in payload['references']] == ['product']
     rendered = session_prompt(payload, jobs.directory(batch['id']), False)
     assert '确认替换位置后直接编辑' in rendered and '本轮图片创作设置' not in rendered
+    assert '原图未露五官就保持不露脸' in rendered
     assert len(jobs.images(batch['id'])) == 2
 
 
@@ -78,8 +81,14 @@ def test_medium_camera_and_background_keep_original_light_color_and_skin(workspa
         assert '保留仍可见部位的毛孔、细纹、肤色起伏和发际碎发' in image_prompt
         assert '不做全脸或全身磨皮、美颜' in image_prompt
         assert '把本轮要保留的光色和可见皮肤细节写进本次图像工具指令' in image_prompt
+        assert '只露半脸、侧脸或局部时，只呈现原图可见的部位' in image_prompt
     only_replace_product = {k: v for k, v in payload.items() if k != 'image_creative'}
     assert '不做全脸或全身磨皮' not in prompt(only_replace_product, directory)
+
+    new_person = {**payload, 'image_creative': {**payload['image_creative'], 'person': 'new'}}
+    rendered = session_prompt(new_person, directory, False)
+    assert '在原图可见的人物部位呈现新成年模特的外观差异' in rendered
+    assert '不补全另一侧或缺失的五官' in rendered
 
 
 def test_inline_model_controls_preserve_note_and_missing_upload_blocks_round(sample, tmp_path):

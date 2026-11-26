@@ -1,4 +1,5 @@
 """Combined production workspace backed by formal revisions and Codex packages."""
+from html import escape
 import json
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -17,7 +18,7 @@ from .codex_jobs import CodexJobs
 from .codex_runtime import CodexRuntime, settings, validate_settings, DEFAULTS
 from .local_live import MOTIONS
 from .note_android_live import DEFAULT_MOTION, NoteAndroidLive
-from .photo_location import note_anchor, save_anchor
+from .photo_location import last_anchor, note_anchor, save_anchor
 from .mobile_distribution import MobileDistribution
 from . import image_creative, manual_notes
 
@@ -1032,7 +1033,7 @@ class ContentWorkspace(LegacyFlow):
         self.web_queue = action('加入网页版发布清单', self.add_current_to_web, self.footer.layout())
         self.mobile_dispatch = action('分发到手机', self.distribute_mobile, self.footer.layout())
         self.mobile_dispatch.setObjectName('flowPrimary')
-        self.live_export = action('', self.export_live, self.footer.layout())
+        self.live_export = action('', self.advance_live, self.footer.layout())
         self.live_export.setObjectName('flowPrimary')
         self.jpg_export = action('导出 JPG', self.export_jpeg, self.review_preview.image_toolbar)
         ui.layout().setSpacing(6);ui.layout().setContentsMargins(8,8,8,8)
@@ -1063,9 +1064,10 @@ class ContentWorkspace(LegacyFlow):
         self.live_open.hide()
         tools.addWidget(text('地址'))
         self.live_address = text('未设置')
-        tools.addWidget(self.live_address)
-        self.live_choose_location = action('设置位置', self.choose_live_location, tools)
-        tools.addStretch()
+        self.live_address.setTextFormat(Qt.RichText)
+        self.live_address.setTextInteractionFlags(Qt.LinksAccessibleByMouse | Qt.LinksAccessibleByKeyboard)
+        self.live_address.linkActivated.connect(lambda _: self.choose_live_location())
+        tools.addWidget(self.live_address, 1)
         self.live_feedback = text('')
         layout.addWidget(self.live_feedback)
         self.live_preview = LivePreview()
@@ -1138,7 +1140,7 @@ class ContentWorkspace(LegacyFlow):
         elif files:
             self.live_feedback.setText(f'已生成 {len(files)} 张安卓实况 · 每张 3 秒')
         elif output:
-            self.live_feedback.setText('目录中保留上次成品。请为当前图片和动效重新生成。')
+            self.live_feedback.setText('目录中保留上次成品。请按当前地址、图片和动效重新生成。')
         else:
             self.live_feedback.setText('生成整批安卓实况后，可逐张播放并进入成稿预览。')
         paths = files or [slot['path'] for slot in self.ui.active_slots() if slot['path']]
@@ -1159,9 +1161,15 @@ class ContentWorkspace(LegacyFlow):
             return
         from .capture_location_ui import LocationDialog
         service, track, _ = context
-        dialog = LocationDialog(self.ui, note_anchor(service.library, service.key),
-                                lambda location: save_anchor(service.library, track, service.key, location))
-        if dialog.exec() != QDialog.Accepted:
+        anchor = note_anchor(service.library, service.key)
+        dialog = LocationDialog(self.ui, anchor,
+                                lambda location: save_anchor(service.library, track, service.key, location),
+                                previous=last_anchor(service.library) if anchor is None else None)
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+        finally:
+            dialog.deleteLater()
+        if not accepted:
             return
         self.live_result = None
         self.refresh()
@@ -1188,7 +1196,7 @@ class ContentWorkspace(LegacyFlow):
         except Empty:
             pass
 
-    def export_live(self):
+    def advance_live(self):
         ui = self.ui
         if self.index != LIVE_STAGE or self.live_running or ui.host.future is not None:
             return
@@ -1196,6 +1204,9 @@ class ContentWorkspace(LegacyFlow):
         if not context:
             return
         service, track, versions = context
+        if note_anchor(service.library, service.key) is None:
+            self.choose_live_location()
+            return
         motion = self.live_motion.currentText()
         self.live_running = True
         self.live_preview.stop()
@@ -1227,7 +1238,7 @@ class ContentWorkspace(LegacyFlow):
                     self.switch(3)
 
         controls = ui.local_controls() + [self.primary, self.live_export, self.live_motion,
-                                          self.live_open, self.live_preview, self.live_choose_location]
+                                          self.live_open, self.live_preview, self.live_address]
         if not ui.host.busy(lambda: service.generate(track, motion, lambda *args: self.live_updates.put(args)),
                             complete, lambda exc: complete(error=exc), controls=controls):
             complete(error='请先完成当前操作，再重新生成。')
@@ -1318,12 +1329,17 @@ class ContentWorkspace(LegacyFlow):
             if self.index==LIVE_STAGE:
                 self.refresh_live_result(files)
                 anchor = note_anchor(ui.host.service, d['id'])
-                self.live_address.setText(anchor['address'] if anchor else '未设置')
-                self.live_choose_location.setEnabled(not self.live_running and ui.host.future is None and not busy)
-                self.live_export.setText(f"一键生成安卓 Live（{state.get('total', 0)} 张）")
-                self.live_export.setEnabled(not self.live_running and ui.host.future is None and not busy)
-                self.message.setText('可选择图片播放实况。生成完成后将进入成稿预览。' if live_done else
-                                     '生成完成后将进入成稿预览，镜头动效会自动记住。')
+                self.live_address.setText(f'<a href="edit">{escape(anchor["address"])}</a>' if anchor else '未设置')
+                available = not self.live_running and ui.host.future is None and not busy
+                self.live_address.setEnabled(available)
+                self.live_export.setText(f"2. 生成安卓 Live（{state.get('total', 0)} 张）" if anchor else '1. 设置地址')
+                self.live_export.setEnabled(available)
+                if live_done:
+                    self.message.setText('可选择图片播放实况，也可进入成稿预览。')
+                elif anchor is None:
+                    self.message.setText('请先为当前笔记设置地址，再生成安卓 Live。')
+                else:
+                    self.message.setText('地址已保存。生成完成后将进入成稿预览。')
             self.clean_hint.setText(f"已采用 {state.get('made',0)} / {state.get('total',0)} 张；本地处理与官方检测分别记录。原图和历史版本保留。")
             self.panel.refresh()
             if self.index==0 and self.panel.legacy_input_note:

@@ -1,6 +1,6 @@
 """Read, preserve and verify selected photo metadata before Motion Photo muxing."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import file_digest
 import json
 from math import isclose
@@ -15,7 +15,8 @@ PHOTO_TAGS = (
     "Artist", "Copyright",
 )
 XMP_TAGS = ("DigitalSourceType", "Creator", "Rights", "Title")
-GPS_TAGS = ("GPSLatitude", "GPSLatitudeRef", "GPSLongitude", "GPSLongitudeRef", "GPSMapDatum", "GPSAreaInformation")
+GPS_TAGS = ("GPSLatitude", "GPSLatitudeRef", "GPSLongitude", "GPSLongitudeRef", "GPSMapDatum",
+            "GPSAreaInformation", "GPSDateStamp", "GPSTimeStamp")
 PRESET_TAGS = (
     "Make", "Model", "FNumber", "ApertureValue", "FocalLength",
     "FocalLengthIn35mmFormat", "ISO", "ExposureTime", "ShutterSpeedValue",
@@ -71,7 +72,7 @@ def _read(exiftool, directory, filename, tags):
 
 
 def prepare_metadata(exiftool, source, cover, *, preserve, artist="", copyright_text="", presets=(),
-                     stamp_modified=True, location=None):
+                     stamp_modified=True, location=None, location_time=None):
     """Update only the still cover and verify the selected tags by reading it back."""
     directory = cover.parent
     requested = [*(f"-EXIF:{tag}" for tag in PHOTO_TAGS), *(f"-XMP:{tag}" for tag in XMP_TAGS)]
@@ -82,9 +83,11 @@ def prepare_metadata(exiftool, source, cover, *, preserve, artist="", copyright_
         changes.extend(["-tagsFromFile", str(Path(source).resolve()), *tags])
     expected = dict(before)
     if location is not None:
+        gps_time = (location_time or datetime.now(timezone.utc)).astimezone(timezone.utc)
         gps = dict(GPSLatitude=abs(location.lat), GPSLatitudeRef="N" if location.lat >= 0 else "S",
                    GPSLongitude=abs(location.lng), GPSLongitudeRef="E" if location.lng >= 0 else "W",
-                   GPSMapDatum="WGS-84", GPSAreaInformation=location.address)
+                   GPSMapDatum="WGS-84", GPSAreaInformation=location.address,
+                   GPSDateStamp=gps_time.strftime("%Y:%m:%d"), GPSTimeStamp=gps_time.strftime("%H:%M:%S"))
         changes.extend(["-charset", "exif=UTF8", *(f"-GPS:{tag}={value}" for tag, value in gps.items())])
         requested.extend(f"-GPS:{tag}" for tag in GPS_TAGS)
         expected.update(gps)

@@ -1,6 +1,7 @@
 """Generate a verified, separately synchronized Motion Photo batch for a note."""
 
 from collections import Counter
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -24,6 +25,7 @@ _generation = Lock()
 LIVE_PROFILES = ("universal", "huawei")
 HARDWARE_TAGS = PRESET_TAGS[:6]
 HUAWEI_PRESETS = "honor_rea_an00_camera_presets.json"
+GPS_METADATA_VERSION = 2
 
 
 def image_signature(snapshot):
@@ -234,9 +236,11 @@ class NoteAndroidLive:
         with self.library.lock:
             snapshot = self.library.db.submit(lambda c: self._snapshot(c, track)).result()
             anchor = note_anchor(self.library, self.key)
+            location_signature = {} if anchor is None else dict(location=anchor, gps_metadata=GPS_METADATA_VERSION)
             self._restore_interrupted_swap()
             saved_signature = self.saved_batch().get('signature')
             if (isinstance(saved_signature, dict) and saved_signature.get('location') == anchor
+                    and all(saved_signature.get(key) == value for key, value in location_signature.items())
                     and self.reorder_cached(snapshot, motion=motion)):
                 return self.output, True, len(snapshot)
         self.work.mkdir(parents=True, exist_ok=True)
@@ -250,9 +254,8 @@ class NoteAndroidLive:
         signature = dict(
             format=1, profile=profile, motion=motion, presets=sha(presets_path),
             images=image_signature(snapshot),
+            **location_signature,
         )
-        if anchor is not None:
-            signature['location'] = anchor
         previous_output = self.existing_output()
         reused = self._reusable(self.saved_batch(), signature, names, previous_output)
         if not reused and not (ffmpeg.is_file() and exiftool.is_file()):
@@ -301,6 +304,7 @@ class NoteAndroidLive:
         return previous_output if reused else self.output, reused, len(names)
 
     def _render(self, row, staged, name, options, ffmpeg, exiftool, *, location=None):
+        location_time = datetime.now(timezone.utc) if location is not None else None
         source = self.library.root / row["path"]
         stop = Event()
         with TemporaryDirectory(prefix="photo-", dir=staged.parent) as temp:
@@ -311,7 +315,8 @@ class NoteAndroidLive:
             if sha(source_copy) != row["sha256"]:
                 raise ValueError("图片文件已变化，请重新核对。")
             cover, video, _ = _prepare_clip(source_copy, folder, options, ffmpeg, stop, DURATION, False)
-            prepare_metadata(exiftool, source_copy, cover, preserve=True, presets=options.camera_presets, location=location)
+            prepare_metadata(exiftool, source_copy, cover, preserve=True, presets=options.camera_presets,
+                             location=location, location_time=location_time)
             path = staged / name
             write_motion_photo(staged, name.removesuffix("_MP.jpg"), options.profiles[0], cover.read_bytes(),
                                video, DURATION, None)

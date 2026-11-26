@@ -12,6 +12,11 @@ import requests
 from .storage import write_json
 
 
+_LAST_LOCATION_KEY = 'photo_location_last'
+# Earlier versions replaced the metadata row on every confirmed selection.
+_LEGACY_LOCATION = "SELECT value FROM app_meta WHERE key GLOB 'photo_location:*' ORDER BY rowid DESC LIMIT 1"
+
+
 @dataclass(frozen=True)
 class PhotoLocation:
     lng: float
@@ -36,6 +41,15 @@ def note_anchor(library, key, connection=None):
     return json.loads(raw)
 
 
+def last_anchor(library):
+    def read(c):
+        row = c.execute(f'SELECT COALESCE((SELECT value FROM app_meta WHERE key=?), ({_LEGACY_LOCATION}))',
+                        (_LAST_LOCATION_KEY,)).fetchone()
+        return json.loads(row[0]) if row[0] is not None else None
+
+    return library.db.submit(read).result()
+
+
 def save_anchor(library, track, key, location):
     setting = 'photo_location:' + key
 
@@ -43,9 +57,14 @@ def save_anchor(library, track, key, location):
         if not c.execute('SELECT 1 FROM drafts WHERE id=? AND track_id=?', (key, track)).fetchone():
             raise ValueError('当前笔记已变化，请重新选点。')
         if location is None:
+            # Preserve the last selection for libraries that predate the preference.
+            c.execute(f'INSERT OR IGNORE INTO app_meta (key,value) SELECT ?, value FROM ({_LEGACY_LOCATION})',
+                      (_LAST_LOCATION_KEY,))
             c.execute('DELETE FROM app_meta WHERE key=?', (setting,))
         else:
-            c.execute('INSERT OR REPLACE INTO app_meta VALUES (?,?)', (setting, json.dumps(asdict(location), ensure_ascii=False)))
+            value = json.dumps(asdict(location), ensure_ascii=False)
+            c.executemany('INSERT OR REPLACE INTO app_meta VALUES (?,?)',
+                          [(setting, value), (_LAST_LOCATION_KEY, value)])
 
     with library.lock:
         library.db.submit(save).result()

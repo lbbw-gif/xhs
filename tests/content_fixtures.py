@@ -30,6 +30,7 @@ def live_ready(library, track, key, motion='缓慢放大', *, profile=None):
     from xhs_assistant.content_audits import media
     from xhs_assistant.importers import sha
     from xhs_assistant.note_android_live import NoteAndroidLive
+    from xhs_assistant.photo_location import note_anchor
     from xhs_assistant.storage import write_json
 
     service = NoteAndroidLive(library, key)
@@ -50,5 +51,8 @@ def live_ready(library, track, key, motion='缓慢放大', *, profile=None):
                  'images': [[row['id'], row['adopted_version_id'], row['sha256']] for row in slots]}
     if profile:
         signature['profile'] = profile
+    anchor = note_anchor(library, key)
+    if anchor is not None:
+        signature['location'] = anchor
     write_json(service.receipt, {'signature': signature, 'files': files})
     return service.output

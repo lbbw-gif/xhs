@@ -1,4 +1,4 @@
-"""A short-lived loopback map picker. Only the browser JS Key is sent to the page."""
+"""A short-lived loopback map picker. Only the Amap JS API Key is sent to the page."""
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -19,50 +19,65 @@ PAGE = '''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>设置照片位置 · 小红书助手</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f5f7f9;color:#182941;font:15px "Microsoft YaHei",sans-serif}
-main{display:grid;grid-template-rows:auto auto auto 1fr auto;height:100dvh;min-height:470px;max-width:1360px;margin:auto;padding:20px;gap:12px}
-h1{margin:0;font-size:22px}form,footer{display:flex;align-items:center;gap:10px}form label{white-space:nowrap}
+main{display:flex;flex-direction:column;height:100dvh;padding:10px;gap:10px}
+form,footer{display:flex;align-items:center;gap:10px}form label{white-space:nowrap}
 input,select,button{font:inherit;border:1px solid #c4cfdc;border-radius:6px;padding:9px 12px;background:white;color:#182941}
-input,select{flex:1;min-width:0}button{cursor:pointer;white-space:nowrap}button:disabled{opacity:.55;cursor:default}
+input{flex:1;min-width:0}button{cursor:pointer;white-space:nowrap}button:disabled{opacity:.55;cursor:default}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #245dc1;outline-offset:2px}
-#map{border:1px solid #c4cfdc;border-radius:8px;background:#e9eef3;min-height:220px}
+#map{flex:1;min-height:0;border:1px solid #c4cfdc;border-radius:8px;background:#e9eef3}
 footer{justify-content:space-between}#status{margin:0}#confirm{background:#246e60;color:white;border-color:#246e60}
+#map-error{margin:0;color:#8b382a}
 </style></head><body><main>
-<h1>设置照片位置</h1>
 <form id="search"><label for="query">搜索地址</label><input id="query" placeholder="输入城市、街道或地点" maxlength="180" required>
 <button>搜索</button></form><select id="results" aria-label="搜索结果" hidden></select>
 <div id="map" aria-label="高德地图，点击地图选点"></div>
+<p id="map-error" role="status" hidden>地图加载失败，仍可搜索地址。</p>
 <footer><p id="status" role="status">正在加载地图…</p><button id="confirm" disabled>使用此位置</button></footer>
 </main>
-<script>const config = __CONFIG__;window._AMapSecurityConfig={serviceHost:location.origin+config.prefix+'/_AMapService'};</script>
-<script src="https://webapi.amap.com/maps?v=2.0&amp;key=__JS_KEY__"></script>
 <script>
-const mapNode=document.getElementById('map'), statusLine=document.getElementById('status');
+const config=__CONFIG__;
+window._AMapSecurityConfig={serviceHost:location.origin+'/_AMapService'};
+const mapNode=document.getElementById('map'), mapError=document.getElementById('map-error'), statusLine=document.getElementById('status');
 const form=document.getElementById('search'), results=document.getElementById('results'), confirmButton=document.getElementById('confirm');
-let map,marker,selected,options=[],revision=0;
+let map,marker,selected,lastPoint=config.anchor,options=[],revision=0;
 function status(value){statusLine.textContent=value}
 async function api(name,data){
   const response=await fetch(config.prefix+'/'+name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
   const result=await response.json();if(!response.ok)throw new Error(result.error);return result;
 }
-function showPoint(point){
+function showPoint(point,zoom=false){
+  lastPoint=point;
   if(!map)return;
   const position=[point.lng,point.lat];
-  if(!marker)marker=new AMap.Marker({position,map});else marker.setPosition(position);
+  try{
+    if(zoom)map.setZoomAndCenter(15,position);
+    if(!marker)marker=new AMap.Marker({position,map});else marker.setPosition(position);
+  }catch{mapUnavailable();}
 }
-async function selectPoint(lng,lat){
-  const ticket=++revision;selected=null;confirmButton.disabled=true;showPoint({lng,lat});status('正在查询此位置的地址…');
+async function selectPoint(lng,lat,zoom=false){
+  const ticket=++revision;selected=null;confirmButton.disabled=true;showPoint({lng,lat},zoom);status('正在查询此位置的地址…');
   try{const point=await api('address',{lng,lat});if(ticket!==revision)return;selected=point;status(point.address);confirmButton.disabled=false;}
   catch(error){if(ticket===revision)status(error.message);}
 }
-try{
-  if(!window.AMap)throw new Error();
-  map=new AMap.Map(mapNode,{zoom:config.anchor?15:5,center:config.anchor?[config.anchor.lng,config.anchor.lat]:[105,35],viewMode:'2D'});
-  map.on('click',event=>selectPoint(event.lnglat.getLng(),event.lnglat.getLat()));
-  map.on('complete',()=>{if(!selected&&revision===0)status('点击地图或搜索地址来选点。');});
-  map.on('error',()=>{if(!selected&&revision===0)status('地图加载失败，仍可搜索地址。');});
-}catch{status('地图加载失败，仍可搜索地址。');}
-if(config.anchor){selected=config.anchor;showPoint(selected);status(selected.address);confirmButton.disabled=false;}
-function chooseResult(point){if(map)map.setZoomAndCenter(15,[point.lng,point.lat]);selectPoint(point.lng,point.lat);}
+function mapUnavailable(){
+  mapError.hidden=false;
+  if(!selected&&revision===0)status('请搜索地址来选点。');
+}
+function initMap(){
+  try{
+    const center=lastPoint?[lastPoint.lng,lastPoint.lat]:[105,35];
+    map=new AMap.Map(mapNode,{zoom:lastPoint?15:5,center,viewMode:'2D'});
+    map.on('click',event=>selectPoint(event.lnglat.getLng(),event.lnglat.getLat()));
+    map.on('complete',()=>{
+      mapError.hidden=true;
+      if(!selected&&revision===0)status('点击地图或搜索地址来选点。');
+    });
+    map.on('error',mapUnavailable);
+    if(lastPoint)showPoint(lastPoint);
+  }catch{map=null;mapUnavailable();}
+}
+if(config.anchor){selected=config.anchor;status((config.suggested?'上次使用：':'')+selected.address);confirmButton.disabled=false;}
+function chooseResult(point){selectPoint(point.lng,point.lat,true);}
 form.addEventListener('submit',async event=>{
   event.preventDefault();const button=form.querySelector('button');button.disabled=true;
   results.hidden=true;const ticket=++revision;selected=null;confirmButton.disabled=true;status('正在搜索地址…');
@@ -76,14 +91,19 @@ form.addEventListener('submit',async event=>{
 results.addEventListener('change',()=>chooseResult(options[Number(results.value)]));
 confirmButton.addEventListener('click',async()=>{
   if(!selected)return;confirmButton.disabled=true;
-  try{await api('confirm',{lng:selected.lng,lat:selected.lat});status('选点已提交，请返回小红书助手查看保存结果。');}
+  try{await api('confirm',{lng:selected.lng,lat:selected.lat});status('正在保存位置…');}
   catch(error){status(error.message);confirmButton.disabled=false;}
 });
+const mapScript=document.createElement('script');
+mapScript.onload=initMap;
+mapScript.onerror=mapUnavailable;
+mapScript.src='https://webapi.amap.com/maps?v=2.0&key=__JS_KEY__';
+document.head.append(mapScript);
 </script></body></html>'''
 
 
 class MapPicker:
-    def __init__(self, keys, anchor):
+    def __init__(self, keys, anchor, *, suggested=False):
         if os.environ.get('XHS_OFFLINE_SERVICES') == '1':
             raise ValueError('当前为离线模式，无法打开在线地图。')
         self.prefix = '/' + token_urlsafe(24)
@@ -115,15 +135,20 @@ class MapPicker:
                     return
                 url = urlsplit(self.path)
                 if url.path == picker.prefix + '/':
-                    payload = json.dumps({'anchor': anchor, 'prefix': picker.prefix}, ensure_ascii=False).replace('<', '\\u003c')
+                    payload = json.dumps({'anchor': anchor, 'suggested': suggested, 'prefix': picker.prefix},
+                                         ensure_ascii=False).replace('<', '\\u003c')
                     page = PAGE.replace('__CONFIG__', payload).replace('__JS_KEY__', keys['js_key'])
                     self.send_data(200, page.encode('utf-8'), 'text/html; charset=utf-8')
                     return
-                prefix = picker.prefix + '/_AMapService'
+                # The Amap SDK requires /_AMapService at the origin root.
+                prefix = '/_AMapService'
                 path = url.path.removeprefix(prefix)
                 if (not url.path.startswith(prefix + '/') or not re.fullmatch(r'/v[34]/[A-Za-z0-9_/.-]+', path)
                         or any(part in ('.', '..') for part in path.split('/'))):
                     self.send_error(404)
+                    return
+                if self.headers.get('Sec-Fetch-Site') != 'same-origin':
+                    self.send_error(403)
                     return
                 upstream = 'https://webapi.amap.com' if path == '/v4/map/styles' else 'https://restapi.amap.com'
                 try:
@@ -171,7 +196,7 @@ class MapPicker:
                         try:
                             picker.result.put_nowait(point)
                         except Full:
-                            message = {'error': '已有选点等待保存，请返回小红书助手查看结果。'}
+                            message = {'error': '已有选点正在保存。'}
                             self.send_data(409, json.dumps(message, ensure_ascii=False).encode('utf-8'))
                             return
                         self.send_data(202, b'{}')

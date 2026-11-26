@@ -28,7 +28,7 @@ live_datas = [
 ]
 a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage') + runtime_datas + live_datas + [('edge-qianfan', 'edge-qianfan')], hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
              hookspath=[], hooksconfig={}, runtime_hooks=[],
-             excludes=['xhs_assistant.vl_core', 'xhs_assistant.vl_publication', 'xhs_assistant.vl_simulation', 'DrissionRecord', 'DrissionGet', 'pytest', 'tkinter', 'playwright', 'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets'])
+             excludes=['xhs_assistant.vl_core', 'xhs_assistant.vl_publication', 'xhs_assistant.vl_simulation', 'DrissionRecord', 'DrissionGet', 'pytest', 'tkinter', 'playwright'])
 pyz = PYZ(a.pure)
 app_name = os.environ.get('XHS_PACKAGE_NAME', '小红书助手')
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name=app_name,
