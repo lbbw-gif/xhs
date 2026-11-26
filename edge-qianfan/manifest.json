@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "小红书助手 · 千帆商品笔记",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "permissions": ["nativeMessaging", "alarms", "storage"],
   "options_page": "options.html",
   "background": {"service_worker": "worker.js"},
   "content_scripts": [
     {"matches": ["https://ark.xiaohongshu.com/app-datacenter/note-data/goods"], "js": ["goods.js"]},
     {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf-response.js"], "world": "MAIN", "run_at": "document_start"},
-    {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf.js"], "run_at": "document_start"}
+    {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf.js"], "run_at": "document_start"},
+    {"matches": ["https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create*"], "js": ["chengfeng_ad.js"]}
   ]
 }

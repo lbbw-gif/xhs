@@ -1,13 +1,25 @@
 const url = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods';
+const adUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard';
 const host = 'com.xhs_assistant.qianfan';
 let binding;
 let running = false;
 let wakePending = false;
+let wakeAdPending = false;
 let connection;
 let pushStorage = Promise.resolve();
 
 function native(method, fields) {
   return chrome.runtime.sendNativeMessage(host, {method, extension: chrome.runtime.id, binding, ...fields});
+}
+
+function drainPending() {
+  if (wakePending) {
+    wakePending = false;
+    void collect(true);
+  } else if (wakeAdPending) {
+    wakeAdPending = false;
+    void runAdPlan(true);
+  }
 }
 
 async function collect(pushed) {
@@ -45,10 +57,65 @@ async function collect(pushed) {
   } finally {
     if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
     running = false;
-    if (wakePending) {
-      wakePending = false;
-      void collect(true);
+    drainPending();
+  }
+}
+
+async function runAdPlan(pushed) {
+  if (!binding) return;
+  if (running) {
+    wakeAdPending ||= Boolean(pushed);
+    return;
+  }
+  running = true;
+  let tab;
+  let job;
+  let closeTab = false;
+  try {
+    job = await native('ad_next');
+    if (!job?.id) return;
+    const window = await chrome.windows.getLastFocused({windowTypes: ['normal']}).catch(() => null);
+    tab = await chrome.tabs.create({url: adUrl, active: true, ...(window?.id >= 0 ? {windowId: window.id} : {})});
+    const dispatch = {pushed: Boolean(pushed), tabOpenedAt: Date.now(),
+      reusedWindow: window?.id >= 0 && tab.windowId === window.id};
+    let ready = false;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        const ping = await chrome.tabs.sendMessage(tab.id, {kind: 'ad_ping'});
+        if (ping?.ready) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // Content script not injected yet; wait and retry handshake only.
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
     }
+    let result;
+    if (!ready) {
+      result = {state: 'failed', reason: '乘风推广页面无法连接，请检查 Edge 登录状态并重载扩展。'};
+    } else {
+      try {
+        result = await chrome.tabs.sendMessage(tab.id, job);
+      } catch {
+        result = {
+          state: 'uncertain',
+          reason: '乘风推广页面在执行期间断开连接或发生跳转，未能确认最终结果，请在千帆推广管理核实后再决定是否重跑。',
+        };
+      }
+    }
+    const payload = {...(result || {state: 'uncertain', reason: '乘风推广页面未返回执行结果，请在千帆推广管理核实。'}), dispatch};
+    closeTab = Boolean(job.submit) && payload.state === 'published';
+    await native('ad_result', {id: job.id, result: payload});
+  } catch (error) {
+    if (job?.id) {
+      await native('ad_result', {id: job.id, result: {state: 'failed', reason: String(error)}})
+        .catch(() => {});
+    }
+  } finally {
+    if (tab && closeTab) await chrome.tabs.remove(tab.id).catch(() => {});
+    running = false;
+    drainPending();
   }
 }
 
@@ -57,7 +124,11 @@ function connect() {
   const port = chrome.runtime.connectNative(host);
   connection = port;
   port.onMessage.addListener(job => {
-    if (job?.id) void collect(true);
+    if (job?.kind === 'ad_plan' && job?.id) {
+      void runAdPlan(true);
+    } else if (job?.id) {
+      void collect(true);
+    }
   });
   port.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
@@ -73,6 +144,7 @@ function schedule() {
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name !== 'qianfan') return;
   if (!connection) {
+    wakeAdPending = true;
     void collect();
     connect();
   }

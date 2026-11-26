@@ -1,0 +1,1097 @@
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const STEP_DELAY = typeof __AD_FAST_TEST__ !== 'undefined' && __AD_FAST_TEST__ ? 60 : 550;
+const SECTION_DELAY = typeof __AD_FAST_TEST__ !== 'undefined' && __AD_FAST_TEST__ ? 80 : 750;
+const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+const compact = value => String(value || '').replace(/\s+/g, '');
+const textOf = node => clean(node?.innerText ?? node?.textContent ?? '');
+
+function sameNumericValue(actual, expected) {
+  const a = clean(actual);
+  const b = clean(expected);
+  if (a === b) return true;
+  const na = Number(a);
+  const nb = Number(b);
+  return Number.isFinite(na) && Number.isFinite(nb) && a !== '' && b !== '' && na === nb;
+}
+
+function visible(node) {
+  if (!node || !node.getClientRects) return false;
+  if (!node.getClientRects().length) return false;
+  const style = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+  return true;
+}
+
+function isDisabled(node) {
+  if (!node) return true;
+  if (node.disabled) return true;
+  if (node.getAttribute?.('aria-disabled') === 'true') return true;
+  const cls = String(node.className || '');
+  return /\bdisabled\b|\bd-disabled\b/.test(cls);
+}
+
+async function waitFor(fn, timeoutMs = 10000, stepMs = 200) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    const value = fn();
+    if (value) return value;
+    await pause(stepMs);
+  }
+  return null;
+}
+
+function setInputValue(input, value) {
+  const proto = input.tagName === 'TEXTAREA'
+    ? HTMLTextAreaElement.prototype
+    : HTMLInputElement.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (descriptor?.set) {
+    descriptor.set.call(input, value);
+  } else {
+    input.value = value;
+  }
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+}
+
+function exactLeaves(root, label) {
+  return [...root.querySelectorAll('*')].filter(node =>
+    visible(node) && textOf(node) === label &&
+    ![...node.children].some(child => textOf(child) === label));
+}
+
+function findButton(root, label, {allowPrefix = false} = {}) {
+  const candidates = [...root.querySelectorAll('button, .d-button, [role="button"], a, span, div')]
+    .filter(node => {
+      if (!visible(node)) return false;
+      const t = textOf(node);
+      if (!t) return false;
+      if (t === label) {
+        return ![...node.children].some(child => visible(child) && textOf(child) === label);
+      }
+      if (allowPrefix && t.startsWith(label + ' ')) {
+        return node.tagName === 'BUTTON' || node.classList?.contains('d-button') || node.getAttribute?.('role') === 'button';
+      }
+      return false;
+    });
+  if (!candidates.length) return null;
+  const exact = candidates.find(node => textOf(node) === label && (node.tagName === 'BUTTON' || node.classList?.contains('d-button')));
+  return exact || candidates[0];
+}
+
+function isOptionSelected(node) {
+  if (!node) return false;
+  const container = node.closest?.('.d-button, button, [role="button"], label, .d-radio, [role="radio"], [class*="radio-button"], [class*="radio-item"]');
+  const targets = [container, node].filter(Boolean);
+  for (const el of targets) {
+    const inputs = [...(el.querySelectorAll?.('input[type="checkbox"], input[type="radio"]') || [])];
+    if (inputs.length === 1) return Boolean(inputs[0].checked);
+  }
+  for (const el of targets) {
+    for (const attr of ['aria-checked', 'aria-selected', 'aria-pressed']) {
+      const val = el.getAttribute?.(attr);
+      if (val === 'true') return true;
+      if (val === 'false') return false;
+    }
+  }
+  for (const el of targets) {
+    const cls = String(el.className || '');
+    if (/\b(?:inactive|unselected|unchecked)\b/.test(cls)) continue;
+    if (/(?:^|[\s_-])(?:active|selected|checked)(?:$|[\s_-])/.test(cls)) return true;
+  }
+  return false;
+}
+
+function triggerClick(node) {
+  const target = node?.closest?.('button, .d-button, [role="button"], label, .d-radio, [role="radio"], a') || node;
+  if (!target) return;
+  const fire = el => {
+    try {
+      if (typeof MouseEvent === 'function') {
+        el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, view: typeof window !== 'undefined' ? window : undefined}));
+        el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true, view: typeof window !== 'undefined' ? window : undefined}));
+      }
+    } catch {
+      // Ignore synthetic MouseEvent construction errors in isolated test harnesses.
+    }
+    el.click();
+  };
+  fire(target);
+}
+
+async function confirmModalIfAny(timeoutMs = 1500, labels = ['确认切换', '确认修改', '确定']) {
+  const compactLabels = new Set(labels.map(compact));
+  const findTarget = () => {
+    const dialogs = [...document.querySelectorAll('[role="dialog"], .d-modal, [class*="modal"], [class*="dialog"]')]
+      .filter(visible);
+    for (const dialog of dialogs) {
+      for (const label of labels) {
+        const btn = findButton(dialog, label);
+        if (btn && !isDisabled(btn)) return btn;
+      }
+      const anyMatch = [...dialog.querySelectorAll('button, .d-button, [role="button"], span, div')]
+        .filter(node => visible(node) && !isDisabled(node) && compactLabels.has(compact(textOf(node))) &&
+          ![...node.children].some(child => visible(child) && compactLabels.has(compact(textOf(child)))));
+      if (anyMatch.length) return anyMatch[anyMatch.length - 1];
+    }
+    const buttons = [...document.querySelectorAll('button, .d-button, [role="button"]')].filter(visible);
+    const direct = buttons.find(btn => !isDisabled(btn) && compactLabels.has(compact(textOf(btn))));
+    if (direct) return direct;
+    const leaves = [...document.querySelectorAll('span, div, a')].filter(node =>
+      visible(node) && !isDisabled(node) && compactLabels.has(compact(textOf(node))) &&
+      ![...node.children].some(child => visible(child) && compactLabels.has(compact(textOf(child)))));
+    return leaves.length ? leaves[leaves.length - 1] : null;
+  };
+
+  const ok = await waitFor(findTarget, timeoutMs, 120);
+  if (!ok) return false;
+
+  await pause(180);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = findTarget();
+    if (!current) return true;
+    triggerClick(current);
+    await pause(350);
+    if (!findTarget()) return true;
+    // Fallback: click inner leaf directly in case listener is bound on inner element
+    if (current !== (current.closest?.('button, .d-button, [role="button"], a') || current)) {
+      current.click();
+      await pause(350);
+      if (!findTarget()) return true;
+    }
+  }
+  return !findTarget();
+}
+
+function findFormByHeading(heading) {
+  for (const form of document.querySelectorAll('form')) {
+    if (!visible(form)) continue;
+    const title = form.querySelector('h5, h4, h3');
+    if (title && textOf(title) === heading) return form;
+  }
+  return null;
+}
+
+function findSectionByHeading(heading) {
+  const form = findFormByHeading(heading);
+  if (form) return form;
+  const headings = [...document.querySelectorAll('h5, h4, h3')].filter(el => visible(el) && textOf(el) === heading);
+  for (const h of headings) {
+    let box = h.parentElement;
+    while (box && box !== document.body && !box.querySelector('input, button, .d-checkbox')) {
+      box = box.parentElement;
+    }
+    if (box && box !== document.body) return box;
+  }
+  return null;
+}
+
+function findRowContainer(root, label) {
+  const leaves = exactLeaves(root, label);
+  for (const leaf of leaves) {
+    let node = leaf.parentElement;
+    for (let depth = 0; depth < 5 && node && node !== root; depth++) {
+      if (node.querySelector('button, .d-button, input, textarea, .d-checkbox')) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+  }
+  return null;
+}
+
+async function selectRowOption(root, rowLabel, optionLabel, {allowPrefix = false, confirm = false, optional = false, verify = false} = {}) {
+  const row = findRowContainer(root, rowLabel);
+  if (!row) {
+    if (optional) return false;
+    throw Error(`找不到「${rowLabel}」设置行。`);
+  }
+  const target = findButton(row, optionLabel, {allowPrefix});
+  if (!target) {
+    if (optional) return false;
+    throw Error(`在「${rowLabel}」下找不到选项「${optionLabel}」。`);
+  }
+  if (isDisabled(target)) {
+    if (optional) return false;
+    throw Error(`「${rowLabel}」的选项「${optionLabel}」当前不可选。`);
+  }
+  if (!isOptionSelected(target)) {
+    triggerClick(target);
+    if (confirm) await confirmModalIfAny(1500);
+    await pause(STEP_DELAY);
+  }
+  if (verify) {
+    let refreshedRow = findRowContainer(root, rowLabel) || row;
+    let refreshedTarget = findButton(refreshedRow, optionLabel, {allowPrefix}) || target;
+    if (!isOptionSelected(refreshedTarget)) {
+      // Retry once directly on inner leaf / radio input in case outer wrapper didn't handle click
+      const radio = refreshedTarget.closest?.('label, .d-radio, [role="radio"]')?.querySelector?.('input[type="radio"], input[type="checkbox"]');
+      if (radio) radio.click();
+      else refreshedTarget.click();
+      if (confirm) await confirmModalIfAny(1500);
+      await pause(STEP_DELAY);
+      refreshedRow = findRowContainer(root, rowLabel) || row;
+      refreshedTarget = findButton(refreshedRow, optionLabel, {allowPrefix}) || target;
+    }
+    if (!isOptionSelected(refreshedTarget)) {
+      const container = refreshedTarget.closest?.('.d-button, button, label, .d-radio, [role="radio"]') || refreshedTarget;
+      throw Error(`「${rowLabel}」未能确认选中「${optionLabel}」（${container.tagName}.${String(container.className || '')}）。`);
+    }
+  }
+  return true;
+}
+
+function isSwitchChecked(el) {
+  if (!el) return false;
+  if (el.tagName === 'INPUT') return Boolean(el.checked);
+  const innerInput = el.querySelector?.('input[type="checkbox"]');
+  if (innerInput) return Boolean(innerInput.checked);
+  if (el.getAttribute?.('aria-checked') === 'true') return true;
+  if (el.getAttribute?.('aria-checked') === 'false') return false;
+  const cls = String(el.className || '');
+  if (/\bunchecked\b|\binactive\b/.test(cls)) return false;
+  return /\bchecked\b|\bd-switch-checked\b|\bd-switch-on\b|\bactive\b|\bselected\b|\bis-checked\b|--checked/.test(cls);
+}
+
+function makeControlPair(el) {
+  if (!el) return null;
+  if (el.tagName === 'INPUT') {
+    const clickable = el.closest?.('.d-switch, [role="switch"], .d-checkbox, label, [class*="checkbox"], [class*="switch"]') || el;
+    return {control: el, clickable, readChecked: () => Boolean(el.checked)};
+  }
+  const innerInput = el.querySelector?.('input[type="checkbox"]');
+  return {
+    control: innerInput || el,
+    clickable: el,
+    readChecked: () => (innerInput ? Boolean(innerInput.checked) : isSwitchChecked(el)),
+  };
+}
+
+function collectControlsIn(container) {
+  const switches = [...container.querySelectorAll('[role="switch"], .d-switch, [class*="switch"]')]
+    .filter(el => visible(el) && !el.querySelector('[role="switch"], .d-switch'));
+  if (switches.length) return switches;
+  return [...container.querySelectorAll('input[type="checkbox"]')];
+}
+
+function findCheckboxPairNear(root, labelText) {
+  let leaves = exactLeaves(root, labelText);
+  if (!leaves.length) {
+    leaves = [...root.querySelectorAll('*')].filter(node => {
+      if (!visible(node)) return false;
+      const t = textOf(node);
+      if (!t.startsWith(labelText) || t.length > labelText.length + 12) return false;
+      return ![...node.children].some(child => visible(child) && textOf(child).startsWith(labelText));
+    });
+  }
+  for (const leaf of leaves) {
+    // 1) Ancestor container holding exactly 1 checkbox or switch
+    let node = leaf;
+    for (let depth = 0; depth < 5 && node && node !== root; depth++) {
+      const switches = [...node.querySelectorAll('[role="switch"], .d-switch, [class*="switch"]')]
+        .filter(el => visible(el) && !el.querySelector('[role="switch"], .d-switch'));
+      if (switches.length === 1) return makeControlPair(switches[0]);
+      const inputs = [...node.querySelectorAll('input[type="checkbox"]')];
+      if (inputs.length === 1) return makeControlPair(inputs[0]);
+      node = node.parentElement;
+    }
+
+    // 2) CSS Grid .d-table row (sibling .d-td cells sharing the same gridRowStart)
+    const td = leaf.closest?.('.d-td');
+    const grid = td?.parentElement;
+    const rowStart = td?.style?.gridRowStart;
+    if (td && grid && rowStart) {
+      const rowCells = [...grid.children].filter(
+        c => c.classList?.contains('d-td') && c.style?.gridRowStart === rowStart
+      );
+      const rowControls = rowCells.flatMap(cell => collectControlsIn(cell));
+      if (rowControls.length === 1) return makeControlPair(rowControls[0]);
+    }
+
+    // 3) Native <tr> row
+    const tr = leaf.closest?.('tr');
+    if (tr) {
+      const rowControls = collectControlsIn(tr);
+      if (rowControls.length === 1) return makeControlPair(rowControls[0]);
+    }
+
+    // 4) Visual geometry fallback: switch/checkbox aligned on the same horizontal line (left of label)
+    if (typeof leaf.getBoundingClientRect === 'function') {
+      const lr = leaf.getBoundingClientRect();
+      if (lr && lr.height > 0) {
+        const lcy = lr.top + lr.height / 2;
+        const candidates = collectControlsIn(root)
+          .map(ctrl => {
+            const box = ctrl.tagName === 'INPUT'
+              ? (ctrl.closest?.('.d-switch, [role="switch"], .d-checkbox, label') || ctrl)
+              : ctrl;
+            const r = typeof box.getBoundingClientRect === 'function' ? box.getBoundingClientRect() : null;
+            if (!r || (!r.width && !r.height)) return null;
+            const cy = r.top + r.height / 2;
+            const dy = Math.abs(cy - lcy);
+            const dx = lr.left - r.right;
+            return dy <= 28 && dx >= -12 && dx <= 320 ? {ctrl, dy, dx: Math.abs(dx)} : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => (a.dy - b.dy) || (a.dx - b.dx));
+        if (candidates.length) return makeControlPair(candidates[0].ctrl);
+      }
+    }
+  }
+  return null;
+}
+
+async function setCheckboxByLabel(root, labelText, desired, {optional = false} = {}) {
+  const pair = findCheckboxPairNear(root, labelText);
+  if (!pair) {
+    if (optional) return false;
+    throw Error(`找不到开关「${labelText}」。`);
+  }
+  const want = Boolean(desired);
+  if (isDisabled(pair.control) || isDisabled(pair.clickable)) {
+    if (pair.readChecked() === want || optional) return pair.readChecked() === want;
+    throw Error(`开关「${labelText}」当前不可修改，无法设为${want ? '开启' : '关闭'}。`);
+  }
+  if (pair.readChecked() !== want) {
+    triggerClick(pair.clickable);
+    await pause(STEP_DELAY);
+  }
+  if (pair.readChecked() !== want) {
+    if (optional) return false;
+    throw Error(`开关「${labelText}」未能确认切换为${want ? '开启' : '关闭'}。`);
+  }
+  return true;
+}
+
+function findVisibleOverlay(titleText, mustContainText) {
+  const headings = [...document.querySelectorAll('h6, h5, h4, [class*="header"], [class*="title"]')]
+    .filter(el => visible(el) && textOf(el) === titleText);
+  for (const heading of headings) {
+    let node = heading.parentElement;
+    while (node && node !== document.body) {
+      const t = textOf(node);
+      if (t.includes(mustContainText) && (node.className?.includes?.('drawer') || node.className?.includes?.('modal') || node.getAttribute?.('role') === 'dialog' || node.parentElement === document.body)) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+  }
+  // Fallback: smallest visible container holding both titleText and mustContainText
+  for (const heading of headings) {
+    let node = heading.parentElement;
+    while (node && node !== document.body) {
+      if (textOf(node).includes(mustContainText)) return node;
+      node = node.parentElement;
+    }
+  }
+  return null;
+}
+
+async function ensureStandardMode() {
+  const ready = await waitFor(() =>
+    document.body && (textOf(document.body).includes('新建标准推广') || textOf(document.body).includes('标准推广')),
+    15000, 250);
+  if (!ready) {
+    throw Error('乘风新建推广页面未加载完成，请检查 Edge 登录状态。');
+  }
+  const findBasic = () => findFormByHeading('基础信息') || findSectionByHeading('基础信息');
+  if (!textOf(document.body).includes('新建标准推广') || !findBasic()) {
+    const alreadyOpen = await confirmModalIfAny(300, ['确认切换']);
+    if (!alreadyOpen) {
+      const tab = findButton(document, '标准推广');
+      if (!tab) throw Error('找不到「标准推广」切换入口。');
+      triggerClick(tab);
+      await pause(250);
+      await confirmModalIfAny(4000, ['确认切换', '确定']);
+    }
+    const switched = await waitFor(() => findBasic(), 10000, 200);
+    if (!switched) {
+      const stillModal = textOf(document.body).includes('切换投放方式');
+      const hint = stillModal ? '（切换确认弹窗未能点掉）' : '（已切换但未找到基础信息表单）';
+      throw Error(`未能切换到「标准推广」表单${hint}。`);
+    }
+  }
+  const basic = await waitFor(() => findBasic(), 8000, 200);
+  if (!basic) throw Error('找不到「基础信息」表单。');
+  return basic;
+}
+
+function dispatchEnter(input) {
+  const opts = {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true};
+  input.dispatchEvent(new KeyboardEvent('keydown', opts));
+  input.dispatchEvent(new KeyboardEvent('keypress', opts));
+  input.dispatchEvent(new KeyboardEvent('keyup', opts));
+}
+
+async function fillBatchNoteIds(modal, noteIds) {
+  const textarea = modal.querySelector('textarea');
+  if (textarea && visible(textarea)) {
+    textarea.focus?.();
+    setInputValue(textarea, noteIds.join('\n'));
+    await pause(STEP_DELAY);
+    return;
+  }
+
+  const getRowInputs = () =>
+    [...modal.querySelectorAll('input[type="text"], input:not([type])')].filter(visible);
+
+  const firstInput = getRowInputs()[0];
+  if (!firstInput) {
+    throw Error('「批量添加」弹窗中找不到笔记 ID 输入框。');
+  }
+
+  const tryPaste = async () => {
+    const target = getRowInputs()[0];
+    if (!target) return false;
+    target.focus?.();
+    setInputValue(target, '');
+    await pause(120);
+    const payload = noteIds.join('\n');
+    try {
+      const dt = typeof DataTransfer === 'function' ? new DataTransfer() : null;
+      if (dt) dt.setData('text/plain', payload);
+      const evt = typeof ClipboardEvent === 'function'
+        ? new ClipboardEvent('paste', {bubbles: true, cancelable: true, clipboardData: dt || undefined})
+        : new Event('paste', {bubbles: true, cancelable: true});
+      if (!evt.clipboardData) {
+        Object.defineProperty(evt, 'clipboardData', {
+          value: {getData: type => (type === 'text/plain' || type === 'text' ? payload : '')},
+        });
+      }
+      target.dispatchEvent(evt);
+    } catch {
+      return false;
+    }
+    const splitOk = await waitFor(() => {
+      const vals = getRowInputs().map(el => clean(el.value)).filter(Boolean);
+      return vals.length === noteIds.length && noteIds.every(id => vals.includes(id));
+    }, 2000, 150);
+    return Boolean(splitOk);
+  };
+
+  let pasted = false;
+  for (let i = 0; i < noteIds.length; i++) {
+    const nid = noteIds[i];
+    const inputs = getRowInputs();
+    const rowInput = inputs[i] || inputs[inputs.length - 1];
+    if (!rowInput) throw Error(`「批量添加」弹窗第 ${i + 1} 行输入框未出现。`);
+    rowInput.focus?.();
+    setInputValue(rowInput, nid);
+    await pause(180);
+    if (i < noteIds.length - 1) {
+      const beforeCount = getRowInputs().length;
+      dispatchEnter(rowInput);
+      const addedRow = await waitFor(() => getRowInputs().length > beforeCount, 1200, 120);
+      if (!addedRow) {
+        // Fallback: some batch inputs only split multiple lines on clipboard paste.
+        if (await tryPaste()) {
+          pasted = true;
+          break;
+        }
+        throw Error(`「批量添加」输入第 ${i + 1} 条笔记 ID 后回车未新增下一行输入框。`);
+      }
+    }
+  }
+
+  if (!pasted) {
+    await pause(STEP_DELAY);
+  }
+  const actualValues = getRowInputs().map(el => clean(el.value)).filter(Boolean);
+  if (actualValues.length !== noteIds.length || !noteIds.every(id => actualValues.includes(id))) {
+    throw Error(`「批量添加」笔记 ID 逐行填写校验失败：期望 ${noteIds.length} 行，实际 ${actualValues.length} 行。`);
+  }
+}
+
+async function addProducts(items) {
+  const goodsForm = findFormByHeading('选择商品');
+  if (!goodsForm) throw Error('找不到「选择商品」区块。');
+  const openBtn = findButton(goodsForm, '添加商品');
+  if (!openBtn) throw Error('找不到「添加商品」按钮。');
+  triggerClick(openBtn);
+
+  const drawer = await waitFor(
+    () => {
+      const el = document.querySelector('.good-select-drawer');
+      return (el && visible(el) ? el : null) || findVisibleOverlay('添加商品', '确认添加');
+    },
+    8000, 200);
+  if (!drawer) throw Error('「添加商品」抽屉未能打开。');
+
+  const findProductRow = pid => {
+    const rows = [...drawer.querySelectorAll('tr, .d-tr, [class*="row"], [class*="item"]')]
+      .filter(el => visible(el) && textOf(el).includes(pid) && el.querySelector('input[type="checkbox"]'));
+    return rows.length ? rows[rows.length - 1] : null;
+  };
+
+  const added = [];
+  for (const item of items) {
+    const pid = item.product_id;
+    const searchInput = drawer.querySelector('input[placeholder*="搜索商品ID"], input[placeholder*="商品ID"], input[type="search"], input[type="text"]');
+    if (!searchInput) throw Error('「添加商品」抽屉中找不到商品 ID 搜索框。');
+    searchInput.focus?.();
+    setInputValue(searchInput, pid);
+    await pause(220);
+    dispatchEnter(searchInput);
+
+    let row = await waitFor(() => findProductRow(pid), 2500, 200);
+    if (!row) {
+      const box = searchInput.closest?.('.d-input, .d-input-wrapper, [class*="input"], [class*="search"]') || searchInput.parentElement;
+      const searchIcon = box?.querySelector?.('.d-icon, [class*="search"], svg, button');
+      if (searchIcon && searchIcon !== searchInput && visible(searchIcon)) {
+        triggerClick(searchIcon);
+      }
+      searchInput.focus?.();
+      dispatchEnter(searchInput);
+      row = await waitFor(() => findProductRow(pid), 6000, 200);
+    }
+    if (!row) throw Error(`在乘风商品列表中未找到商品 ID：${pid}`);
+
+    const input = row.querySelector('input[type="checkbox"]');
+    const wrapper = input?.closest('.d-checkbox, label, [class*="checkbox"]') || input;
+    if (!input.checked) {
+      triggerClick(wrapper);
+      await pause(STEP_DELAY);
+    }
+    if (!input.checked) throw Error(`勾选商品 ${pid} 失败。`);
+    added.push(pid);
+  }
+
+  const confirmBtn = findButton(drawer, '确认添加');
+  if (!confirmBtn || isDisabled(confirmBtn)) throw Error('「添加商品」抽屉中的「确认添加」不可点击。');
+  triggerClick(confirmBtn);
+
+  const contentForm = await waitFor(() => findFormByHeading('投放内容'), 10000, 250);
+  if (!contentForm) throw Error('添加商品后未出现「投放内容」区块。');
+  await pause(SECTION_DELAY);
+  return {contentForm, added};
+}
+
+async function addNotesForProducts(contentForm, items, smartNotes) {
+  await setCheckboxByLabel(contentForm, '智能优选账户笔记', Boolean(smartNotes), {optional: true});
+  const openBtn = findButton(contentForm, '添加笔记');
+  if (!openBtn) throw Error('找不到「添加笔记」按钮。');
+  triggerClick(openBtn);
+
+  const drawer = await waitFor(() => findVisibleOverlay('添加笔记', 'ID批量添加'), 10000, 200);
+  if (!drawer) throw Error('「添加笔记」抽屉未能打开。');
+  await pause(SECTION_DELAY);
+
+  const noteReport = [];
+  for (const item of items) {
+    const pid = item.product_id;
+    if (items.length > 1) {
+      const candidates = [...drawer.querySelectorAll('div, li, button, span, p')].filter(
+        el => visible(el) && textOf(el).includes(pid) &&
+          ![...el.children].some(child => visible(child) && textOf(child).includes(pid))
+      );
+      const productCard = candidates[0];
+      if (!productCard) throw Error(`在「添加笔记」左侧列表中找不到商品 ${pid}。`);
+      triggerClick(productCard);
+      await pause(SECTION_DELAY);
+    }
+
+    const batchBtn = findButton(drawer, 'ID批量添加');
+    if (!batchBtn) throw Error('「添加笔记」抽屉中找不到「ID批量添加」按钮。');
+    triggerClick(batchBtn);
+
+    const modal = await waitFor(() => findVisibleOverlay('批量添加', '已选择笔记 ID'), 8000, 200);
+    if (!modal) throw Error('「批量添加」笔记弹窗未能打开。');
+    await pause(STEP_DELAY);
+
+    await fillBatchNoteIds(modal, item.note_ids);
+
+    const searchBtn = findButton(modal, '搜索');
+    if (!searchBtn) throw Error('「批量添加」弹窗中找不到「搜索」按钮。');
+    triggerClick(searchBtn);
+
+    const confirmBatch = await waitFor(() => {
+      const btn = findButton(modal, '确认添加');
+      if (btn && !isDisabled(btn)) return btn;
+      const body = textOf(modal);
+      if (/个ID搜索失败/.test(body) && /\b0\s*项/.test(body)) return 'EMPTY';
+      if (/未找到|无匹配|共\s*0\s*项/.test(body) && !body.includes('请先在左侧输入')) return 'EMPTY';
+      return null;
+    }, 10000, 250);
+
+    if (!confirmBatch || confirmBatch === 'EMPTY') {
+      throw Error(`商品 ${pid} 的关联笔记 ID 在千帆批量搜索中未命中可投笔记。`);
+    }
+
+    const modalText = textOf(modal);
+    const matched = item.note_ids.filter(nid => modalText.includes(nid));
+    const missing = item.note_ids.filter(nid => !modalText.includes(nid));
+    noteReport.push({product_id: pid, requested: item.note_ids.length, matched, missing});
+
+    await pause(STEP_DELAY);
+    triggerClick(confirmBatch);
+    const batchClosed = await waitFor(() => !findVisibleOverlay('批量添加', '已选择笔记 ID'), 8000, 200);
+    if (!batchClosed) throw Error('「批量添加」弹窗点击确认后未能关闭。');
+    await pause(SECTION_DELAY);
+  }
+
+  const confirmDrawer = findButton(drawer, '确认添加');
+  if (!confirmDrawer || isDisabled(confirmDrawer)) throw Error('「添加笔记」抽屉的「确认添加」不可点击。');
+  triggerClick(confirmDrawer);
+  const drawerClosed = await waitFor(() => !findVisibleOverlay('添加笔记', 'ID批量添加'), 10000, 200);
+  if (!drawerClosed) throw Error('「添加笔记」抽屉点击确认后未能关闭。');
+  await pause(SECTION_DELAY);
+  return noteReport;
+}
+
+function findBudgetInput(form) {
+  const inputSelector = 'input[type="text"], input[type="number"], input[type="tel"], input:not([type])';
+  const pickVisible = container => {
+    if (!container) return null;
+    const inputs = [...container.querySelectorAll(inputSelector)].filter(visible);
+    return inputs[0] || null;
+  };
+  const row = findRowContainer(form, '日预算');
+  if (row) {
+    const direct = pickVisible(row);
+    if (direct) return direct;
+    let cur = row;
+    for (let depth = 0; depth < 3 && cur && cur !== form; depth++) {
+      const sibling = cur.nextElementSibling;
+      if (sibling && visible(sibling)) {
+        const sibInput = pickVisible(sibling);
+        if (sibInput) return sibInput;
+      }
+      const parent = cur.parentElement;
+      if (parent && parent !== form && !textOf(parent).includes('出价') && !textOf(parent).includes('快投设置')) {
+        const parentInput = pickVisible(parent);
+        if (parentInput) return parentInput;
+      }
+      cur = parent;
+    }
+  }
+  const labelLeaf = exactLeaves(form, '日预算')[0];
+  if (labelLeaf && typeof labelLeaf.compareDocumentPosition === 'function') {
+    const following = [...form.querySelectorAll(inputSelector)].filter(
+      el => visible(el) && Boolean(labelLeaf.compareDocumentPosition(el) & 4)
+    );
+    if (following.length) return following[0];
+  }
+  return null;
+}
+
+async function fillDeliveryConfig(config, bid) {
+  const form = findFormByHeading('投放设置');
+  if (!form) throw Error('找不到「投放设置」表单。');
+
+  await selectRowOption(form, '推广目标', config.promote_goal, {verify: true});
+  await selectRowOption(form, '投放方式', config.bidding_way, {verify: true});
+
+  if (bid) {
+    const bidRow = findRowContainer(form, '出价');
+    const bidInput = bidRow?.querySelector('input[type="text"], input[type="number"], input:not([type])');
+    if (!bidInput || !visible(bidInput)) throw Error('找不到「出价」输入框。');
+    bidInput.focus?.();
+    setInputValue(bidInput, String(bid));
+    await pause(STEP_DELAY);
+    if (!sameNumericValue(bidInput.value, bid)) {
+      throw Error(`「出价」回读不一致：期望「${bid}」，实际「${bidInput.value}」。`);
+    }
+  }
+
+  if (textOf(form).includes('快投设置')) {
+    await setCheckboxByLabel(form, '直播快投', Boolean(config.fast_live));
+    await setCheckboxByLabel(form, '搜索快投', Boolean(config.fast_search));
+    await setCheckboxByLabel(form, '新客快投', Boolean(config.fast_new_customer));
+  }
+
+  await selectRowOption(form, '投放时间', '从今天起长期投放', {verify: true});
+
+  await selectRowOption(form, '日预算', config.budget_mode, {verify: true});
+  if (config.budget_mode === '自定义预算') {
+    const budgetInput = await waitFor(() => findBudgetInput(form), 4000, 150);
+    if (!budgetInput) throw Error('选择自定义预算后找不到日预算输入框。');
+    budgetInput.focus?.();
+    setInputValue(budgetInput, String(config.daily_budget));
+    await pause(STEP_DELAY);
+    if (!sameNumericValue(budgetInput.value, config.daily_budget)) {
+      throw Error(`「日预算」回读不一致：期望「${config.daily_budget}」，实际「${budgetInput.value}」。`);
+    }
+    if (config.delivery_speed) {
+      await selectRowOption(form, '投放速率', config.delivery_speed, {verify: true});
+    }
+  }
+
+  await setCheckboxByLabel(form, '一键起量', Boolean(config.one_click_boost), {optional: !config.one_click_boost});
+  await pause(SECTION_DELAY);
+}
+
+async function fillTargeting(config) {
+  const form = findFormByHeading('定向设置');
+  if (!form) throw Error('找不到「定向设置」表单。');
+
+  await selectRowOption(form, '人群定向', config.crowd_mode || '智能定向', {verify: true});
+  await selectRowOption(form, '性别', config.gender || '不限', {verify: true});
+
+  if (config.age_mode === '自定义' && Array.isArray(config.ages) && config.ages.length) {
+    const ageRow = findRowContainer(form, '年龄');
+    if (!ageRow) throw Error('找不到「年龄」定向行。');
+    const desiredAges = new Set(config.ages);
+    const clickAge = async (age, wantSelected) => {
+      let row = findRowContainer(form, '年龄') || ageRow;
+      let btn = findButton(row, age);
+      if (wantSelected) {
+        if (!btn) throw Error(`在「年龄」下找不到选项「${age}」。`);
+        if (isDisabled(btn)) throw Error(`「年龄」的选项「${age}」当前不可选。`);
+      } else if (!btn || isDisabled(btn)) {
+        return;
+      }
+      if (isOptionSelected(btn) !== wantSelected) {
+        triggerClick(btn);
+        await pause(STEP_DELAY);
+        row = findRowContainer(form, '年龄') || ageRow;
+        btn = findButton(row, age) || btn;
+        if (isOptionSelected(btn) !== wantSelected) {
+          const input = btn.closest?.('label, .d-checkbox, .d-radio, [role="radio"]')?.querySelector?.('input[type="checkbox"], input[type="radio"]');
+          if (input) input.click();
+          else btn.click();
+          await pause(STEP_DELAY);
+          row = findRowContainer(form, '年龄') || ageRow;
+          btn = findButton(row, age) || btn;
+        }
+      }
+      if (isOptionSelected(btn) !== wantSelected) {
+        throw Error(`「年龄」未能确认${wantSelected ? '选中' : '取消选中'}「${age}」。`);
+      }
+    };
+    for (const age of ['18-22', '23-27', '28-32', '>32']) {
+      await clickAge(age, desiredAges.has(age));
+    }
+  } else {
+    await selectRowOption(form, '年龄', '不限', {verify: true});
+  }
+
+  if (config.delivery_mode === '托管plus' && config.targeting_expansion) {
+    await selectRowOption(form, '定向拓展', config.targeting_expansion, {verify: true});
+  }
+}
+
+async function fillPlanName(planName) {
+  const form = findFormByHeading('计划信息');
+  if (!form) throw Error('找不到「计划信息」表单。');
+  const nameRow = findRowContainer(form, '计划名称');
+  const input = (nameRow || form).querySelector('input[type="text"], input:not([type])');
+  if (!input || !visible(input)) throw Error('找不到「计划名称」输入框。');
+  setInputValue(input, planName);
+  await pause(150);
+  if (input.value !== planName) {
+    throw Error(`计划名称回读不一致：期望「${planName}」，实际「${input.value}」。`);
+  }
+  return input.value;
+}
+
+function findCreativeSection() {
+  const byHeading = findSectionByHeading('创意信息');
+  if (byHeading && (textOf(byHeading).includes('组件位置') || textOf(byHeading).includes('已选创意'))) {
+    return byHeading;
+  }
+  const posLeaves = exactLeaves(document, '组件位置');
+  for (const leaf of posLeaves) {
+    let node = leaf.parentElement;
+    while (node && node !== document.body) {
+      const t = textOf(node);
+      if (t.includes('创意信息') && (t.includes('转化组件') || t.includes('已选创意'))) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+  }
+  return byHeading;
+}
+
+function findCreativeTabs(section) {
+  const byIndex = new Map();
+  // Prefer leaf text nodes like "创意1", "创意2" so clicking never hits the trailing close icon "×".
+  const leafMatches = [...section.querySelectorAll('span, div, p, button, a, li')].filter(node => {
+    if (!visible(node)) return false;
+    const t = textOf(node);
+    if (!/^创意\s*\d+$/.test(t)) return false;
+    return ![...node.children].some(child => visible(child) && /^创意\s*\d+$/.test(textOf(child)));
+  });
+  for (const node of leafMatches) {
+    const num = Number(textOf(node).match(/^创意\s*(\d+)$/)[1]);
+    if (!byIndex.has(num)) byIndex.set(num, node);
+  }
+  if (!byIndex.size) {
+    const tabNodes = [...section.querySelectorAll('[role="tab"], .d-tab, .d-tabs-header-item, [class*="tab"]')].filter(node =>
+      visible(node) && /^创意\s*\d+/.test(textOf(node))
+    );
+    for (const node of tabNodes) {
+      const num = Number(textOf(node).match(/^创意\s*(\d+)/)[1]);
+      if (!byIndex.has(num)) byIndex.set(num, node);
+    }
+  }
+  return [...byIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([index, node]) => ({index, node}));
+}
+
+async function setPinCommentForCurrentCreative(section, desired, label, {optional = false} = {}) {
+  const posRow = await waitFor(() => findRowContainer(section, '组件位置'), optional ? 1200 : 4000, 150);
+  const scope = posRow || section;
+  const pair = findCheckboxPairNear(scope, '置顶评论区');
+  const want = Boolean(desired);
+  if (pair) {
+    if (isDisabled(pair.control) || isDisabled(pair.clickable)) {
+      if (pair.readChecked() === want || optional) return pair.readChecked() === want;
+      throw Error(`${label}的「置顶评论区」当前不可修改，无法设为${want ? '开启' : '关闭'}。`);
+    }
+    if (pair.readChecked() !== want) {
+      triggerClick(pair.clickable);
+      await pause(STEP_DELAY);
+    }
+    if (pair.readChecked() !== want) {
+      if (optional) return false;
+      throw Error(`${label}未能确认将「置顶评论区」设为${want ? '开启' : '关闭'}。`);
+    }
+    return true;
+  }
+  const btn = findButton(scope, '置顶评论区');
+  if (!btn) {
+    if (optional) return false;
+    throw Error(`${label}中找不到「置顶评论区」选项。`);
+  }
+  if (isDisabled(btn)) {
+    if (isOptionSelected(btn) === want || optional) return isOptionSelected(btn) === want;
+    throw Error(`${label}的「置顶评论区」当前不可选。`);
+  }
+  if (isOptionSelected(btn) !== want) {
+    triggerClick(btn);
+    await pause(STEP_DELAY);
+  }
+  if (isOptionSelected(btn) !== want) {
+    if (optional) return false;
+    throw Error(`${label}未能确认将「置顶评论区」设为${want ? '开启' : '关闭'}。`);
+  }
+  return true;
+}
+
+function tabHostOf(node) {
+  return node?.closest?.('[role="tab"], .d-tab, .d-tabs-header-item, [class*="tab"]') || node;
+}
+
+function hasDetectableActiveTab(tabs) {
+  return tabs.some(tab => isOptionSelected(tabHostOf(tab.node)));
+}
+
+async function fillCreativeComponents(config) {
+  const desired = Boolean(config.pin_comment_component);
+  const section = await waitFor(() => findCreativeSection(), desired ? 6000 : 1500, 200);
+  if (!section) {
+    if (desired) throw Error('找不到「创意信息」区块，无法勾选「置顶评论区」。');
+    return {pin_comment_component: false, creatives_updated: 0};
+  }
+  const initialTabs = findCreativeTabs(section);
+  // When pin_comment_component is disabled (platform default), avoid clicking through every creative tab
+  // unless the currently visible creative actually has 置顶评论区 checked.
+  if (!desired) {
+    const posRow = findRowContainer(section, '组件位置');
+    const scope = posRow || section;
+    const pair = findCheckboxPairNear(scope, '置顶评论区');
+    const btn = pair ? null : findButton(scope, '置顶评论区');
+    const activeChecked = pair ? pair.readChecked() : (btn ? isOptionSelected(btn) : false);
+    if (!activeChecked) {
+      return {pin_comment_component: false, creatives_updated: 0};
+    }
+  }
+  if (initialTabs.length) {
+    const indices = initialTabs.map(t => t.index);
+    const trackTabActive = hasDetectableActiveTab(initialTabs);
+    let updated = 0;
+    for (const tabIndex of indices) {
+      const liveSection = findCreativeSection() || section;
+      const liveTabs = findCreativeTabs(liveSection);
+      const liveTab = liveTabs.find(t => t.index === tabIndex);
+      if (!liveTab) {
+        if (!desired) continue;
+        throw Error(`找不到「创意${tabIndex}」标签页，无法勾选「置顶评论区」。`);
+      }
+      // Click the text leaf ("创意N") directly to avoid hitting the trailing close icon "×".
+      triggerClick(liveTab.node);
+      await pause(STEP_DELAY);
+      if (trackTabActive && liveTabs.length > 1) {
+        const refreshedTabs = findCreativeTabs(findCreativeSection() || liveSection);
+        const refreshedTab = refreshedTabs.find(t => t.index === tabIndex);
+        if (refreshedTab && !isOptionSelected(tabHostOf(refreshedTab.node))) {
+          refreshedTab.node.click();
+          await pause(STEP_DELAY);
+          const checkAgain = findCreativeTabs(findCreativeSection() || liveSection).find(t => t.index === tabIndex);
+          if (checkAgain && !isOptionSelected(tabHostOf(checkAgain.node))) {
+            if (!desired) continue;
+            throw Error(`未能切换到「创意${tabIndex}」标签页。`);
+          }
+        }
+      }
+      const changed = await setPinCommentForCurrentCreative(
+        findCreativeSection() || liveSection,
+        desired,
+        `创意${tabIndex}`,
+        {optional: !desired},
+      );
+      if (changed) updated += 1;
+    }
+    return {pin_comment_component: desired, creatives_updated: updated};
+  }
+  if (findRowContainer(section, '组件位置') || desired) {
+    const changed = await setPinCommentForCurrentCreative(section, desired, '当前创意', {optional: !desired});
+    return {pin_comment_component: desired, creatives_updated: changed ? 1 : 0};
+  }
+  return {pin_comment_component: false, creatives_updated: 0};
+}
+
+async function fillAiOptimize(config) {
+  const section = findSectionByHeading('AI智能优化');
+  if (!section) return;
+  const controls = collectControlsIn(section);
+  const masterPair = controls.length ? makeControlPair(controls[0]) : null;
+  const wantMaster = Boolean(config.ai_optimize);
+  if (masterPair && !isDisabled(masterPair.control) && !isDisabled(masterPair.clickable)) {
+    if (masterPair.readChecked() !== wantMaster) {
+      triggerClick(masterPair.clickable);
+      await pause(STEP_DELAY);
+      if (masterPair.readChecked() !== wantMaster) {
+        masterPair.clickable.click();
+        await pause(STEP_DELAY);
+      }
+      if (masterPair.readChecked() !== wantMaster) {
+        throw Error(`「AI智能优化」总开关未能确认切换为${wantMaster ? '开启' : '关闭'}。`);
+      }
+    }
+  }
+  if (wantMaster) {
+    await setCheckboxByLabel(section, 'AI智能笔记', Boolean(config.ai_smart_note), {optional: true});
+    await setCheckboxByLabel(section, '封面优化', Boolean(config.ai_cover_optimize), {optional: true});
+    await setCheckboxByLabel(section, '标题优化', Boolean(config.ai_title_optimize), {optional: true});
+  }
+}
+
+function collectValidationErrors() {
+  const selectors = '.d-form-item-error, .d-form-error, [class*="error-msg"], [class*="error-tip"]';
+  const errors = [...document.querySelectorAll(selectors)]
+    .filter(visible)
+    .map(textOf)
+    .filter(Boolean);
+  return [...new Set(errors)];
+}
+
+function collectNotices() {
+  const selectors = '[role="alert"], [role="dialog"], .d-message, .d-modal, [class*="toast"], [class*="notice"], [class*="result"], [class*="success"]';
+  return [...document.querySelectorAll(selectors)]
+    .filter(visible)
+    .map(textOf)
+    .filter(Boolean);
+}
+
+async function submitPromotion() {
+  const startUrl = location.href;
+  const publishBtn = findButton(document, '发布推广');
+  if (!publishBtn || isDisabled(publishBtn)) {
+    throw Error('找不到可用的「发布推广」按钮。');
+  }
+  const existingNotices = new Set(collectNotices());
+  triggerClick(publishBtn);
+
+  const outcome = await waitFor(() => {
+    if (location.href !== startUrl && !location.pathname.includes('/create')) {
+      return {state: 'published', reason: '已发布推广计划并跳转结果页。'};
+    }
+    const errors = collectValidationErrors();
+    if (errors.length) {
+      return {state: 'failed', reason: '提交校验未通过：' + errors.join('；')};
+    }
+    const freshNotices = collectNotices().filter(msg => !existingNotices.has(msg));
+    const failNotice = freshNotices.find(msg => /失败|错误|不能为空|不能小于|不能大于|请填写|不足/.test(msg));
+    if (failNotice) {
+      return {state: 'failed', reason: '平台提示：' + failNotice};
+    }
+    const okNotice = freshNotices.find(msg => /发布成功|创建成功|新建成功|计划创建成功|继续新建/.test(msg));
+    if (okNotice) {
+      return {state: 'published', reason: '页面提示推广计划发布成功。'};
+    }
+    return null;
+  }, 15000, 300);
+
+  return outcome || {
+    state: 'uncertain',
+    reason: '已点击「发布推广」，但未确认平台返回结果，请在千帆推广管理核实。',
+  };
+}
+
+async function runAdJob(job) {
+  const config = job.config || {};
+  const evidence = {
+    plan_id: job.plan_id,
+    plan_name: job.plan_name,
+    bid: job.bid || '',
+    products: [],
+    notes: [],
+  };
+
+  if (!location.pathname.startsWith('/cf/ad/new-customer-trial/create')) {
+    return {state: 'failed', reason: '未进入乘风标准推广新建页，请检查登录状态。', evidence};
+  }
+
+  const basic = await ensureStandardMode();
+  await selectRowOption(basic, '营销目标', '商品推广', {allowPrefix: true, confirm: true, verify: true});
+  await selectRowOption(basic, '营销场景', '日常销售', {allowPrefix: true, confirm: true, verify: true});
+  await selectRowOption(basic, '广告类型', '通投广告', {allowPrefix: true, confirm: true, verify: true});
+  await selectRowOption(basic, '投放模式', config.delivery_mode || '托管plus', {allowPrefix: true, confirm: true, verify: true});
+  await pause(350);
+
+  const {contentForm, added} = await addProducts(job.items || []);
+  evidence.products = added;
+
+  evidence.notes = await addNotesForProducts(contentForm, job.items || [], config.smart_notes);
+
+  await fillDeliveryConfig(config, job.bid);
+  await fillTargeting(config);
+  evidence.plan_name_verified = await fillPlanName(job.plan_name);
+  evidence.creative_components = await fillCreativeComponents(config);
+  await fillAiOptimize(config);
+  await pause(300);
+
+  const errors = collectValidationErrors();
+  if (errors.length) {
+    return {state: 'failed', reason: '表单校验未通过：' + errors.join('；'), evidence};
+  }
+
+  const missingNotes = evidence.notes.flatMap(entry => entry.missing || []);
+  const missingSuffix = missingNotes.length
+    ? `（注意：有 ${missingNotes.length} 篇笔记未在千帆批量搜索中命中，已跳过）`
+    : '';
+
+  if (!job.submit) {
+    return {state: 'filled', reason: '已按计划包预填完成，停在「发布推广」前。' + missingSuffix, evidence};
+  }
+
+  const submitted = await submitPromotion();
+  const reason = submitted.state === 'published'
+    ? (submitted.reason || '') + missingSuffix
+    : submitted.reason;
+  return {...submitted, reason, evidence};
+}
+
+const handledJobIds = new Set();
+
+chrome.runtime.onMessage.addListener((job, sender, send) => {
+  if (sender.id !== chrome.runtime.id) return;
+  if (job?.kind === 'ad_ping') {
+    send({ready: true});
+    return;
+  }
+  if (job?.kind !== 'ad_plan' || !job?.id) return;
+  if (handledJobIds.has(job.id)) {
+    send({
+      state: 'uncertain',
+      reason: '检测到重复派发同一推广任务，已阻止重复执行，请在千帆推广管理核实。',
+    });
+    return;
+  }
+  handledJobIds.add(job.id);
+  runAdJob(job).then(send, error => send({state: 'failed', reason: error?.message || String(error)}));
+  return true;
+});

@@ -263,6 +263,9 @@ class LibraryWidget(QWidget):
         from .qianfan_ui import QianfanWidget
         self.qianfan = QianfanWidget(self)
         self.tabs.addTab(self.qianfan, '商品笔记')
+        from .qianfan_ads_ui import QianfanAdsWidget
+        self.qianfan_ads = QianfanAdsWidget(self)
+        self.tabs.addTab(self.qianfan_ads, '推广计划')
         account,av=page('选择当前赛道绑定的一个窗口并连接。每次只发布当前一篇，发布后记录笔记与商品对应关系。')
         av.addWidget(QLabel('本次使用的比特浏览器窗口'))
         self.browser_choice=QComboBox();av.addWidget(self.browser_choice)
@@ -290,7 +293,7 @@ class LibraryWidget(QWidget):
         self.navigation=WorkspaceNavigation(self,{
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
             '账号管理':self.mobile_accounts,
-            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,'商品笔记':self.qianfan,
+            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,'商品笔记':self.qianfan,'推广计划':self.qianfan_ads,
             '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
         layout.addWidget(self.navigation,1)
@@ -863,6 +866,8 @@ class LibraryWidget(QWidget):
         if not self.plan_workspace.can_leave():return
         if self.production.browser.running:
             self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
+        if hasattr(self, 'qianfan_ads') and self.qianfan_ads.running:
+            self.status.setText('千帆推广计划正在搭建，请先停止并等待结束后切换资料目录。');return
         if self.production.processing.running:
             self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
         if self.production.content_flow.panel.codex_running:
@@ -899,6 +904,8 @@ class LibraryWidget(QWidget):
             self.refresh_all()
             self.publish_workspace.refresh()
             self.refresh_account_panel()
+            if hasattr(self, 'qianfan_ads'):
+                self.qianfan_ads.reset_for_library()
         self.busy(work,finish)
     def audit(self):
         def finish(report):
@@ -907,6 +914,8 @@ class LibraryWidget(QWidget):
     def close_service(self):
         self.qianfan.timer.stop()
         self.qianfan.cancel()
+        if hasattr(self, 'qianfan_ads'):
+            self.qianfan_ads.shutdown()
         self.production.content_flow.panel.shutdown()
         self.plan_workspace.shutdown()
         self.production.skill_workspace.shutdown()

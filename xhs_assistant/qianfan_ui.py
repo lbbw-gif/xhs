@@ -13,7 +13,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font
 from openpyxl.utils.exceptions import IllegalCharacterError
 from PySide6.QtCore import QIODevice, QSaveFile, QStandardPaths, Qt, QTimer
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .qianfan import (BEIJING, START, Qianfan, beijing_time, collected_accounts, dispatch_in_window,
@@ -33,7 +33,7 @@ class QianfanWidget(QWidget):
         self.search.returnPressed.connect(self.refresh)
         controls.addWidget(self.search, 1)
         for label, action in [('查询', self.refresh), ('复制笔记 ID 和商品 ID', self.copy_ids),
-                              ('导出 Excel', self.export_excel),
+                              ('导出 Excel', self.export_excel), ('新建标准推广', self.send_to_ads),
                               ('确认关联成稿', self.associate), ('配置 / 暂停采集', self.configure),
                               ('立即采集', lambda: self.start(yesterday())), ('补采指定日期', self.backfill)]:
             button = QPushButton(label)
@@ -46,6 +46,7 @@ class QianfanWidget(QWidget):
         self.table.setHorizontalHeaderLabels(['标题', '笔记 ID', '发布账号', '关联商品 ID', '发布时间', '本地成稿'])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         layout.addWidget(self.table, 1)
         self.job = None
         self.auto_retry_after = None
@@ -350,6 +351,28 @@ class QianfanWidget(QWidget):
         row = self.table.currentRow()
         if row >= 0:
             QApplication.clipboard().setText(self.table.item(row, 1).text() + '\n' + self.table.item(row, 3).text())
+
+    def send_to_ads(self):
+        selected_rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        if not selected_rows:
+            current = self.table.currentRow()
+            if current >= 0:
+                selected_rows = [current]
+        if not selected_rows:
+            self.status.setText('请先在列表中选中要推广的商品笔记（支持按住 Ctrl/Shift 多选）。')
+            return
+        pairs = []
+        for row in selected_rows:
+            note_id = self.table.item(row, 1).text().strip()
+            products = [p.strip() for p in self.table.item(row, 3).text().split('、') if p.strip()]
+            for product_id in products:
+                pairs.append((product_id, note_id))
+        if not pairs:
+            self.status.setText('所选笔记没有关联商品 ID。')
+            return
+        if hasattr(self.host, 'qianfan_ads') and hasattr(self.host, 'navigate'):
+            if self.host.navigate('推广计划'):
+                self.host.qianfan_ads.import_selection(pairs, already_refreshed=True)
 
     def associate(self):
         row = self.table.currentRow()

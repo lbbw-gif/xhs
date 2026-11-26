@@ -47,6 +47,9 @@ class MainWindow(QMainWindow):
         if self.library.production.browser.running:
             self.library.status.setText('浏览器正在操作，请先停止并等待结束后关闭。')
             event.ignore(); return
+        if hasattr(self.library, 'qianfan_ads') and self.library.qianfan_ads.running:
+            self.library.status.setText('千帆推广计划正在搭建，请先点击停止后再关闭。')
+            event.ignore(); return
         if self.library.production.processing.running:
             self.library.status.setText('图片正在处理，请等待本批完成后关闭。')
             event.ignore(); return

@@ -17,9 +17,13 @@ from .storage import write_json
 
 HOST = 'com.xhs_assistant.qianfan'
 URL = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods'
+AD_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard'
 RETRY_INTERVAL = timedelta(minutes=30)
 # Old, still-connected Native Messaging hosts only read job.json.
 JOB_FILE = 'bound-job.json'
+AD_JOB_FILE = 'ad-job.json'
+AD_RESULT_PREFIX = 'ad-result-'
+AD_RESULT_GRACE = timedelta(minutes=2)
 
 
 def mailbox():
@@ -54,15 +58,64 @@ def pending(root, extension, binding):
     return {}
 
 
+def ad_result_path(root, job_id):
+    return root / f'{AD_RESULT_PREFIX}{job_id}.json'
+
+
+def _read_ad_job(root):
+    try:
+        job = json.loads((root / AD_JOB_FILE).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(job, dict):
+        return None
+    for key in ('id', 'extension', 'expires'):
+        if not isinstance(job.get(key), str) or not job.get(key):
+            return None
+    return job
+
+
+def pending_ad(root, extension, binding, *, grace=timedelta(0)):
+    if not valid_binding(binding):
+        return {}
+    job = _read_ad_job(root)
+    if not job:
+        return {}
+    try:
+        expires = datetime.fromisoformat(job['expires'])
+    except (ValueError, TypeError):
+        return {}
+    if (job['extension'] == extension and job.get('binding') == binding
+            and datetime.now(BEIJING) < expires + grace
+            and not ad_result_path(root, job['id']).exists()):
+        return job
+    return {}
+
+
 def request(root, extension, binding, message):
-    if message.get('method') in ('push_store', 'push_product', 'push_status'):
+    method = message.get('method')
+    if method in ('push_store', 'push_product', 'push_status'):
         return product_request(root, extension, binding, message)
+    if method in ('ad_next', 'ad_result'):
+        grace = AD_RESULT_GRACE if method == 'ad_result' else timedelta(0)
+        ad_job = pending_ad(root, extension, binding, grace=grace)
+        if not ad_job:
+            return {}
+        if method == 'ad_next':
+            return {key: value for key, value in ad_job.items() if key not in ('binding', 'extension')}
+        if method == 'ad_result' and message.get('id') == ad_job['id']:
+            result = message.get('result')
+            if not isinstance(result, dict):
+                return {}
+            write_json(ad_result_path(root, ad_job['id']), result)
+            return {'accepted': True}
+        return {}
     job = pending(root, extension, binding)
     if not job:
         return {}
-    if message.get('method') == 'next':
+    if method == 'next':
         return {key: value for key, value in job.items() if key not in ('binding', 'extension')}
-    if message.get('method') == 'result' and message.get('id') == job['id']:
+    if method == 'result' and message.get('id') == job['id']:
         write_json(root / (job['id'] + '.json'), message['result'])
         return {'accepted': True}
     return {}
@@ -156,6 +209,7 @@ def subscribe(root, extension, binding, source_fd, output):
     Thread(target=wait_for_disconnect, daemon=True).start()
     marker = root / f'{extension}.{binding}.{uuid4().hex}.listener'
     last_job = None
+    last_ad_job = None
     try:
         while not stopped.is_set():
             marker.touch()
@@ -163,6 +217,10 @@ def subscribe(root, extension, binding, source_fd, output):
             if job and job['id'] != last_job:
                 send(output, {'id': job['id']})
                 last_job = job['id']
+            ad_job = pending_ad(root, extension, binding)
+            if ad_job and ad_job['id'] != last_ad_job:
+                send(output, {'id': ad_job['id'], 'kind': 'ad_plan'})
+                last_ad_job = ad_job['id']
             stopped.wait(0.5)
     finally:
         marker.unlink(missing_ok=True)
@@ -269,3 +327,71 @@ def release(job):
     path = mailbox() / JOB_FILE
     if path.exists() and json.loads(path.read_text(encoding='utf-8'))['id'] == job['id']:
         path.unlink()
+
+
+def enqueue_ad_plan(payload, settings):
+    if os.environ.get('XHS_OFFLINE_SERVICES') == '1':
+        raise ValueError('离线模式禁止连接真实 Edge 搭建推广计划。')
+    root = mailbox()
+    root.mkdir(parents=True, exist_ok=True)
+    extension = settings.get('extension', '')
+    binding = settings.get('binding')
+    if not valid_binding(binding):
+        raise ValueError('请在「商品笔记 → 配置 / 暂停采集」中先配置 Edge 扩展绑定码。')
+    if not re.fullmatch('[a-p]{32}', extension):
+        raise ValueError('请输入 Edge 扩展管理页显示的扩展 ID。')
+    moment = datetime.now(BEIJING)
+    current = root / AD_JOB_FILE
+    existing = _read_ad_job(root)
+    if existing:
+        try:
+            existing_expires = datetime.fromisoformat(existing['expires'])
+        except (ValueError, TypeError):
+            existing_expires = None
+        if existing_expires and moment < existing_expires and not ad_result_path(root, existing['id']).exists():
+            raise ValueError('已有推广计划正在 Edge 中搭建，请等待当前计划完成。')
+    if getattr(sys, 'frozen', False):
+        try:
+            registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            registered = {}
+        if registered.get('path') != sys.executable or registered.get('allowed_origins') != [f'chrome-extension://{extension}/']:
+            register(extension)
+    items = payload.get('items') or []
+    total_notes = sum(len(item.get('note_ids') or []) for item in items if isinstance(item, dict))
+    timeout_seconds = min(1800, max(600, 360 + total_notes * 6))
+    job = dict(
+        id=uuid4().hex,
+        kind='ad_plan',
+        plan_id=payload['plan_id'],
+        plan_name=payload['plan_name'],
+        bid=payload.get('bid', ''),
+        config=payload['config'],
+        items=items,
+        submit=bool(payload.get('submit')),
+        extension=extension,
+        binding=binding,
+        expires=(moment + timedelta(seconds=timeout_seconds)).isoformat(),
+    )
+    write_json(current, job)
+    try:
+        if not listener_active(root, extension, binding):
+            edge_exe = str(settings.get('edge') or '').strip()
+            profile = str(settings.get('profile') or '').strip()
+            if not edge_exe or not profile:
+                raise ValueError('请在「商品笔记 → 配置 / 暂停采集」中先配置 Edge 路径与配置文件。')
+            subprocess.Popen([edge_exe, '--profile-directory=' + profile], shell=False)
+    except (OSError, ValueError):
+        release_ad_plan(job)
+        raise
+    return job
+
+
+def release_ad_plan(job):
+    root = mailbox()
+    existing = _read_ad_job(root)
+    if existing and existing.get('id') == job.get('id'):
+        try:
+            (root / AD_JOB_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass

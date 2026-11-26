@@ -101,7 +101,7 @@ def test_schema_upgrade_keeps_legacy_push_receipts_and_their_tasks(sample):
         assert push(reopened, track, request_id, product, fetch=fetch)['product_id'] == key
         assert not downloads
         assert reopened.query('SELECT id FROM drafts') == [{'id': draft}]
-        assert list((root / 'backups').glob('before-v25-*.sqlite3'))
+        assert list((root / 'backups').glob('before-v*.sqlite3'))
         assert push_receipt(reopened, orphaned_request_id) is None
         assert not reopened.query('SELECT id FROM qianfan_product_receipts WHERE id=?', (orphaned_request_id,))
 
