@@ -18,6 +18,9 @@ from .storage import write_json
 HOST = 'com.xhs_assistant.qianfan'
 URL = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods'
 AD_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard'
+AD_MANAGE_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard'
+AD_EDIT_URL_TEMPLATE = 'https://chengfeng.xiaohongshu.com/cf/ad/create/{campaign_id}?from=manage'
+AD_JOB_KINDS = ('ad_plan', 'ad_sync_plans', 'ad_append_notes')
 RETRY_INTERVAL = timedelta(minutes=30)
 # Old, still-connected Native Messaging hosts only read job.json.
 JOB_FILE = 'bound-job.json'
@@ -219,7 +222,7 @@ def subscribe(root, extension, binding, source_fd, output):
                 last_job = job['id']
             ad_job = pending_ad(root, extension, binding)
             if ad_job and ad_job['id'] != last_ad_job:
-                send(output, {'id': ad_job['id'], 'kind': 'ad_plan'})
+                send(output, {'id': ad_job['id'], 'kind': ad_job.get('kind', 'ad_plan')})
                 last_ad_job = ad_job['id']
             stopped.wait(0.5)
     finally:
@@ -329,9 +332,11 @@ def release(job):
         path.unlink()
 
 
-def enqueue_ad_plan(payload, settings):
+def _enqueue_ad_mailbox_job(kind, body, settings, *, timeout_seconds):
     if os.environ.get('XHS_OFFLINE_SERVICES') == '1':
-        raise ValueError('离线模式禁止连接真实 Edge 搭建推广计划。')
+        raise ValueError('离线模式禁止连接真实 Edge 执行乘风推广任务。')
+    if kind not in AD_JOB_KINDS:
+        raise ValueError(f'不支持的推广任务类型：{kind}')
     root = mailbox()
     root.mkdir(parents=True, exist_ok=True)
     extension = settings.get('extension', '')
@@ -349,7 +354,7 @@ def enqueue_ad_plan(payload, settings):
         except (ValueError, TypeError):
             existing_expires = None
         if existing_expires and moment < existing_expires and not ad_result_path(root, existing['id']).exists():
-            raise ValueError('已有推广计划正在 Edge 中搭建，请等待当前计划完成。')
+            raise ValueError('已有推广任务正在 Edge 中执行，请等待当前任务完成。')
     if getattr(sys, 'frozen', False):
         try:
             registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
@@ -357,18 +362,10 @@ def enqueue_ad_plan(payload, settings):
             registered = {}
         if registered.get('path') != sys.executable or registered.get('allowed_origins') != [f'chrome-extension://{extension}/']:
             register(extension)
-    items = payload.get('items') or []
-    total_notes = sum(len(item.get('note_ids') or []) for item in items if isinstance(item, dict))
-    timeout_seconds = min(1800, max(600, 360 + total_notes * 6))
     job = dict(
         id=uuid4().hex,
-        kind='ad_plan',
-        plan_id=payload['plan_id'],
-        plan_name=payload['plan_name'],
-        bid=payload.get('bid', ''),
-        config=payload['config'],
-        items=items,
-        submit=bool(payload.get('submit')),
+        kind=kind,
+        **body,
         extension=extension,
         binding=binding,
         expires=(moment + timedelta(seconds=timeout_seconds)).isoformat(),
@@ -385,6 +382,69 @@ def enqueue_ad_plan(payload, settings):
         release_ad_plan(job)
         raise
     return job
+
+
+def enqueue_ad_plan(payload, settings):
+    items = payload.get('items') or []
+    total_notes = sum(len(item.get('note_ids') or []) for item in items if isinstance(item, dict))
+    timeout_seconds = min(1800, max(600, 360 + total_notes * 6))
+    return _enqueue_ad_mailbox_job(
+        'ad_plan',
+        {
+            'plan_id': payload['plan_id'],
+            'plan_name': payload['plan_name'],
+            'bid': payload.get('bid', ''),
+            'config': payload['config'],
+            'items': items,
+            'submit': bool(payload.get('submit')),
+        },
+        settings,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def enqueue_ad_sync(settings):
+    return _enqueue_ad_mailbox_job(
+        'ad_sync_plans',
+        {
+            'store': str(settings.get('store') or '').strip(),
+        },
+        settings,
+        timeout_seconds=180,
+    )
+
+
+def enqueue_ad_append(payload, settings):
+    remote_plan_id = str(payload.get('remote_plan_id') or '').strip()
+    if not remote_plan_id:
+        raise ValueError('缺少目标线上计划 ID。')
+    if not re.fullmatch(r'\d{1,32}', remote_plan_id):
+        raise ValueError('目标线上计划 ID 无效。')
+    items = payload.get('items') or []
+    total_notes = sum(len(item.get('note_ids') or []) for item in items if isinstance(item, dict))
+    timeout_seconds = min(1800, max(600, 360 + total_notes * 6))
+    raw_url = str(payload.get('edit_url') or '').strip()
+    if raw_url and re.fullmatch(
+        rf'https://chengfeng\.xiaohongshu\.com/cf/ad/create/{re.escape(remote_plan_id)}(?:$|[/?#]).*',
+        raw_url,
+    ):
+        edit_url = raw_url
+    else:
+        edit_url = AD_EDIT_URL_TEMPLATE.format(campaign_id=remote_plan_id)
+    return _enqueue_ad_mailbox_job(
+        'ad_append_notes',
+        {
+            'plan_id': payload['plan_id'],
+            'remote_plan_id': remote_plan_id,
+            'plan_name': str(payload.get('plan_name') or '').strip(),
+            'edit_url': edit_url,
+            'items': items,
+            'pin_comment_component': bool(payload.get('pin_comment_component')),
+            'submit': bool(payload.get('submit')),
+        },
+        settings,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def release_ad_plan(job):

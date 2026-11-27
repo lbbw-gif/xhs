@@ -566,8 +566,11 @@ async function addProducts(items) {
   return {contentForm, added};
 }
 
-async function addNotesForProducts(contentForm, items, smartNotes) {
-  await setCheckboxByLabel(contentForm, '智能优选账户笔记', Boolean(smartNotes), {optional: true});
+async function addNotesForProducts(contentForm, items, smartNotes, {touchSmartNotes = true} = {}) {
+  const beforeContentText = textOf(findFormByHeading('投放内容') || contentForm);
+  if (touchSmartNotes) {
+    await setCheckboxByLabel(contentForm, '智能优选账户笔记', Boolean(smartNotes), {optional: true});
+  }
   const openBtn = findButton(contentForm, '添加笔记');
   if (!openBtn) throw Error('找不到「添加笔记」按钮。');
   triggerClick(openBtn);
@@ -576,7 +579,7 @@ async function addNotesForProducts(contentForm, items, smartNotes) {
   if (!drawer) throw Error('「添加笔记」抽屉未能打开。');
   await pause(SECTION_DELAY);
 
-  const noteReport = [];
+  const rawReports = [];
   for (const item of items) {
     const pid = item.product_id;
     if (items.length > 1) {
@@ -618,9 +621,16 @@ async function addNotesForProducts(contentForm, items, smartNotes) {
     }
 
     const modalText = textOf(modal);
-    const matched = item.note_ids.filter(nid => modalText.includes(nid));
-    const missing = item.note_ids.filter(nid => !modalText.includes(nid));
-    noteReport.push({product_id: pid, requested: item.note_ids.length, matched, missing});
+    const failedMatch = modalText.match(/(\d+)\s*个\s*ID\s*搜索失败/);
+    const hitMatch = modalText.match(/共\s*(\d+)\s*项/);
+    rawReports.push({
+      product_id: pid,
+      note_ids: [...item.note_ids],
+      modalFailedCount: failedMatch ? Number(failedMatch[1]) : null,
+      modalHitCount: hitMatch ? Number(hitMatch[1]) : null,
+      modalHasFailBanner: /搜索失败/.test(modalText),
+      modalMentioned: item.note_ids.filter(nid => modalText.includes(nid)),
+    });
 
     await pause(STEP_DELAY);
     triggerClick(confirmBatch);
@@ -635,6 +645,69 @@ async function addNotesForProducts(contentForm, items, smartNotes) {
   const drawerClosed = await waitFor(() => !findVisibleOverlay('添加笔记', 'ID批量添加'), 10000, 200);
   if (!drawerClosed) throw Error('「添加笔记」抽屉点击确认后未能关闭。');
   await pause(SECTION_DELAY);
+
+  const liveContentText = textOf(findFormByHeading('投放内容') || contentForm);
+  const noteReport = rawReports.map(({product_id, note_ids, modalFailedCount, modalHitCount, modalHasFailBanner, modalMentioned}) => {
+    let matched = [];
+    let missing = [];
+    let matchedCount = 0;
+    let missingCount = 0;
+    const domMatched = note_ids.filter(nid => liveContentText.includes(nid) && !beforeContentText.includes(nid));
+
+    if (modalFailedCount === 0 || (modalHitCount !== null && modalHitCount >= note_ids.length && (modalFailedCount === null || modalFailedCount === 0))) {
+      matched = [...note_ids];
+      matchedCount = note_ids.length;
+    } else if (domMatched.length > 0) {
+      matched = domMatched;
+      matchedCount = modalHitCount !== null ? Math.max(domMatched.length, Math.min(note_ids.length, modalHitCount)) : domMatched.length;
+      missingCount = modalFailedCount !== null ? modalFailedCount : Math.max(0, note_ids.length - matchedCount);
+      if (note_ids.length - domMatched.length === missingCount) {
+        missing = note_ids.filter(nid => !domMatched.includes(nid));
+      }
+    } else if (modalMentioned.length > 0) {
+      if (
+        modalFailedCount !== null &&
+        modalFailedCount > 0 &&
+        modalHasFailBanner &&
+        modalMentioned.length === modalFailedCount &&
+        (modalHitCount === null || modalMentioned.length !== modalHitCount)
+      ) {
+        missing = [...modalMentioned];
+        matched = note_ids.filter(nid => !modalMentioned.includes(nid));
+        missingCount = missing.length;
+        matchedCount = matched.length;
+      } else if (modalHitCount === null || modalMentioned.length === modalHitCount) {
+        matched = modalMentioned;
+        missing = note_ids.filter(nid => !modalMentioned.includes(nid));
+        matchedCount = matched.length;
+        missingCount = missing.length;
+      } else if (modalFailedCount !== null) {
+        missingCount = modalFailedCount;
+        matchedCount = Math.max(0, note_ids.length - modalFailedCount);
+      } else {
+        matchedCount = Math.min(note_ids.length, modalHitCount);
+        missingCount = Math.max(0, note_ids.length - matchedCount);
+      }
+    } else if (modalFailedCount !== null) {
+      missingCount = modalFailedCount;
+      matchedCount = Math.max(0, note_ids.length - modalFailedCount);
+    } else if (modalHitCount !== null) {
+      matchedCount = Math.min(note_ids.length, modalHitCount);
+      missingCount = Math.max(0, note_ids.length - matchedCount);
+    } else {
+      matched = [...note_ids];
+      matchedCount = note_ids.length;
+    }
+
+    return {
+      product_id,
+      requested: note_ids.length,
+      matched,
+      missing,
+      matched_count: matchedCount,
+      missing_count: missingCount,
+    };
+  });
   return noteReport;
 }
 
@@ -878,8 +951,13 @@ function hasDetectableActiveTab(tabs) {
   return tabs.some(tab => isOptionSelected(tabHostOf(tab.node)));
 }
 
-async function fillCreativeComponents(config) {
+async function fillCreativeComponents(config, {onlyIndices = null} = {}) {
   const desired = Boolean(config.pin_comment_component);
+  if (onlyIndices !== null) {
+    if (!desired || !onlyIndices.length) {
+      return {pin_comment_component: desired, creatives_updated: 0};
+    }
+  }
   const section = await waitFor(() => findCreativeSection(), desired ? 6000 : 1500, 200);
   if (!section) {
     if (desired) throw Error('找不到「创意信息」区块，无法勾选「置顶评论区」。');
@@ -899,7 +977,11 @@ async function fillCreativeComponents(config) {
     }
   }
   if (initialTabs.length) {
-    const indices = initialTabs.map(t => t.index);
+    const filterSet = onlyIndices !== null ? new Set(onlyIndices) : null;
+    const indices = initialTabs.map(t => t.index).filter(idx => !filterSet || filterSet.has(idx));
+    if (!indices.length) {
+      return {pin_comment_component: desired, creatives_updated: 0};
+    }
     const trackTabActive = hasDetectableActiveTab(initialTabs);
     let updated = 0;
     for (const tabIndex of indices) {
@@ -986,18 +1068,29 @@ function collectNotices() {
     .filter(Boolean);
 }
 
-async function submitPromotion() {
+async function submitPromotion({
+  buttonLabels = ['发布推广'],
+  successReason = '页面提示推广计划发布成功。',
+  redirectReason = '已发布推广计划并跳转结果页。',
+} = {}) {
   const startUrl = location.href;
-  const publishBtn = findButton(document, '发布推广');
-  if (!publishBtn || isDisabled(publishBtn)) {
-    throw Error('找不到可用的「发布推广」按钮。');
+  let publishBtn = null;
+  for (const label of buttonLabels) {
+    const candidate = findButton(document, label);
+    if (candidate && !isDisabled(candidate)) {
+      publishBtn = candidate;
+      break;
+    }
+  }
+  if (!publishBtn) {
+    throw Error(`找不到可用的「${buttonLabels[0]}」按钮。`);
   }
   const existingNotices = new Set(collectNotices());
   triggerClick(publishBtn);
 
   const outcome = await waitFor(() => {
     if (location.href !== startUrl && !location.pathname.includes('/create')) {
-      return {state: 'published', reason: '已发布推广计划并跳转结果页。'};
+      return {state: 'published', reason: redirectReason};
     }
     const errors = collectValidationErrors();
     if (errors.length) {
@@ -1008,16 +1101,16 @@ async function submitPromotion() {
     if (failNotice) {
       return {state: 'failed', reason: '平台提示：' + failNotice};
     }
-    const okNotice = freshNotices.find(msg => /发布成功|创建成功|新建成功|计划创建成功|继续新建/.test(msg));
+    const okNotice = freshNotices.find(msg => /发布成功|创建成功|新建成功|计划创建成功|继续新建|修改成功|编辑成功|保存成功|更新成功/.test(msg));
     if (okNotice) {
-      return {state: 'published', reason: '页面提示推广计划发布成功。'};
+      return {state: 'published', reason: successReason};
     }
     return null;
   }, 15000, 300);
 
   return outcome || {
     state: 'uncertain',
-    reason: '已点击「发布推广」，但未确认平台返回结果，请在千帆推广管理核实。',
+    reason: `已点击「${textOf(publishBtn) || buttonLabels[0]}」，但未确认平台返回结果，请在千帆推广管理核实。`,
   };
 }
 
@@ -1059,9 +1152,12 @@ async function runAdJob(job) {
     return {state: 'failed', reason: '表单校验未通过：' + errors.join('；'), evidence};
   }
 
-  const missingNotes = evidence.notes.flatMap(entry => entry.missing || []);
-  const missingSuffix = missingNotes.length
-    ? `（注意：有 ${missingNotes.length} 篇笔记未在千帆批量搜索中命中，已跳过）`
+  const missingCount = evidence.notes.reduce(
+    (sum, entry) => sum + (typeof entry.missing_count === 'number' ? entry.missing_count : (entry.missing?.length || 0)),
+    0,
+  );
+  const missingSuffix = missingCount
+    ? `（注意：有 ${missingCount} 篇笔记未在千帆批量搜索中命中，已跳过）`
     : '';
 
   if (!job.submit) {
@@ -1075,6 +1171,506 @@ async function runAdJob(job) {
   return {...submitted, reason, evidence};
 }
 
+const HEX24_RE = /^[0-9a-f]{24}$/;
+
+async function fetchCampaignDetail(campaignId) {
+  if (typeof fetch !== 'function') return null;
+  const resp = await fetch(`/api/wind/ad/detail?campaignId=${encodeURIComponent(String(campaignId))}`, {
+    credentials: 'include',
+  });
+  if (!resp || !resp.ok) return null;
+  const payload = await resp.json();
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.success === false) return null;
+  if (payload.code !== undefined && payload.code !== 0 && payload.code !== 200) return null;
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  if (!data.baseConfig && !data.creativityConfig) return null;
+  const base = data.baseConfig || {};
+  const creatives = Array.isArray(data?.creativityConfig?.creativityList)
+    ? data.creativityConfig.creativityList
+    : [];
+  const spuIds = [];
+  const noteIds = [];
+  const seenNotes = new Set();
+  for (const item of creatives) {
+    const rawSpu = String(item?.spuId || item?.multiSpuList?.[0]?.spuId || '').trim();
+    if (HEX24_RE.test(rawSpu) && !spuIds.includes(rawSpu)) spuIds.push(rawSpu);
+    const rawNote = String(item?.noteId || '').trim();
+    if (HEX24_RE.test(rawNote) && !seenNotes.has(rawNote)) {
+      seenNotes.add(rawNote);
+      noteIds.push(rawNote);
+    }
+  }
+  return {
+    campaignId: String(base.campaignId || campaignId),
+    campaignName: clean(base.campaignName || ''),
+    deliveryMode: base.deliveryMode,
+    productId: spuIds[0] || '',
+    productIds: spuIds,
+    noteIds,
+    noteCount: noteIds.length,
+  };
+}
+
+function readManageTableSnapshot() {
+  const tables = [...document.querySelectorAll('table')].filter(visible);
+  let headerCells = [];
+  let dataRows = [];
+  for (const table of tables) {
+    const ths = [...table.querySelectorAll('th')].map(el => clean(textOf(el)));
+    if (ths.includes('计划名称') && ths.includes('投放模式')) {
+      headerCells = ths;
+      const ownBodyRows = [...table.querySelectorAll('tr')].filter(tr => {
+        const t = textOf(tr);
+        return visible(tr) && t && !/^合计\s*\d+\s*条记录/.test(t) && tr.querySelectorAll('td').length >= 4;
+      });
+      if (ownBodyRows.length) {
+        dataRows = ownBodyRows;
+        break;
+      }
+    }
+  }
+  if (headerCells.length && !dataRows.length) {
+    for (const table of tables) {
+      if (table.querySelector('th')) continue;
+      const trs = [...table.querySelectorAll('tr')].filter(tr => {
+        const t = textOf(tr);
+        return visible(tr) && t && !/^合计\s*\d+\s*条记录/.test(t) && tr.querySelectorAll('td').length >= 4;
+      });
+      if (trs.length) {
+        dataRows = trs;
+        break;
+      }
+    }
+  }
+
+  const colIndex = label => headerCells.indexOf(label);
+  const nameIdx = colIndex('计划名称');
+  const opIdx = colIndex('操作');
+  const statusIdx = colIndex('计划状态');
+  const modeIdx = colIndex('投放模式');
+  const createdIdx = colIndex('计划创建时间');
+
+  const rows = [];
+  for (const tr of dataRows) {
+    const tds = [...tr.querySelectorAll('td')];
+    if (!tds.length) continue;
+    const cellText = idx => (idx >= 0 && idx < tds.length ? clean(textOf(tds[idx])) : '');
+    const editLink = [...tr.querySelectorAll('a[href]')].find(a =>
+      /\/cf\/ad\/create\/\d+/.test(a.getAttribute('href') || '')
+    );
+    const href = editLink?.getAttribute('href') || '';
+    const hrefId = href.match(/\/cf\/ad\/create\/(\d+)/)?.[1] || '';
+    const nameCell = cellText(nameIdx >= 0 ? nameIdx : 0);
+    const textId = nameCell.match(/(?<![A-Z])ID\s*[:：]\s*(\d+)/)?.[1]
+      || textOf(tr).match(/(?<![A-Z])ID\s*[:：]\s*(\d+)/)?.[1]
+      || '';
+    const remotePlanId = hrefId || textId;
+    if (!remotePlanId) continue;
+    const planName = clean(nameCell.replace(/(?<![A-Z])ID\s*[:：]\s*\d+.*$/, '')) || `计划 ${remotePlanId}`;
+    const deliveryMode = cellText(modeIdx);
+    const status = cellText(statusIdx);
+    const createdAt = cellText(createdIdx);
+    let editUrl = `https://chengfeng.xiaohongshu.com/cf/ad/create/${remotePlanId}?from=manage`;
+    if (href) {
+      try {
+        const parsed = new URL(href, location.origin);
+        const expectedPath = `/cf/ad/create/${remotePlanId}`;
+        if (
+          parsed.origin === 'https://chengfeng.xiaohongshu.com' &&
+          (parsed.pathname === expectedPath || parsed.pathname.startsWith(expectedPath + '/'))
+        ) {
+          editUrl = parsed.href;
+        }
+      } catch {
+        // keep default template
+      }
+    }
+    rows.push({
+      remote_plan_id: remotePlanId,
+      plan_name: planName,
+      delivery_mode: deliveryMode,
+      status,
+      created_at: createdAt,
+      edit_url: editUrl,
+      op_text: cellText(opIdx),
+    });
+  }
+
+  const bodyText = textOf(document.body);
+  const pageMatch = bodyText.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/);
+  const total = pageMatch ? Number(pageMatch[1]) : rows.length;
+  const pages = pageMatch ? Number(pageMatch[2]) : (rows.length ? 1 : 0);
+  const empty = /合计\s*0\s*条记录|暂无数据|暂无计划/.test(bodyText) && rows.length === 0;
+  return {headerReady: headerCells.length > 0, rows, total, pages, empty};
+}
+
+function findNextPageButton() {
+  const candidates = [
+    ...document.querySelectorAll('[title="下一页"], [aria-label="下一页"], .d-pagination-next, button, a, li'),
+  ].filter(el => {
+    if (!visible(el) || isDisabled(el)) return false;
+    const title = el.getAttribute?.('title') || '';
+    const aria = el.getAttribute?.('aria-label') || '';
+    const cls = String(el.className || '');
+    const t = textOf(el);
+    return title === '下一页' || aria === '下一页' || /\bd-pagination-next\b/.test(cls) || t === '下一页';
+  });
+  return candidates[0] || null;
+}
+
+function matchesExpectedStore(expectedStore) {
+  const target = clean(expectedStore);
+  if (!target) return true;
+  if (textOf(document.body).includes(target)) return true;
+  const nodes = [...document.querySelectorAll('[title], [aria-label]')];
+  return nodes.some(el => {
+    if (!visible(el)) return false;
+    const title = clean(el.getAttribute?.('title') || '');
+    const aria = clean(el.getAttribute?.('aria-label') || '');
+    return title.includes(target) || aria.includes(target);
+  });
+}
+
+async function runSyncPlansJob(job) {
+  if (!location.pathname.startsWith('/cf/ad/manage')) {
+    return {state: 'failed', reason: '未进入乘风标准推广列表页，请检查 Edge 登录状态。', plans: []};
+  }
+  const loaded = await waitFor(() => {
+    const snap = readManageTableSnapshot();
+    if (!snap.headerReady) return null;
+    if (snap.rows.length > 0 || snap.empty) return snap;
+    return null;
+  }, 15000, 300);
+
+  if (!loaded) {
+    return {state: 'failed', reason: '乘风标准推广列表加载超时，请检查 Edge 登录状态。', plans: []};
+  }
+
+  const expectedStore = clean(job?.store);
+  if (expectedStore && !matchesExpectedStore(expectedStore)) {
+    return {
+      state: 'failed',
+      reason: `当前乘风页面未匹配到已绑定店铺「${expectedStore}」，请确认 Edge 登录的是正确店铺后重试。`,
+      plans: [],
+    };
+  }
+
+  const allRows = [];
+  const seenIds = new Set();
+  const collectRows = rows => {
+    let added = 0;
+    for (const row of rows) {
+      if (!seenIds.has(row.remote_plan_id)) {
+        seenIds.add(row.remote_plan_id);
+        allRows.push(row);
+        added += 1;
+      }
+    }
+    return added;
+  };
+
+  collectRows(loaded.rows);
+  let truncated = loaded.pages > 50;
+  const advancePage = async () => {
+    const prevIds = new Set(readManageTableSnapshot().rows.map(r => r.remote_plan_id));
+    const nextBtn = findNextPageButton();
+    if (!nextBtn) return false;
+    triggerClick(nextBtn);
+    const nextSnap = await waitFor(() => {
+      const snap = readManageTableSnapshot();
+      if (snap.rows.length && snap.rows.some(r => !prevIds.has(r.remote_plan_id))) return snap;
+      return null;
+    }, 8000, 250);
+    if (!nextSnap) return false;
+    return collectRows(nextSnap.rows) > 0;
+  };
+
+  if (loaded.pages > 1) {
+    const maxPages = Math.min(50, loaded.pages);
+    for (let page = 2; page <= maxPages; page++) {
+      if (!(await advancePage())) {
+        truncated = true;
+        break;
+      }
+    }
+  } else if (loaded.total > allRows.length) {
+    for (let page = 2; page <= 50 && allRows.length < loaded.total; page++) {
+      if (!(await advancePage())) {
+        truncated = true;
+        break;
+      }
+    }
+    if (allRows.length < loaded.total) truncated = true;
+  }
+
+  if (truncated || (loaded.total > 0 && allRows.length < loaded.total)) {
+    return {
+      state: 'failed',
+      reason: `乘风计划列表分页未完整加载（仅扫描 ${allRows.length}/${loaded.total} 条），已中止以避免覆盖本地缓存，请重试。`,
+      plans: [],
+    };
+  }
+
+  const plusRows = allRows.filter(row => clean(row.delivery_mode).toLowerCase() === '托管plus');
+  const plans = new Array(plusRows.length);
+  let detailFailedCount = 0;
+  let cursor = 0;
+  const workerCount = Math.min(4, plusRows.length);
+  await Promise.all(
+    Array.from({length: workerCount}, async () => {
+      while (cursor < plusRows.length) {
+        const index = cursor++;
+        const row = plusRows[index];
+        let detail = null;
+        try {
+          detail = await fetchCampaignDetail(row.remote_plan_id);
+        } catch {
+          detail = null;
+        }
+        const detailOk = Boolean(detail);
+        if (!detailOk) detailFailedCount += 1;
+        plans[index] = {
+          remote_plan_id: row.remote_plan_id,
+          plan_name: detail?.campaignName || row.plan_name,
+          product_id: detail?.productId || '',
+          delivery_mode: '托管plus',
+          status: row.status,
+          note_ids: detail?.noteIds || [],
+          note_count: detail ? detail.noteCount : 0,
+          detail_ok: detailOk,
+          edit_url: row.edit_url,
+          created_at: row.created_at,
+        };
+      }
+    }),
+  );
+
+  if (plusRows.length > 0 && detailFailedCount === plusRows.length) {
+    return {
+      state: 'failed',
+      reason: '无法读取乘风计划详情（接口异常或登录已失效），已中止以避免覆盖本地缓存，请检查登录后重试。',
+      plans: [],
+    };
+  }
+
+  const partialSuffix = detailFailedCount > 0
+    ? `（另有 ${detailFailedCount} 条详情读取失败，已保留原缓存）`
+    : '';
+
+  return {
+    state: 'synced',
+    plans,
+    total_scanned: allRows.length,
+    detail_failed: detailFailedCount,
+    reason: `已同步 ${plans.length} 条托管plus计划（共扫描 ${allRows.length} 条标准推广计划）。${partialSuffix}`,
+  };
+}
+
+function collectExistingNoteIdsFromDom(contentForm) {
+  const found = new Set();
+  const text = textOf(contentForm);
+  const regex = /笔记\s*ID\s*[:：]\s*([0-9a-f]{24})/g;
+  let m;
+  while ((m = regex.exec(text)) !== null) {
+    found.add(m[1]);
+  }
+  return found;
+}
+
+async function runAppendNotesJob(job) {
+  const remotePlanId = String(job.remote_plan_id || '').trim();
+  const evidence = {
+    plan_id: job.plan_id,
+    remote_plan_id: remotePlanId,
+    plan_name: job.plan_name || '',
+    products: [],
+    notes: [],
+    skipped_existing: [],
+  };
+
+  const expectedPath = `/cf/ad/create/${remotePlanId}`;
+  if (
+    !remotePlanId ||
+    (location.pathname !== expectedPath && !location.pathname.startsWith(expectedPath + '/'))
+  ) {
+    return {
+      state: 'failed',
+      reason: `未进入目标计划编辑页（期望 /cf/ad/create/${remotePlanId}），请检查 Edge 登录状态。`,
+      evidence,
+    };
+  }
+
+  const formsReady = await waitFor(() => {
+    const goodsForm = findFormByHeading('选择商品');
+    const contentForm = findFormByHeading('投放内容');
+    const planForm = findFormByHeading('计划信息');
+    return goodsForm && contentForm && planForm ? {goodsForm, contentForm, planForm} : null;
+  }, 15000, 250);
+
+  if (!formsReady) {
+    return {state: 'failed', reason: '计划编辑页表单未加载完成，请检查 Edge 登录状态。', evidence};
+  }
+
+  const items = Array.isArray(job.items) ? job.items : [];
+  if (items.length !== 1) {
+    return {state: 'failed', reason: '追加任务仅支持单商品托管plus计划。', evidence};
+  }
+  const targetItem = items[0];
+  const targetPid = String(targetItem.product_id || '').trim();
+  const requestedNotes = [...new Set((targetItem.note_ids || []).map(n => String(n).trim()).filter(Boolean))];
+  if (!HEX24_RE.test(targetPid) || !requestedNotes.length) {
+    return {state: 'failed', reason: '追加任务缺少有效的商品 ID 或笔记 ID。', evidence};
+  }
+
+  const {goodsForm, contentForm} = formsReady;
+  if (!textOf(goodsForm).includes(targetPid)) {
+    return {
+      state: 'failed',
+      reason: `编辑页商品 ID 与目标任务不一致（期望 ${targetPid}），已中止以防误改。`,
+      evidence,
+    };
+  }
+
+  let detail = null;
+  try {
+    detail = await fetchCampaignDetail(remotePlanId);
+  } catch {
+    detail = null;
+  }
+  if (detail?.productIds?.length > 1) {
+    return {
+      state: 'failed',
+      reason: `线上计划包含多个商品（${detail.productIds.length} 个），当前仅支持单商品托管plus计划追加，已中止以防误改。`,
+      evidence,
+    };
+  }
+  if (detail?.productId && detail.productId !== targetPid) {
+    return {
+      state: 'failed',
+      reason: `线上计划商品 ID 校验不一致（线上 ${detail.productId}，期望 ${targetPid}），已中止以防误改。`,
+      evidence,
+    };
+  }
+
+  const existingNoteSet = collectExistingNoteIdsFromDom(contentForm);
+  if (detail?.noteIds) {
+    for (const nid of detail.noteIds) existingNoteSet.add(nid);
+  }
+  const pendingNotes = requestedNotes.filter(nid => !existingNoteSet.has(nid));
+  const skippedExisting = requestedNotes.filter(nid => existingNoteSet.has(nid));
+  evidence.products = [targetPid];
+  evidence.skipped_existing = skippedExisting;
+
+  if (!pendingNotes.length) {
+    return {
+      state: 'published',
+      reason: '所选笔记已全部存在于该线上计划中，无需重复追加。',
+      evidence,
+    };
+  }
+
+  let creativeSectionBefore = findCreativeSection();
+  if (job.pin_comment_component) {
+    creativeSectionBefore = await waitFor(() => {
+      const sec = findCreativeSection();
+      if (!sec) return null;
+      if (existingNoteSet.size === 0 || findCreativeTabs(sec).length > 0) return sec;
+      return null;
+    }, 5000, 200) || findCreativeSection();
+  }
+  const beforeIndices = new Set(
+    creativeSectionBefore ? findCreativeTabs(creativeSectionBefore).map(t => t.index) : []
+  );
+
+  // Append notes only: never touch basic config, bid, budget, targeting, plan name, AI optimize, or smart_notes.
+  evidence.notes = await addNotesForProducts(
+    contentForm,
+    [{...targetItem, note_ids: pendingNotes}],
+    false,
+    {touchSmartNotes: false},
+  );
+
+  if (job.pin_comment_component) {
+    const expectedAdded = evidence.notes.reduce(
+      (sum, entry) => sum + (typeof entry.matched_count === 'number' ? entry.matched_count : (entry.matched?.length || 0)),
+      0,
+    );
+    const resolveNewIndices = sec => {
+      if (!sec) return [];
+      const allIndices = findCreativeTabs(sec).map(t => t.index);
+      if (beforeIndices.size > 0) {
+        return allIndices.filter(idx => !beforeIndices.has(idx));
+      }
+      if (existingNoteSet.size > 0) {
+        return allIndices.length >= existingNoteSet.size + expectedAdded
+          ? allIndices.slice(-expectedAdded)
+          : [];
+      }
+      return allIndices;
+    };
+    if (expectedAdded > 0) {
+      const newIndices = await waitFor(() => {
+        const sec = findCreativeSection();
+        const fresh = resolveNewIndices(sec);
+        return fresh.length >= expectedAdded ? fresh : null;
+      }, 6000, 200) || resolveNewIndices(findCreativeSection());
+      if (!newIndices.length) {
+        return {
+          state: 'failed',
+          reason: '已添加新笔记，但未能安全定位本次新增创意标签，已中止提交以防误改或漏设「置顶评论区」。',
+          evidence,
+        };
+      }
+      evidence.creative_components = await fillCreativeComponents(
+        {pin_comment_component: true},
+        {onlyIndices: newIndices},
+      );
+    } else {
+      evidence.creative_components = {pin_comment_component: true, creatives_updated: 0};
+    }
+  } else {
+    evidence.creative_components = {pin_comment_component: false, creatives_updated: 0};
+  }
+  await pause(300);
+
+  const errors = collectValidationErrors();
+  if (errors.length) {
+    return {state: 'failed', reason: '表单校验未通过：' + errors.join('；'), evidence};
+  }
+
+  const missingCount = evidence.notes.reduce(
+    (sum, entry) => sum + (typeof entry.missing_count === 'number' ? entry.missing_count : (entry.missing?.length || 0)),
+    0,
+  );
+  const notesSuffixParts = [];
+  if (skippedExisting.length) {
+    notesSuffixParts.push(`已跳过计划内重复笔记 ${skippedExisting.length} 篇`);
+  }
+  if (missingCount) {
+    notesSuffixParts.push(`有 ${missingCount} 篇笔记未在千帆批量搜索中命中`);
+  }
+  const detailSuffix = notesSuffixParts.length ? `（${notesSuffixParts.join('；')}）` : '';
+
+  if (!job.submit) {
+    return {
+      state: 'filled',
+      reason: '已在计划编辑页预填新增笔记，停在「发布推广」前（原预算/出价/定向未改动）。' + detailSuffix,
+      evidence,
+    };
+  }
+
+  const submitted = await submitPromotion({
+    buttonLabels: ['发布推广', '保存修改', '确认修改', '保存计划', '保存'],
+    successReason: '已追加新笔记并保存计划。',
+    redirectReason: '已追加新笔记并跳转结果页。',
+  });
+  const reason = submitted.state === 'published'
+    ? (submitted.reason || '已追加新笔记并保存计划。') + detailSuffix
+    : submitted.reason;
+  return {...submitted, reason, evidence};
+}
+
 const handledJobIds = new Set();
 
 chrome.runtime.onMessage.addListener((job, sender, send) => {
@@ -1083,15 +1679,21 @@ chrome.runtime.onMessage.addListener((job, sender, send) => {
     send({ready: true});
     return;
   }
-  if (job?.kind !== 'ad_plan' || !job?.id) return;
+  if (!job?.id) return;
+  if (!['ad_plan', 'ad_sync_plans', 'ad_append_notes'].includes(job?.kind)) return;
   if (handledJobIds.has(job.id)) {
     send({
-      state: 'uncertain',
+      state: job.kind === 'ad_sync_plans' ? 'failed' : 'uncertain',
       reason: '检测到重复派发同一推广任务，已阻止重复执行，请在千帆推广管理核实。',
     });
     return;
   }
   handledJobIds.add(job.id);
-  runAdJob(job).then(send, error => send({state: 'failed', reason: error?.message || String(error)}));
+  const runner = job.kind === 'ad_sync_plans'
+    ? runSyncPlansJob
+    : job.kind === 'ad_append_notes'
+      ? runAppendNotesJob
+      : runAdJob;
+  runner(job).then(send, error => send({state: 'failed', reason: error?.message || String(error)}));
   return true;
 });

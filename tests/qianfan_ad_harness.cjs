@@ -176,7 +176,7 @@ function matchesSimple(el, selectorList) {
   return selectorList.split(',').some(part => matchesSingle(el, part));
 }
 
-function buildSyntheticChengfengDom({availableProducts, availableNotes, failPublish = false, formErrorText = '', staticHelpText = ''}) {
+function buildSyntheticChengfengDom({availableProducts, availableNotes, failPublish = false, formErrorText = '', staticHelpText = '', hideModalNoteIds = false, failedIdsInModal = false, skipDomNoteIds = false}) {
   const state = {
     modeTab: 'all_site',
     selectedProducts: [],
@@ -456,8 +456,20 @@ function buildSyntheticChengfengDom({availableProducts, availableNotes, failPubl
           const ids = rowsHost.querySelectorAll('input').map(i => i.value.trim()).filter(Boolean);
           const pool = new Set(availableNotes[currentPid] || []);
           matchedNow = ids.filter(id => pool.has(id));
+          const failedNow = ids.filter(id => !pool.has(id));
+          const failCount = failedNow.length;
           if (matchedNow.length) {
-            matchedHost.innerText = '已命中：' + matchedNow.join(' ');
+            if (hideModalNoteIds) {
+              if (failCount > 0) {
+                matchedHost.innerText = failedIdsInModal
+                  ? `共 ${matchedNow.length} 项 ${failCount}个ID搜索失败：${failedNow.join('、')}`
+                  : `共 ${matchedNow.length} 项 ${failCount}个ID搜索失败`;
+              } else {
+                matchedHost.innerText = `共 ${matchedNow.length} 项 已选择笔记标题`;
+              }
+            } else {
+              matchedHost.innerText = '已命中：' + matchedNow.join(' ');
+            }
             confirmBatchBtn.disabled = false;
           } else {
             matchedHost.innerText = '未找到匹配笔记 共 0 项';
@@ -471,6 +483,13 @@ function buildSyntheticChengfengDom({availableProducts, availableNotes, failPubl
         body.append(modal);
       });
       confirmDrawerBtn.addEventListener('click', () => {
+        if (hideModalNoteIds && !skipDomNoteIds) {
+          for (const pid of state.selectedProducts) {
+            for (const nid of state.selectedNotes[pid] || []) {
+              contentForm.append(el('div', {text: `已选笔记 笔记ID：${nid}`}));
+            }
+          }
+        }
         drawer.remove();
         renderCreativeSection();
       });
@@ -617,7 +636,7 @@ function buildSyntheticChengfengDom({availableProducts, availableNotes, failPubl
   return {document: doc, state};
 }
 
-function runContentScript(dom, job) {
+function runContentScript(dom, job, opts = {}) {
   let listener;
   const chrome = {
     runtime: {
@@ -625,20 +644,24 @@ function runContentScript(dom, job) {
       onMessage: {addListener: fn => { listener = fn; }},
     },
   };
+  const loc = opts.location || {
+    origin: 'https://chengfeng.xiaohongshu.com',
+    href: 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard',
+    pathname: '/cf/ad/new-customer-trial/create',
+  };
   const context = {
     __AD_FAST_TEST__: true,
     chrome,
     document: dom.document,
-    location: {
-      href: 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard',
-      pathname: '/cf/ad/new-customer-trial/create',
-    },
+    location: loc,
+    URL,
+    fetch: opts.fetch,
     getComputedStyle: () => ({display: 'block', visibility: 'visible'}),
     HTMLInputElement: {prototype: {}},
     HTMLTextAreaElement: {prototype: {}},
     Event: class { constructor(type, opts = {}) { this.type = type; this.bubbles = Boolean(opts.bubbles); } },
     KeyboardEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
-    setTimeout,
+    setTimeout: (fn, ms, ...args) => setTimeout(fn, Math.min(Number(ms) || 0, 25), ...args),
     clearTimeout,
     Date,
     Promise,
@@ -699,6 +722,9 @@ async function testWorkerAdPlanFlow() {
         if (msg.id === disconnectOnJobId) {
           throw new Error('The message port closed before a response was received.');
         }
+        if (msg.kind === 'ad_sync_plans') {
+          return {state: 'synced', plans: []};
+        }
         return {state: msg.submit ? 'published' : 'filled', reason: 'ok'};
       },
       remove: async id => { closedTabs.push(id); },
@@ -742,6 +768,270 @@ async function testWorkerAdPlanFlow() {
   for (let i = 0; i < 6; i++) await tick();
   assert.equal(results[3].id, 'ad-alarm');
   assert.equal(results[3].result.state, 'published');
+
+  // 5) ad_sync_plans opens manage?type=standard and closes tab when state === 'synced'
+  pendingAd = {id: 'ad-sync-1', kind: 'ad_sync_plans'};
+  notify({id: 'ad-sync-1', kind: 'ad_sync_plans'});
+  await tick();
+  await tick();
+  const syncTab = openedTabs[openedTabs.length - 1];
+  assert.equal(syncTab.url, 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard');
+  assert.equal(results[results.length - 1].result.state, 'synced');
+  assert.ok(closedTabs.includes(syncTab.id));
+
+  // 6) ad_append_notes opens edit_url directly, keeps tab on filled
+  pendingAd = {
+    id: 'ad-append-1',
+    kind: 'ad_append_notes',
+    remote_plan_id: '238764762',
+    edit_url: 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764762?from=manage',
+    submit: false,
+  };
+  notify({id: 'ad-append-1', kind: 'ad_append_notes'});
+  await tick();
+  await tick();
+  const appendTab = openedTabs[openedTabs.length - 1];
+  assert.equal(appendTab.url, 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764762?from=manage');
+  assert.equal(results[results.length - 1].result.state, 'filled');
+  assert.ok(!closedTabs.includes(appendTab.id));
+}
+
+function makeDoc() {
+  const body = new FakeElement('body');
+  return {
+    body,
+    querySelectorAll: s => body.querySelectorAll(s),
+    querySelector: s => body.querySelector(s),
+  };
+}
+
+function el(tag, opts, ...kids) {
+  const node = new FakeElement(tag, opts);
+  if (kids.length) node.append(...kids);
+  return node;
+}
+
+function buildSyntheticManageDom(pages, {storeName = '', breakPagination = false} = {}) {
+  const doc = makeDoc();
+  const body = doc.body;
+  let currentPage = 0;
+
+  if (storeName) {
+    body.append(el('header', {}, el('span', {text: storeName})));
+  }
+
+  const headerTable = el('table', {className: 'd-new-table'},
+    el('thead', {},
+      el('tr', {},
+        el('th', {text: '计划名称'}),
+        el('th', {text: '操作'}),
+        el('th', {text: '计划状态'}),
+        el('th', {text: '投放模式'}),
+        el('th', {text: '计划创建时间'}),
+      ),
+    ),
+  );
+  const tbody = el('tbody');
+  const dataTable = el('table', {className: 'd-new-table'}, tbody);
+  const totalCount = pages.reduce((s, p) => s + p.length, 0);
+  const pager = el('div', {className: 'pagination'});
+  const nextBtn = el('button', {text: '下一页', attrs: {title: '下一页'}});
+
+  function renderPage() {
+    tbody.children.length = 0;
+    for (const row of pages[currentPage]) {
+      const editLink = el('a', {text: '编辑', attrs: {href: `/cf/ad/create/${row.id}?from=manage`}});
+      tbody.append(el('tr', {},
+        el('td', {text: `${row.name} ID: ${row.id}`}),
+        el('td', {}, el('span', {text: '详情'}), editLink),
+        el('td', {text: row.status}),
+        el('td', {text: row.mode}),
+        el('td', {text: row.created}),
+      ));
+    }
+    pager.children.length = 0;
+    nextBtn.disabled = currentPage >= pages.length - 1;
+    pager.append(el('span', {text: `共 ${totalCount} 条，${pages.length} 页`}), nextBtn);
+  }
+
+  nextBtn.addEventListener('click', () => {
+    if (breakPagination) return;
+    if (currentPage < pages.length - 1) {
+      currentPage += 1;
+      renderPage();
+    }
+  });
+
+  body.append(el('h5', {text: '标准推广列表'}), headerTable, dataTable, pager);
+  renderPage();
+  return {document: doc};
+}
+
+function buildSyntheticEditDom({
+  productId,
+  planName = '通投-托管plus__20261126_01',
+  existingNotes = [],
+  existingPinStates = [false, true],
+  availableNotes = [],
+  initialBid = '5',
+  initialBudget = '300',
+  initialGender = '不限',
+  initialSmartNotes = true,
+  hideInitialSingleTab = false,
+  suppressNewCreativeTabs = false,
+}) {
+  const doc = makeDoc();
+  const body = doc.body;
+  const state = {
+    submitted: false,
+    addedNotes: [],
+    creativePinComments: [...existingPinStates],
+    untouchedChecks: {
+      bidChanged: false,
+      budgetChanged: false,
+      genderChanged: false,
+      smartNotesChanged: false,
+      planNameChanged: false,
+    },
+  };
+
+  // Goods form
+  const goodsForm = el('form', {},
+    el('h5', {text: '选择商品'}),
+    el('div', {text: `测试商品 商品ID：${productId}`}),
+  );
+  body.append(goodsForm);
+
+  // Content form
+  const smartNotesCb = el('input', {type: 'checkbox', checked: initialSmartNotes});
+  smartNotesCb.addEventListener('change', () => { state.untouchedChecks.smartNotesChanged = true; });
+  const smartNotesLabel = el('label', {}, smartNotesCb, el('span', {text: '智能优选账户笔记'}));
+  smartNotesLabel.addEventListener('click', () => {
+    smartNotesCb.checked = !smartNotesCb.checked;
+    state.untouchedChecks.smartNotesChanged = true;
+  });
+
+  const existingList = el('div', {}, ...existingNotes.map(nid => el('div', {text: `已有笔记 笔记ID：${nid}`})));
+  const addNoteSpan = el('span', {text: '添加笔记'});
+  const addNoteWrap = el('div', {className: 'add-block'}, addNoteSpan);
+  const contentForm = el('form', {},
+    el('h5', {text: '投放内容'}),
+    smartNotesLabel,
+    addNoteWrap,
+    existingList,
+  );
+  body.append(contentForm);
+
+  // Delivery & targeting & plan name forms (must stay untouched during append!)
+  const bidInput = el('input', {type: 'text', value: initialBid});
+  bidInput.addEventListener('input', () => { state.untouchedChecks.bidChanged = true; });
+  const budgetInput = el('input', {type: 'text', value: initialBudget});
+  budgetInput.addEventListener('input', () => { state.untouchedChecks.budgetChanged = true; });
+  const deliveryForm = el('form', {},
+    el('h5', {text: '投放设置'}),
+    el('div', {}, el('span', {text: '出价'}), bidInput),
+    el('div', {}, el('span', {text: '日预算'}), budgetInput),
+  );
+  const genderBtn = el('button', {text: initialGender, className: 'd-button active'});
+  genderBtn.addEventListener('click', () => { state.untouchedChecks.genderChanged = true; });
+  const targetingForm = el('form', {},
+    el('h5', {text: '定向设置'}),
+    el('div', {}, el('span', {text: '性别'}), genderBtn),
+  );
+  const nameInput = el('input', {type: 'text', value: planName});
+  nameInput.addEventListener('input', () => { state.untouchedChecks.planNameChanged = true; });
+  const planForm = el('form', {},
+    el('h5', {text: '计划信息'}),
+    el('div', {}, el('span', {text: '计划名称'}), nameInput),
+  );
+  body.append(deliveryForm, targetingForm, planForm);
+
+  // Creative section with existing tabs + live pin state
+  let activeCreativeIdx = 0;
+  const creativeSection = el('section', {className: 'creative-section'});
+  function renderCreatives() {
+    creativeSection.children.length = 0;
+    const tabsBar = el('div', {className: 'd-tabs-header'});
+    const tabCount = suppressNewCreativeTabs ? existingPinStates.length : state.creativePinComments.length;
+    const shouldRenderTabs = !(hideInitialSingleTab && tabCount <= 1);
+    if (shouldRenderTabs) {
+      for (let i = 0; i < tabCount; i++) {
+        const label = el('span', {text: `创意${i + 1}`});
+        const tab = el('div', {
+          className: 'd-tab' + (i === activeCreativeIdx ? ' active' : ''),
+          attrs: {role: 'tab', 'aria-selected': i === activeCreativeIdx ? 'true' : 'false'},
+        }, label);
+        label.addEventListener('click', () => {
+          activeCreativeIdx = i;
+          renderCreatives();
+        });
+        tabsBar.append(tab);
+      }
+    }
+    const pinCb = el('input', {type: 'checkbox', checked: Boolean(state.creativePinComments[activeCreativeIdx])});
+    const pinWrap = el('label', {className: 'd-checkbox'}, pinCb, el('span', {text: '置顶评论区'}));
+    pinWrap.addEventListener('click', () => {
+      state.creativePinComments[activeCreativeIdx] = !state.creativePinComments[activeCreativeIdx];
+      pinCb.checked = state.creativePinComments[activeCreativeIdx];
+    });
+    creativeSection.append(
+      el('h5', {text: '创意信息'}),
+      el('h6', {text: '已选创意'}),
+      tabsBar,
+      el('div', {}, el('span', {text: '组件位置'}), pinWrap),
+    );
+  }
+  renderCreatives();
+  body.append(creativeSection);
+
+  // Add notes drawer -> ID批量添加 -> modal
+  addNoteWrap.addEventListener('click', () => {
+    const drawer = el('div', {className: 'd-drawer', attrs: {role: 'dialog'}});
+    const batchBtn = el('button', {text: 'ID批量添加'});
+    const confirmDrawer = el('button', {text: '确认添加', disabled: true});
+    let staged = [];
+    batchBtn.addEventListener('click', () => {
+      const modal = el('div', {className: 'd-modal', attrs: {role: 'dialog'}});
+      const ta = el('textarea');
+      const resultBox = el('div', {text: '请先在左侧输入'});
+      const confirmBatch = el('button', {text: '确认添加', disabled: true});
+      const searchBtn = el('button', {text: '搜索'});
+      searchBtn.addEventListener('click', () => {
+        const ids = ta.value.split(/\s+/).filter(Boolean);
+        const hits = ids.filter(id => availableNotes.includes(id));
+        staged = hits;
+        resultBox.innerText = hits.length ? `共 ${hits.length} 项 ${hits.join(' ')}` : '共 0 项 1个ID搜索失败';
+        confirmBatch.disabled = hits.length === 0;
+      });
+      confirmBatch.addEventListener('click', () => {
+        confirmDrawer.disabled = staged.length === 0;
+        modal.remove();
+      });
+      modal.append(
+        el('h6', {text: '批量添加'}),
+        el('div', {text: '已选择笔记 ID'}),
+        ta, searchBtn, resultBox, confirmBatch,
+      );
+      body.append(modal);
+    });
+    confirmDrawer.addEventListener('click', () => {
+      state.addedNotes.push(...staged);
+      for (const _ of staged) state.creativePinComments.push(false);
+      renderCreatives();
+      drawer.remove();
+    });
+    drawer.append(el('h6', {text: '添加笔记'}), batchBtn, confirmDrawer);
+    body.append(drawer);
+  });
+
+  const publishBtn = el('button', {text: '发布推广'});
+  publishBtn.addEventListener('click', () => {
+    state.submitted = true;
+    body.append(el('div', {className: 'd-message', text: '修改成功'}));
+  });
+  body.append(publishBtn);
+
+  return {document: doc, state};
 }
 
 async function main() {
@@ -893,8 +1183,420 @@ async function main() {
   assert.deepEqual([...dom6.state.selectedAges].sort(), ['23-27', '28-32']);
   assert.equal(dom6.state.getCheckboxes().aiMaster, false);
 
-  // Scenario 7: Worker ad_plan dispatch, ping handshake, no-retry disconnect guard, alarm fallback & tab closing
+  // Scenario 7: Worker ad_plan / ad_sync_plans / ad_append_notes dispatch, handshake & tab closing
   await testWorkerAdPlanFlow();
+
+  // Scenario 8: Sync active 托管plus plans across 2 pages via /api/wind/ad/detail
+  const manageDom = buildSyntheticManageDom([
+    [
+      {id: '238764762', name: '通投-托管plus__20261126_01', status: '有效', mode: '托管plus', created: '2026-11-26 21:51:10'},
+      {id: '238764763', name: '普通托管计划', status: '有效', mode: '托管', created: '2026-11-26 20:00:00'},
+    ],
+    [
+      {id: '238764764', name: '通投-托管plus__20261125_02', status: '已暂停', mode: '托管plus', created: '2026-11-25 18:00:00'},
+    ],
+  ]);
+  const detailMap = {
+    '238764762': {
+      baseConfig: {campaignId: 238764762, campaignName: '通投-托管plus__20261126_01', deliveryMode: 3},
+      creativityConfig: {creativityList: [{spuId: p1, noteId: n1}, {spuId: p1, noteId: n2}]},
+    },
+    '238764764': {
+      baseConfig: {campaignId: 238764764, campaignName: '通投-托管plus__20261125_02', deliveryMode: 3},
+      creativityConfig: {creativityList: [{spuId: p2, noteId: n3}]},
+    },
+  };
+  const fakeFetch = async url => {
+    const id = String(url).match(/campaignId=(\d+)/)?.[1];
+    return {ok: Boolean(detailMap[id]), json: async () => ({data: detailMap[id]})};
+  };
+  const syncRes = await runContentScript(
+    manageDom,
+    {id: 'sync-1', kind: 'ad_sync_plans'},
+    {
+      location: {
+        origin: 'https://chengfeng.xiaohongshu.com',
+        href: 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard',
+        pathname: '/cf/ad/manage',
+      },
+      fetch: fakeFetch,
+    },
+  );
+  assert.equal(syncRes.state, 'synced');
+  assert.equal(syncRes.total_scanned, 3);
+  assert.equal(syncRes.plans.length, 2);
+  assert.equal(syncRes.plans[0].remote_plan_id, '238764762');
+  assert.equal(syncRes.plans[0].product_id, p1);
+  assert.deepEqual([...syncRes.plans[0].note_ids], [n1, n2]);
+  assert.equal(syncRes.plans[1].remote_plan_id, '238764764');
+  assert.equal(syncRes.plans[1].product_id, p2);
+
+  // Scenario 9: Append notes to existing plan -> skips duplicate, touches ONLY new creatives, never alters budget/bid/targeting
+  const nNew1 = '6b06974c000000002a00e011';
+  const nNew2 = '6b06974c000000002a00e012';
+  const editDom = buildSyntheticEditDom({
+    productId: p1,
+    existingNotes: [n1, n2],
+    existingPinStates: [false, true],
+    availableNotes: [nNew1, nNew2],
+  });
+  const editLocation = {
+    origin: 'https://chengfeng.xiaohongshu.com',
+    href: 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764762?from=manage',
+    pathname: '/cf/ad/create/238764762',
+  };
+  const appendRes = await runContentScript(
+    editDom,
+    {
+      id: 'append-1',
+      kind: 'ad_append_notes',
+      plan_id: 'local-1',
+      remote_plan_id: '238764762',
+      plan_name: '通投-托管plus__20261126_01',
+      items: [{product_id: p1, note_ids: [n1, nNew1, nNew2]}],
+      pin_comment_component: true,
+      submit: true,
+    },
+    {location: editLocation, fetch: fakeFetch},
+  );
+  assert.equal(appendRes.state, 'published');
+  assert.equal(editDom.state.submitted, true);
+  assert.deepEqual(editDom.state.addedNotes, [nNew1, nNew2]);
+  assert.deepEqual([...appendRes.evidence.skipped_existing], [n1]);
+  // Existing 创意1(false) & 创意2(true) untouched; ONLY new 创意3 & 创意4 turned true
+  assert.deepEqual(editDom.state.creativePinComments, [false, true, true, true]);
+  assert.equal(editDom.state.untouchedChecks.bidChanged, false);
+  assert.equal(editDom.state.untouchedChecks.budgetChanged, false);
+  assert.equal(editDom.state.untouchedChecks.genderChanged, false);
+  assert.equal(editDom.state.untouchedChecks.smartNotesChanged, false);
+  assert.equal(editDom.state.untouchedChecks.planNameChanged, false);
+
+  // Scenario 10: Product ID mismatch on edit page aborts safely without touching anything
+  const wrongDom = buildSyntheticEditDom({productId: p2, existingNotes: [n3], availableNotes: [nNew1]});
+  const wrongRes = await runContentScript(
+    wrongDom,
+    {
+      id: 'append-wrong',
+      kind: 'ad_append_notes',
+      plan_id: 'local-2',
+      remote_plan_id: '238764762',
+      items: [{product_id: p1, note_ids: [nNew1]}],
+      pin_comment_component: false,
+      submit: true,
+    },
+    {location: editLocation, fetch: fakeFetch},
+  );
+  assert.equal(wrongRes.state, 'failed');
+  assert.match(wrongRes.reason, /商品 ID/);
+  assert.equal(wrongDom.state.submitted, false);
+
+  // Scenario 11: Real Chengfeng batch modal without raw 24-char note IDs in modalText
+  const n4 = '6b06974c000000002a00e004';
+  const n5 = '6b06974c000000002a00e005';
+  const dom11a = buildSyntheticChengfengDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1, n2, n4, n5]},
+    hideModalNoteIds: true,
+  });
+  const res11a = await runContentScript(dom11a, {
+    ...baseJob,
+    id: 'job-11a',
+    config: {...baseJob.config, pin_comment_component: false},
+    items: [{product_id: p1, note_ids: [n1, n2, n4, n5]}],
+    submit: true,
+  });
+  assert.equal(res11a.state, 'published');
+  assert.equal(res11a.evidence.notes[0].missing_count, 0);
+  assert.deepEqual([...res11a.evidence.notes[0].missing], []);
+  assert.equal(res11a.reason.includes('未在千帆批量搜索中命中'), false);
+
+  const dom11b = buildSyntheticChengfengDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1, n2, n4]},
+    hideModalNoteIds: true,
+  });
+  const res11b = await runContentScript(dom11b, {
+    ...baseJob,
+    id: 'job-11b',
+    config: {...baseJob.config, pin_comment_component: false},
+    items: [{product_id: p1, note_ids: [n1, n2, n4, nMissing]}],
+    submit: true,
+  });
+  assert.equal(res11b.state, 'published');
+  assert.equal(res11b.evidence.notes[0].missing_count, 1);
+  assert.deepEqual([...res11b.evidence.notes[0].missing], [nMissing]);
+  assert.match(res11b.reason, /1 篇笔记未在千帆批量搜索中命中/);
+
+  // Scenario 12: Modal mentions ONLY the failed ID (never invert failed ID as matched)
+  const dom12a = buildSyntheticChengfengDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1, n2, n4]},
+    hideModalNoteIds: true,
+    failedIdsInModal: true,
+  });
+  const res12a = await runContentScript(dom12a, {
+    ...baseJob,
+    id: 'job-12a',
+    config: {...baseJob.config, pin_comment_component: false},
+    items: [{product_id: p1, note_ids: [n1, n2, n4, nMissing]}],
+    submit: true,
+  });
+  assert.equal(res12a.state, 'published');
+  assert.equal(res12a.evidence.notes[0].matched_count, 3);
+  assert.equal(res12a.evidence.notes[0].missing_count, 1);
+  assert.deepEqual([...res12a.evidence.notes[0].missing], [nMissing]);
+
+  const dom12b = buildSyntheticChengfengDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1, n2, n4]},
+    hideModalNoteIds: true,
+    failedIdsInModal: true,
+    skipDomNoteIds: true,
+  });
+  const res12b = await runContentScript(dom12b, {
+    ...baseJob,
+    id: 'job-12b',
+    config: {...baseJob.config, pin_comment_component: false},
+    items: [{product_id: p1, note_ids: [n1, n2, n4, nMissing]}],
+    submit: true,
+  });
+  assert.equal(res12b.state, 'published');
+  assert.equal(res12b.evidence.notes[0].matched_count, 3);
+  assert.equal(res12b.evidence.notes[0].missing_count, 1);
+  assert.deepEqual([...res12b.evidence.notes[0].missing], [nMissing]);
+  assert.deepEqual([...res12b.evidence.notes[0].matched], [n1, n2, n4]);
+
+  // Scenario 13: Creative pin-comment safety during append
+  // 13a: Single existing note hides tab bar initially; after append, only trailing new creative is enabled
+  const editDom13a = buildSyntheticEditDom({
+    productId: p1,
+    existingNotes: [n1],
+    existingPinStates: [false],
+    availableNotes: [nNew1],
+    hideInitialSingleTab: true,
+  });
+  const singleNoteFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      data: {
+        baseConfig: {campaignId: 238764765, campaignName: '单创意计划', deliveryMode: 3},
+        creativityConfig: {creativityList: [{spuId: p1, noteId: n1}]},
+      },
+    }),
+  });
+  const res13a = await runContentScript(
+    editDom13a,
+    {
+      id: 'append-13a',
+      kind: 'ad_append_notes',
+      plan_id: 'local-13a',
+      remote_plan_id: '238764765',
+      items: [{product_id: p1, note_ids: [nNew1]}],
+      pin_comment_component: true,
+      submit: true,
+    },
+    {
+      location: {
+        origin: 'https://chengfeng.xiaohongshu.com',
+        href: 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764765?from=manage',
+        pathname: '/cf/ad/create/238764765',
+      },
+      fetch: singleNoteFetch,
+    },
+  );
+  assert.equal(res13a.state, 'published');
+  assert.deepEqual(editDom13a.state.creativePinComments, [false, true]);
+
+  // 13b: If new creative tabs fail to appear when pin_comment_component=true, abort safely before submit
+  const editDom13b = buildSyntheticEditDom({
+    productId: p1,
+    existingNotes: [n1],
+    existingPinStates: [false],
+    availableNotes: [nNew1],
+    suppressNewCreativeTabs: true,
+  });
+  const res13b = await runContentScript(
+    editDom13b,
+    {
+      id: 'append-13b',
+      kind: 'ad_append_notes',
+      plan_id: 'local-13b',
+      remote_plan_id: '238764762',
+      items: [{product_id: p1, note_ids: [nNew1]}],
+      pin_comment_component: true,
+      submit: true,
+    },
+    {location: editLocation, fetch: fakeFetch},
+  );
+  assert.equal(res13b.state, 'failed');
+  assert.match(res13b.reason, /置顶评论区/);
+  assert.equal(editDom13b.state.submitted, false);
+
+  // Scenario 14: Sync safety guards (store mismatch, broken pagination, API failure)
+  const manageLocation = {
+    origin: 'https://chengfeng.xiaohongshu.com',
+    href: 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard',
+    pathname: '/cf/ad/manage',
+  };
+  const managePages = [
+    [{id: '238764762', name: '通投-托管plus__20261126_01', status: '有效', mode: '托管plus', created: '2026-11-26 21:51:10'}],
+    [{id: '238764764', name: '通投-托管plus__20261125_02', status: '已暂停', mode: '托管plus', created: '2026-11-25 18:00:00'}],
+  ];
+
+  // 14a: Store mismatch aborts
+  const res14a = await runContentScript(
+    buildSyntheticManageDom(managePages, {storeName: '其他店铺'}),
+    {id: 'sync-14a', kind: 'ad_sync_plans', store: 'Sylux.寻光的店'},
+    {location: manageLocation, fetch: fakeFetch},
+  );
+  assert.equal(res14a.state, 'failed');
+  assert.match(res14a.reason, /店铺/);
+  assert.deepEqual([...res14a.plans], []);
+
+  // 14b: Matching store succeeds
+  const res14b = await runContentScript(
+    buildSyntheticManageDom(managePages, {storeName: 'Sylux.寻光的店'}),
+    {id: 'sync-14b', kind: 'ad_sync_plans', store: 'Sylux.寻光的店'},
+    {location: manageLocation, fetch: fakeFetch},
+  );
+  assert.equal(res14b.state, 'synced');
+  assert.equal(res14b.plans.length, 2);
+
+  // 14c: Broken pagination aborts instead of returning truncated list
+  const res14c = await runContentScript(
+    buildSyntheticManageDom(managePages, {storeName: 'Sylux.寻光的店', breakPagination: true}),
+    {id: 'sync-14c', kind: 'ad_sync_plans', store: 'Sylux.寻光的店'},
+    {location: manageLocation, fetch: fakeFetch},
+  );
+  assert.equal(res14c.state, 'failed');
+  assert.match(res14c.reason, /分页/);
+  assert.deepEqual([...res14c.plans], []);
+
+  // 14d: All detail API calls return HTTP 200 {success: false} -> abort without overwriting cache
+  const res14d = await runContentScript(
+    buildSyntheticManageDom(managePages, {storeName: 'Sylux.寻光的店'}),
+    {id: 'sync-14d', kind: 'ad_sync_plans', store: 'Sylux.寻光的店'},
+    {
+      location: manageLocation,
+      fetch: async () => ({ok: true, json: async () => ({success: false, code: 401, msg: 'not login'})}),
+    },
+  );
+  assert.equal(res14d.state, 'failed');
+  assert.match(res14d.reason, /详情/);
+  assert.deepEqual([...res14d.plans], []);
+
+  // Scenario 15: Medium-priority DOM/boundary hardening
+  // 15a: Manage table strips ID: even when plan name ends with digits/letters glued to ID:
+  const gluedDom = buildSyntheticManageDom([
+    [{id: '238764799', name: '通投-托管plus_01', status: '有效', mode: '托管plus', created: '2026-11-26 22:00:00'}],
+  ]);
+  const gluedTd = gluedDom.document.querySelectorAll('td')[0];
+  gluedTd.innerText = '通投-托管plus_01ID:238764799';
+  const res15a = await runContentScript(
+    gluedDom,
+    {id: 'sync-15a', kind: 'ad_sync_plans'},
+    {
+      location: manageLocation,
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          data: {
+            baseConfig: {campaignId: 238764799, deliveryMode: 3},
+            creativityConfig: {creativityList: [{spuId: p1, noteId: n1}]},
+          },
+        }),
+      }),
+    },
+  );
+  assert.equal(res15a.state, 'synced');
+  assert.equal(res15a.plans[0].plan_name, '通投-托管plus_01');
+
+  // 15b: Pathname boundary check rejects /cf/ad/create/2387647629 when remote_plan_id is 238764762
+  const res15b = await runContentScript(
+    buildSyntheticEditDom({productId: p1, existingNotes: [n1], availableNotes: [nNew1]}),
+    {
+      id: 'append-15b',
+      kind: 'ad_append_notes',
+      plan_id: 'local-15b',
+      remote_plan_id: '238764762',
+      items: [{product_id: p1, note_ids: [nNew1]}],
+      pin_comment_component: false,
+      submit: true,
+    },
+    {
+      location: {
+        origin: 'https://chengfeng.xiaohongshu.com',
+        href: 'https://chengfeng.xiaohongshu.com/cf/ad/create/2387647629?from=manage',
+        pathname: '/cf/ad/create/2387647629',
+      },
+      fetch: fakeFetch,
+    },
+  );
+  assert.equal(res15b.state, 'failed');
+  assert.match(res15b.reason, /未进入目标计划编辑页/);
+
+  // 15c: Multi-SPU remote campaign aborts safely before touching notes
+  const multiSpuEditDom = buildSyntheticEditDom({productId: p1, existingNotes: [n1], availableNotes: [nNew1]});
+  const res15c = await runContentScript(
+    multiSpuEditDom,
+    {
+      id: 'append-15c',
+      kind: 'ad_append_notes',
+      plan_id: 'local-15c',
+      remote_plan_id: '238764762',
+      items: [{product_id: p1, note_ids: [nNew1]}],
+      pin_comment_component: false,
+      submit: true,
+    },
+    {
+      location: editLocation,
+      fetch: async () => ({
+        ok: true,
+        json: async () => ({
+          data: {
+            baseConfig: {campaignId: 238764762, deliveryMode: 3},
+            creativityConfig: {creativityList: [{spuId: p1, noteId: n1}, {spuId: p2, noteId: n3}]},
+          },
+        }),
+      }),
+    },
+  );
+  assert.equal(res15c.state, 'failed');
+  assert.match(res15c.reason, /多个商品/);
+  assert.equal(multiSpuEditDom.state.submitted, false);
+
+  // 15d: Edit page submit button labeled '保存修改' succeeds with append-specific message
+  const saveEditDom = buildSyntheticEditDom({
+    productId: p1,
+    existingNotes: [n1],
+    existingPinStates: [false],
+    availableNotes: [nNew1],
+  });
+  const publishButtonInSaveDom = saveEditDom.document.querySelectorAll('button').find(b => b.innerText === '发布推广');
+  publishButtonInSaveDom.innerText = '保存修改';
+  const res15d = await runContentScript(
+    saveEditDom,
+    {
+      id: 'append-15d',
+      kind: 'ad_append_notes',
+      plan_id: 'local-15d',
+      remote_plan_id: '238764765',
+      items: [{product_id: p1, note_ids: [nNew1]}],
+      pin_comment_component: false,
+      submit: true,
+    },
+    {
+      location: {
+        origin: 'https://chengfeng.xiaohongshu.com',
+        href: 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764765?from=manage',
+        pathname: '/cf/ad/create/238764765',
+      },
+      fetch: singleNoteFetch,
+    },
+  );
+  assert.equal(res15d.state, 'published');
+  assert.equal(saveEditDom.state.submitted, true);
+  assert.match(res15d.reason, /已追加新笔记并保存计划/);
 }
 
 main().catch(err => {

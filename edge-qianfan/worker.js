@@ -1,5 +1,7 @@
 const url = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods';
 const adUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard';
+const adManageUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard';
+const AD_JOB_KINDS = new Set(['ad_plan', 'ad_sync_plans', 'ad_append_notes']);
 const host = 'com.xhs_assistant.qianfan';
 let binding;
 let running = false;
@@ -74,8 +76,14 @@ async function runAdPlan(pushed) {
   try {
     job = await native('ad_next');
     if (!job?.id) return;
+    let targetUrl = adUrl;
+    if (job.kind === 'ad_sync_plans') {
+      targetUrl = adManageUrl;
+    } else if (job.kind === 'ad_append_notes') {
+      targetUrl = job.edit_url || `https://chengfeng.xiaohongshu.com/cf/ad/create/${job.remote_plan_id}?from=manage`;
+    }
     const window = await chrome.windows.getLastFocused({windowTypes: ['normal']}).catch(() => null);
-    tab = await chrome.tabs.create({url: adUrl, active: true, ...(window?.id >= 0 ? {windowId: window.id} : {})});
+    tab = await chrome.tabs.create({url: targetUrl, active: true, ...(window?.id >= 0 ? {windowId: window.id} : {})});
     const dispatch = {pushed: Boolean(pushed), tabOpenedAt: Date.now(),
       reusedWindow: window?.id >= 0 && tab.windowId === window.id};
     let ready = false;
@@ -99,13 +107,20 @@ async function runAdPlan(pushed) {
         result = await chrome.tabs.sendMessage(tab.id, job);
       } catch {
         result = {
-          state: 'uncertain',
-          reason: '乘风推广页面在执行期间断开连接或发生跳转，未能确认最终结果，请在千帆推广管理核实后再决定是否重跑。',
+          state: job.kind === 'ad_sync_plans' ? 'failed' : 'uncertain',
+          reason: job.kind === 'ad_sync_plans'
+            ? '乘风计划列表页面在同步期间断开连接，请检查登录状态后重试。'
+            : '乘风推广页面在执行期间断开连接或发生跳转，未能确认最终结果，请在千帆推广管理核实后再决定是否重跑。',
         };
       }
     }
-    const payload = {...(result || {state: 'uncertain', reason: '乘风推广页面未返回执行结果，请在千帆推广管理核实。'}), dispatch};
-    closeTab = Boolean(job.submit) && payload.state === 'published';
+    const fallback = job.kind === 'ad_sync_plans'
+      ? {state: 'failed', reason: '乘风计划列表页未返回同步结果。'}
+      : {state: 'uncertain', reason: '乘风推广页面未返回执行结果，请在千帆推广管理核实。'};
+    const payload = {...(result || fallback), dispatch};
+    closeTab = job.kind === 'ad_sync_plans'
+      ? payload.state === 'synced'
+      : Boolean(job.submit) && payload.state === 'published';
     await native('ad_result', {id: job.id, result: payload});
   } catch (error) {
     if (job?.id) {
@@ -124,7 +139,7 @@ function connect() {
   const port = chrome.runtime.connectNative(host);
   connection = port;
   port.onMessage.addListener(job => {
-    if (job?.kind === 'ad_plan' && job?.id) {
+    if (AD_JOB_KINDS.has(job?.kind) && job?.id) {
       void runAdPlan(true);
     } else if (job?.id) {
       void collect(true);

@@ -10,7 +10,13 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 from xhs_assistant import qianfan_edge as edge
 from xhs_assistant.library import Library
 from xhs_assistant.qianfan import BEIJING
-from xhs_assistant.qianfan_ads import PLUS_STRATEGY_SINGLE, PLUS_STRATEGY_SPLIT, QianfanAds
+from xhs_assistant.qianfan_ads import (
+    BATCH_ACTION_APPEND,
+    BATCH_ACTION_CREATE,
+    PLUS_STRATEGY_SINGLE,
+    PLUS_STRATEGY_SPLIT,
+    QianfanAds,
+)
 from xhs_assistant.qianfan_ads_ui import QianfanAdsWidget
 from xhs_assistant.qianfan_ui import QianfanWidget
 from xhs_assistant.storage import Runtime
@@ -308,6 +314,248 @@ def test_qianfan_ads_ui_package_checklist_and_offline_batch_execution(tmp_path, 
         ads.reset_for_library()
         assert ads._selected_pairs == set()
         assert ads.plan_table.rowCount() == 0
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()
+
+
+def test_qianfan_ads_ui_sync_and_append_notes_workflow(tmp_path, monkeypatch):
+    if 'QT_QPA_PLATFORM' not in os.environ:
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        p1 = _seed(lib)
+        settings = {
+            'extension': 'a' * 32,
+            'binding': '1' * 32,
+            'edge': 'offline-edge.exe',
+            'profile': 'Default',
+            'store': 'Sylux.寻光的店',
+        }
+        lib.db.set('qianfan_edge', json.dumps(settings))
+
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+
+        # Save a 托管plus package with pin_comment_component=True
+        ads.new_package()
+        ads.pkg_name.setText('日常托管plus包')
+        ads.pkg_mode.setCurrentText('托管plus')
+        ads.pkg_bid.setText('4.5')
+        ads.pkg_pin_comment.setChecked(True)
+        ads.save_current_package()
+
+        # Switch to 已有计划加笔记 mode
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_APPEND))
+        assert not ads.append_bar_box.isHidden()
+        assert ads.plus_split_box.isHidden()
+        assert '置顶评论区：开启' in ads.package_summary.text()
+
+        # 1) Sync active plans via Edge mailbox
+        ads.start_sync_remote_plans()
+        assert ads.running
+        sync_job = ads._active_sync_job
+        assert sync_job['kind'] == 'ad_sync_plans'
+        edge.write_json(
+            edge.ad_result_path(mailbox, sync_job['id']),
+            {
+                'state': 'synced',
+                'reason': '已同步 2 条托管plus计划。',
+                'plans': [
+                    {
+                        'remote_plan_id': '238764762',
+                        'plan_name': '通投-托管plus__20261126_01',
+                        'product_id': p1,
+                        'delivery_mode': '托管plus',
+                        'status': '有效',
+                        'note_ids': ['6b06974c000000002a00e001'],
+                        'note_count': 1,
+                        'edit_url': 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764762?from=manage',
+                        'created_at': '2026-11-26 21:51:10',
+                    },
+                    {
+                        'remote_plan_id': '238764700',
+                        'plan_name': '通投-托管plus__20261125_01',
+                        'product_id': p1,
+                        'delivery_mode': '托管plus',
+                        'status': '已暂停',
+                        'note_ids': ['6b06974c000000002a00e002'],
+                        'note_count': 1,
+                        'edit_url': 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764700?from=manage',
+                        'created_at': '2026-11-25 10:00:00',
+                    },
+                ],
+            },
+        )
+        ads.poll()
+        assert not ads.running
+        assert '已同步 2 条托管plus计划' in ads.sync_info_label.text()
+
+        # 2) Select 3 notes (e001 is already in plan 238764762) and generate append checklist
+        ads._selected_pairs = {
+            (p1, '6b06974c000000002a00e001'),
+            (p1, '6b06974c000000002a00e002'),
+            (p1, '6b06974c000000002a00e003'),
+        }
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 1
+        assert ads._preview_plans[0]['remote_plan_id'] == '238764762'
+        assert set(ads._preview_plans[0]['items'][0]['note_ids']) == {
+            '6b06974c000000002a00e002',
+            '6b06974c000000002a00e003',
+        }
+
+        # Switch candidate dropdown to plan 238764700 -> e002 deduped, e001 & e003 remain
+        combo = ads.plan_table.cellWidget(0, 2)
+        assert combo is not None
+        combo.setCurrentIndex(combo.findData('238764700'))
+        assert ads._preview_plans[0]['remote_plan_id'] == '238764700'
+        assert set(ads._preview_plans[0]['items'][0]['note_ids']) == {
+            '6b06974c000000002a00e001',
+            '6b06974c000000002a00e003',
+        }
+
+        # Switch back to active plan 238764762 and run dry-run (submit=False)
+        combo.setCurrentIndex(combo.findData('238764762'))
+        ads.start_execution(submit=False)
+        assert ads.running
+        dry_job = ads._active_job
+        assert dry_job['kind'] == 'ad_append_notes'
+        assert dry_job['remote_plan_id'] == '238764762'
+        assert dry_job['pin_comment_component'] is True
+        assert dry_job['submit'] is False
+        edge.write_json(edge.ad_result_path(mailbox, dry_job['id']), {'state': 'filled', 'reason': '已预填'})
+        ads.poll()
+        assert not ads.running
+        assert ads.plan_table.item(0, 6).text() == '已预填（未发布）'
+
+        # 3) Run auto-save (submit=True) -> failure -> retry from History tab -> published
+        ads.start_execution(submit=True)
+        fail_job = ads._active_job
+        assert fail_job['kind'] == 'ad_append_notes'
+        assert fail_job['submit'] is True
+        edge.write_json(edge.ad_result_path(mailbox, fail_job['id']), {'state': 'failed', 'reason': '网络抖动'})
+        ads.poll()
+        assert not ads.running
+        assert ads.plan_table.item(0, 6).text() == '失败'
+
+        ads._refresh_history()
+        assert ads.batch_table.item(0, 2).text() == '追加-自动保存'
+        ads.batch_table.selectRow(0)
+        ads.retry_failed_in_selected_batch()
+        assert ads.running
+        retry_job = ads._active_job
+        assert retry_job['kind'] == 'ad_append_notes'
+        assert retry_job['remote_plan_id'] == '238764762'
+        edge.write_json(edge.ad_result_path(mailbox, retry_job['id']), {'state': 'published', 'reason': '已追加保存'})
+        ads.poll()
+        assert not ads.running
+        promoted = QianfanAds(lib).promoted_note_counts()
+        assert (p1, '6b06974c000000002a00e002') in promoted
+        assert (p1, '6b06974c000000002a00e003') in promoted
+        assert (p1, '6b06974c000000002a00e002') not in ads._selected_pairs
+        assert (p1, '6b06974c000000002a00e003') not in ads._selected_pairs
+        # Remote plan cache updated with appended notes
+        refreshed = next(r for r in QianfanAds(lib).list_remote_plans() if r['remote_plan_id'] == '238764762')
+        assert refreshed['note_count'] == 3
+
+        # 4) Sync job can be cancelled via stop_btn without deadlock
+        ads.start_sync_remote_plans()
+        assert ads.running
+        assert ads.stop_btn.isEnabled()
+        assert ads.stop_btn.text() == '取消同步'
+        ads.stop_running()
+        assert not ads.running
+        assert not (mailbox / edge.AD_JOB_FILE).exists()
+        assert ads.stop_btn.text() == '停止后续'
+        assert '已取消同步' in ads.run_status.text()
+
+        # 5) Missing note reported in evidence must stay selected, unpromoted, and absent from remote cache
+        n_ok = '6b06974c000000002a00e004'
+        n_miss = '6b06974c000000002a00e999'
+        lib.db.submit(lambda c: (
+            c.execute("INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at) VALUES (?,?,?,?,?)",
+                      (n_miss, '', '测试号', '未命中笔记', '2026-11-26 10:00:00')),
+            c.execute("INSERT INTO qianfan_products(note_id,product_id) VALUES (?,?)", (n_miss, p1)),
+        )).result()
+        ads._selected_pairs = {(p1, n_ok), (p1, n_miss)}
+        ads.generate_checklist()
+        ads.start_execution(submit=True)
+        partial_job = ads._active_job
+        edge.write_json(
+            edge.ad_result_path(mailbox, partial_job['id']),
+            {
+                'state': 'published',
+                'reason': '已追加保存（有 1 篇笔记未在千帆批量搜索中命中）',
+                'evidence': {
+                    'notes': [{
+                        'product_id': p1,
+                        'requested': 2,
+                        'matched': [n_ok],
+                        'missing': [n_miss],
+                        'matched_count': 1,
+                        'missing_count': 1,
+                    }],
+                },
+            },
+        )
+        ads.poll()
+        assert not ads.running
+        promoted_after = QianfanAds(lib).promoted_note_counts()
+        assert (p1, n_ok) in promoted_after
+        assert (p1, n_miss) not in promoted_after
+        assert (p1, n_ok) not in ads._selected_pairs
+        assert (p1, n_miss) in ads._selected_pairs
+        cached_after = next(r for r in QianfanAds(lib).list_remote_plans() if r['remote_plan_id'] == '238764762')
+        assert n_ok in cached_after['note_ids']
+        assert n_miss not in cached_after['note_ids']
+
+        # 6) Multi-candidate dropdown locked while running, plus package save keeps append checklist
+        ads._selected_pairs = {(p1, '6b06974c000000002a00e001')}
+        # Both 238764762 (has e001) and 238764700 (has e002) exist -> default 238764762 has 0 fresh notes
+        ads.generate_checklist()
+        assert '切换到其他候选计划' in ads.run_status.text()
+        ads.save_current_package()
+        assert ads.plan_table.rowCount() == 1
+        combo2 = ads.plan_table.cellWidget(0, 2)
+        assert combo2 is not None
+        combo2.setCurrentIndex(combo2.findData('238764700'))
+        ads.start_execution(submit=False)
+        assert ads.running
+        assert not combo2.isEnabled()
+        lock_job = ads._active_job
+        edge.write_json(edge.ad_result_path(mailbox, lock_job['id']), {'state': 'filled', 'reason': '已预填'})
+        ads.poll()
+        assert not ads.running
+        assert combo2.isEnabled()
+
+        # 7) Empty sync updates label to 上次同步无托管plus计划
+        ads.start_sync_remote_plans()
+        empty_sync_job = ads._active_sync_job
+        edge.write_json(
+            edge.ad_result_path(mailbox, empty_sync_job['id']),
+            {'state': 'synced', 'reason': '已同步 0 条托管plus计划。', 'plans': []},
+        )
+        ads.poll()
+        assert '上次同步无托管plus计划' in ads.sync_info_label.text()
+
+        # 8) reset_for_library from append mode resets run_action_mode back to create
+        ads.reset_for_library()
+        assert ads._run_action_mode() == BATCH_ACTION_CREATE
+        assert ads.append_bar_box.isHidden()
 
         ads.shutdown()
         host.close()

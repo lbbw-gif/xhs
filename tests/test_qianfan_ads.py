@@ -8,9 +8,12 @@ from xhs_assistant import qianfan_edge as edge
 from xhs_assistant.library import Library
 from xhs_assistant.qianfan import BEIJING
 from xhs_assistant.qianfan_ads import (
+    BATCH_ACTION_APPEND,
+    BATCH_ACTION_CREATE,
     PLUS_STRATEGY_SINGLE,
     PLUS_STRATEGY_SPLIT,
     QianfanAds,
+    build_append_preview,
     build_plan_preview,
     build_plus_plan_preview,
     default_standard_config,
@@ -393,4 +396,371 @@ def test_review_fixes_name_truncation_pair_promotion_volume_bid_recovery_and_bri
     assert edge.request(mailbox, extension, binding, {'method': 'ad_next'}) == {}
     assert edge.request(mailbox, extension, binding, {'method': 'ad_result', 'id': job['id'], 'result': 'bad'}) == {}
     assert edge.request(mailbox, extension, binding, {'method': 'ad_result', 'id': job['id'], 'result': {'state': 'published'}}) == {'accepted': True}
+    edge.release_ad_plan(job)
+
+
+def test_remote_plan_sync_append_preview_batch_and_bridge(tmp_path, monkeypatch):
+    rt = Runtime(tmp_path / 'data')
+    try:
+        lib = Library(rt)
+        svc = QianfanAds(lib)
+        p1, p2 = _seed_ledger(lib)
+        cfg = default_standard_config()
+        pkg_id = svc.save_package('托管plus默认包', {**cfg, 'pin_comment_component': True})
+
+        # Seed 1 locally published create plan for p1 (with note e001)
+        b_create, p_create = svc.create_batch(
+            pkg_id, '托管plus默认包', {**cfg, 'pin_comment_component': True},
+            [{'plan_name': '通投-托管plus__20261126_01', 'bid': '4.5',
+              'items': [{'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_ids': ['6b06974c000000002a00e001']}]}],
+        )
+        svc.record_plan_result(p_create[0], 'published', message='ok')
+        assert svc.published_plus_plan_counts() == {p1: 1}
+
+        # Sync remote plans: 1 active plan (missing product_id -> enriched from local plan_name) + 1 paused plan for p1
+        saved = svc.save_remote_plans([
+            {
+                'remote_plan_id': '238764762',
+                'plan_name': '通投-托管plus__20261126_01',
+                'product_id': '',
+                'delivery_mode': '托管plus',
+                'status': '有效',
+                'note_ids': ['6b06974c000000002a00e001'],
+                'note_count': 1,
+                'created_at': '2026-11-26 21:51:10',
+            },
+            {
+                'remote_plan_id': '238764700',
+                'plan_name': '通投-托管plus__20261125_01',
+                'product_id': p1,
+                'delivery_mode': '托管plus',
+                'status': '已暂停',
+                'note_ids': [],
+                'note_count': 0,
+                'created_at': '2026-11-25 10:00:00',
+            },
+        ])
+        assert saved == 2
+        synced = svc.list_remote_plans()
+        assert len(synced) == 2
+        assert synced[0]['remote_plan_id'] == '238764762'
+        assert synced[0]['product_id'] == p1
+        assert synced[0]['product_name'] == '冰川魅蓝水晶耳钉'
+        assert svc.remote_plans_synced_at() != ''
+
+        # build_append_preview: p1 matches 2 plans (active ranked first, e001 deduped); p2 missing
+        entries = [
+            {'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_id': '6b06974c000000002a00e001'},
+            {'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_id': '6b06974c000000002a00e002'},
+            {'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_id': '6b06974c000000002a00e003'},
+            {'product_id': p2, 'product_name': '简约藤蔓缠绕耳环', 'note_id': '6b05279f0000000023010c01'},
+        ]
+        preview = build_append_preview(entries, synced)
+        assert len(preview['plans']) == 2
+        t1, t2 = preview['plans']
+        assert t1['match_status'] == 'multiple'
+        assert t1['remote_plan_id'] == '238764762'
+        assert t1['items'][0]['note_ids'] == ['6b06974c000000002a00e002', '6b06974c000000002a00e003']
+        assert t1['skipped_existing_count'] == 1
+        assert t2['match_status'] == 'missing'
+        assert any('自动去重' in w for w in preview['warnings'])
+        assert any('未找到已同步' in w for w in preview['warnings'])
+
+        # Create & publish append batch: marks notes promoted, does NOT increment published_plus_plan_counts
+        b_app, p_app = svc.create_append_batch(
+            pkg_id, '托管plus默认包', {**cfg, 'pin_comment_component': True}, [t1],
+        )
+        svc.record_plan_result(p_app[0], 'published', message='已追加')
+        svc.mark_remote_plan_notes_appended('238764762', ['6b06974c000000002a00e002', '6b06974c000000002a00e003'])
+
+        assert svc.published_plus_plan_counts() == {p1: 1}
+        promoted = svc.promoted_note_counts()
+        assert promoted[(p1, '6b06974c000000002a00e002')] == 1
+        assert promoted[(p1, '6b06974c000000002a00e003')] == 1
+        updated_remote = next(r for r in svc.list_remote_plans() if r['remote_plan_id'] == '238764762')
+        assert updated_remote['note_count'] == 3
+        assert set(updated_remote['note_ids']) == {
+            '6b06974c000000002a00e001',
+            '6b06974c000000002a00e002',
+            '6b06974c000000002a00e003',
+        }
+        batches = svc.list_batches()
+        assert batches[0]['id'] == b_app and batches[0]['action_type'] == BATCH_ACTION_APPEND
+        assert batches[1]['id'] == b_create and batches[1]['action_type'] == BATCH_ACTION_CREATE
+    finally:
+        rt.close()
+
+    # Bridge sync & append jobs + offline guard
+    mailbox = tmp_path / 'mailbox_sync'
+    mailbox.mkdir()
+    extension = 'a' * 32
+    binding = '1' * 32
+    settings = dict(extension=extension, binding=binding, edge='edge.exe', profile='Default', store='Sylux.寻光的店')
+    monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+    monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+    monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+
+    sync_job = edge.enqueue_ad_sync(settings)
+    fetched_sync = edge.request(mailbox, extension, binding, {'method': 'ad_next'})
+    assert fetched_sync['kind'] == 'ad_sync_plans'
+    edge.release_ad_plan(sync_job)
+
+    append_job = edge.enqueue_ad_append(
+        {
+            'plan_id': 'local-plan-1',
+            'remote_plan_id': '238764762',
+            'plan_name': '通投-托管plus__20261126_01',
+            'items': [{'product_id': p1, 'note_ids': ['6b06974c000000002a00e002']}],
+            'pin_comment_component': True,
+            'submit': True,
+        },
+        settings,
+    )
+    fetched_append = edge.request(mailbox, extension, binding, {'method': 'ad_next'})
+    assert fetched_append['kind'] == 'ad_append_notes'
+    assert fetched_append['remote_plan_id'] == '238764762'
+    assert fetched_append['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764762?from=manage'
+    assert fetched_append['pin_comment_component'] is True
+    edge.release_ad_plan(append_job)
+
+    monkeypatch.setenv('XHS_OFFLINE_SERVICES', '1')
+    with pytest.raises(ValueError, match='离线模式'):
+        edge.enqueue_ad_sync(settings)
+
+
+def test_schema_v26_to_v27_migration_adds_remote_plans_and_append_columns(tmp_path):
+    from xhs_assistant.schema import VERSION, migrate
+
+    db_path = tmp_path / 'legacy.sqlite3'
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute('CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute('''CREATE TABLE qianfan_ad_batches (
+            id TEXT PRIMARY KEY,
+            package_id TEXT,
+            package_name TEXT NOT NULL,
+            package_snapshot TEXT NOT NULL,
+            execution_mode TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL)''')
+        conn.execute('''CREATE TABLE qianfan_ad_plans (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            plan_name TEXT NOT NULL,
+            bid TEXT NOT NULL,
+            items_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            message TEXT NOT NULL DEFAULT '',
+            evidence TEXT NOT NULL DEFAULT '{}',
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL)''')
+        conn.execute('PRAGMA user_version=26')
+        conn.commit()
+
+        migrate(conn, db_path, 26)
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == VERSION
+        batch_cols = {row[1] for row in conn.execute('PRAGMA table_info(qianfan_ad_batches)')}
+        plan_cols = {row[1] for row in conn.execute('PRAGMA table_info(qianfan_ad_plans)')}
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert 'action_type' in batch_cols
+        assert 'remote_plan_id' in plan_cols
+        assert 'qianfan_ad_remote_plans' in tables
+    finally:
+        conn.close()
+
+
+def test_append_filters_non_appendable_plans_preserves_detail_fallback_and_excludes_missing_notes(tmp_path):
+    rt = Runtime(tmp_path / 'data')
+    try:
+        lib = Library(rt)
+        svc = QianfanAds(lib)
+        p1, _ = _seed_ledger(lib)
+        cfg = default_standard_config()
+        pkg_id = svc.save_package('托管plus默认包', cfg)
+
+        # 1) Non-appendable remote plans (已删除 / 已结束) must be excluded by build_append_preview
+        svc.save_remote_plans([
+            {
+                'remote_plan_id': '300001',
+                'plan_name': '已删除旧计划',
+                'product_id': p1,
+                'delivery_mode': '托管plus',
+                'status': '已删除',
+                'note_ids': ['6b06974c000000002a00e001'],
+                'note_count': 1,
+                'detail_ok': True,
+            },
+            {
+                'remote_plan_id': '300002',
+                'plan_name': '已结束旧计划',
+                'product_id': p1,
+                'delivery_mode': '托管plus',
+                'status': '已结束',
+                'note_ids': [],
+                'note_count': 0,
+                'detail_ok': True,
+            },
+            {
+                'remote_plan_id': '300003',
+                'plan_name': '在投有效计划',
+                'product_id': p1,
+                'delivery_mode': '托管plus',
+                'status': '有效',
+                'note_ids': ['6b06974c000000002a00e001'],
+                'note_count': 1,
+                'detail_ok': True,
+            },
+        ])
+        entries = [
+            {'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_id': '6b06974c000000002a00e002'},
+        ]
+        preview = build_append_preview(entries, svc.list_remote_plans())
+        assert len(preview['plans']) == 1
+        assert preview['plans'][0]['remote_plan_id'] == '300003'
+        assert preview['plans'][0]['match_status'] == 'matched'
+        assert [c['remote_plan_id'] for c in preview['plans'][0]['candidate_plans']] == ['300003']
+
+        # 2) Partial detail_ok=False sync preserves previously cached product_id / note_ids / note_count
+        svc.save_remote_plans([
+            {
+                'remote_plan_id': '300003',
+                'plan_name': '在投有效计划',
+                'product_id': '',
+                'delivery_mode': '托管plus',
+                'status': '有效',
+                'note_ids': [],
+                'note_count': 0,
+                'detail_ok': False,
+            },
+        ])
+        cached = next(r for r in svc.list_remote_plans() if r['remote_plan_id'] == '300003')
+        assert cached['product_id'] == p1
+        assert cached['note_ids'] == ['6b06974c000000002a00e001']
+        assert cached['note_count'] == 1
+
+        # 3) record_plan_result deletes missing notes from qianfan_ad_plan_notes when published
+        n_ok = '6b06974c000000002a00e002'
+        n_miss = '6b06974c000000002a00e003'
+        _, p_ids = svc.create_append_batch(
+            pkg_id, '托管plus默认包', cfg,
+            [{
+                'remote_plan_id': '300003',
+                'plan_name': '在投有效计划',
+                'items': [{'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_ids': [n_ok, n_miss]}],
+            }],
+        )
+        svc.record_plan_result(
+            p_ids[0],
+            'published',
+            message='已保存（有 1 篇未命中）',
+            evidence={
+                'notes': [{
+                    'product_id': p1,
+                    'requested': 2,
+                    'matched': [n_ok],
+                    'missing': [n_miss],
+                    'matched_count': 1,
+                    'missing_count': 1,
+                }],
+            },
+        )
+        promoted = svc.promoted_note_counts()
+        assert promoted.get((p1, n_ok)) == 1
+        assert (p1, n_miss) not in promoted
+    finally:
+        rt.close()
+
+
+def test_empty_sync_timestamp_numeric_id_ranking_preview_cap_and_url_validation(tmp_path, monkeypatch):
+    rt = Runtime(tmp_path / 'data')
+    try:
+        lib = Library(rt)
+        svc = QianfanAds(lib)
+        p1, _ = _seed_ledger(lib)
+        cfg = default_standard_config()
+        pkg_id = svc.save_package('托管plus默认包', cfg)
+
+        # 1) Empty sync still persists remote_plans_synced_at()
+        assert svc.save_remote_plans([]) == 0
+        assert svc.remote_plans_synced_at() != ''
+
+        # 2) Numeric remote_plan_id ranking ('100000000' > '99999999' when created_at ties)
+        svc.save_remote_plans([
+            {
+                'remote_plan_id': '99999999',
+                'plan_name': '旧编号计划',
+                'product_id': p1,
+                'delivery_mode': '托管plus',
+                'status': '有效',
+                'created_at': '2026-11-26 20:00:00',
+            },
+            {
+                'remote_plan_id': '100000000',
+                'plan_name': '新编号计划',
+                'product_id': p1,
+                'delivery_mode': '托管plus',
+                'status': '有效',
+                'created_at': '2026-11-26 20:00:00',
+            },
+        ])
+        synced = svc.list_remote_plans()
+        assert [r['remote_plan_id'] for r in synced] == ['100000000', '99999999']
+
+        # 3) build_append_preview caps >100 fresh notes to MAX_NOTES_BATCH with warning
+        many_entries = [
+            {'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_id': f'6b06974c000000002a00{i:04x}'}
+            for i in range(105)
+        ]
+        preview = build_append_preview(many_entries, synced)
+        assert preview['plans'][0]['remote_plan_id'] == '100000000'
+        assert preview['plans'][0]['note_count'] == 100
+        assert any('已自动截断为前 100 篇' in w for w in preview['warnings'])
+
+        # 4) create_append_batch & edge.enqueue_ad_append reject non-numeric remote_plan_id and sanitize untrusted edit_url
+        with pytest.raises(ValueError, match='目标线上计划 ID 无效'):
+            svc.create_append_batch(
+                pkg_id, '托管plus默认包', cfg,
+                [{
+                    'remote_plan_id': 'bad-id/../../evil',
+                    'plan_name': '坏ID',
+                    'items': [{'product_id': p1, 'note_ids': ['6b06974c000000002a00e001']}],
+                }],
+            )
+        _, p_ids = svc.create_append_batch(
+            pkg_id, '托管plus默认包', cfg,
+            [{
+                'remote_plan_id': '100000000',
+                'plan_name': '新编号计划',
+                'edit_url': 'https://evil.example.com/steal',
+                'items': [{'product_id': p1, 'note_ids': ['6b06974c000000002a00e001']}],
+            }],
+        )
+        saved_plan = svc.get_plan(p_ids[0])
+        assert saved_plan['evidence']['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/create/100000000?from=manage'
+    finally:
+        rt.close()
+
+    mailbox = tmp_path / 'mailbox_validate'
+    mailbox.mkdir()
+    settings = dict(extension='a' * 32, binding='1' * 32, edge='edge.exe', profile='Default', store='Sylux.寻光的店')
+    monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+    monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+    monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+    with pytest.raises(ValueError, match='目标线上计划 ID 无效'):
+        edge.enqueue_ad_append(
+            {'plan_id': 'p1', 'remote_plan_id': 'abc', 'items': [{'product_id': p1, 'note_ids': ['6b06974c000000002a00e001']}]},
+            settings,
+        )
+    job = edge.enqueue_ad_append(
+        {
+            'plan_id': 'p1',
+            'remote_plan_id': '100000000',
+            'edit_url': 'https://evil.example.com/phish',
+            'items': [{'product_id': p1, 'note_ids': ['6b06974c000000002a00e001']}],
+        },
+        settings,
+    )
+    assert job['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/create/100000000?from=manage'
     edge.release_ad_plan(job)
