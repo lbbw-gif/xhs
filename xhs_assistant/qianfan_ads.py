@@ -55,6 +55,15 @@ PLUS_MAX_PLANS_PER_PRODUCT = 5
 PLUS_STRATEGY_SPLIT = 'split_multi_plan'
 PLUS_STRATEGY_SINGLE = 'single_plan_all'
 PLUS_STRATEGIES = (PLUS_STRATEGY_SPLIT, PLUS_STRATEGY_SINGLE)
+MANAGED_MAX_PRODUCTS = MAX_PRODUCTS_BY_MODE['托管']
+MANAGED_STRATEGY_MULTI = 'managed_multi_product'
+MANAGED_STRATEGY_SINGLE_ALL = 'managed_single_all'
+MANAGED_STRATEGY_SINGLE_SPLIT = 'managed_single_split'
+MANAGED_STRATEGIES = (
+    MANAGED_STRATEGY_MULTI,
+    MANAGED_STRATEGY_SINGLE_ALL,
+    MANAGED_STRATEGY_SINGLE_SPLIT,
+)
 LOW_BID_THRESHOLD = Decimal('2.0')
 FIXED_DELIVERY_TIME_MODE = '从今天起长期投放'
 
@@ -110,6 +119,8 @@ def install_append_support(c):
         plan_name TEXT NOT NULL,
         product_id TEXT NOT NULL DEFAULT '',
         product_name TEXT NOT NULL DEFAULT '',
+        product_ids_json TEXT NOT NULL DEFAULT '[]',
+        product_notes_json TEXT NOT NULL DEFAULT '{}',
         delivery_mode TEXT NOT NULL DEFAULT '托管plus',
         status TEXT NOT NULL DEFAULT '',
         note_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -119,6 +130,37 @@ def install_append_support(c):
         raw_json TEXT NOT NULL DEFAULT '{}',
         synced_at TEXT NOT NULL)''')
     c.execute('CREATE INDEX IF NOT EXISTS qianfan_ad_remote_plans_product ON qianfan_ad_remote_plans(product_id)')
+    remote_cols = {row[1] for row in c.execute('PRAGMA table_info(qianfan_ad_remote_plans)')}
+    if remote_cols and 'product_ids_json' not in remote_cols:
+        c.execute("ALTER TABLE qianfan_ad_remote_plans ADD COLUMN product_ids_json TEXT NOT NULL DEFAULT '[]'")
+        for rid, pid in c.execute(
+            "SELECT remote_plan_id, product_id FROM qianfan_ad_remote_plans WHERE product_id != ''"
+        ).fetchall():
+            clean_pid = str(pid or '').strip()
+            if NOTE_ID.fullmatch(clean_pid):
+                c.execute(
+                    'UPDATE qianfan_ad_remote_plans SET product_ids_json=? WHERE remote_plan_id=?',
+                    (encode([clean_pid]), rid),
+                )
+    if remote_cols and 'product_notes_json' not in remote_cols:
+        c.execute("ALTER TABLE qianfan_ad_remote_plans ADD COLUMN product_notes_json TEXT NOT NULL DEFAULT '{}'")
+        for rid, pid, note_ids_json in c.execute(
+            "SELECT remote_plan_id, product_id, note_ids_json FROM qianfan_ad_remote_plans WHERE product_id != ''"
+        ).fetchall():
+            clean_pid = str(pid or '').strip()
+            if NOTE_ID.fullmatch(clean_pid):
+                try:
+                    nids = [
+                        clean_n
+                        for n in json.loads(note_ids_json or '[]')
+                        if NOTE_ID.fullmatch(clean_n := str(n).strip())
+                    ]
+                except ValueError:
+                    nids = []
+                c.execute(
+                    'UPDATE qianfan_ad_remote_plans SET product_notes_json=? WHERE remote_plan_id=?',
+                    (encode({clean_pid: nids}), rid),
+                )
     batch_cols = {row[1] for row in c.execute('PRAGMA table_info(qianfan_ad_batches)')}
     if batch_cols and 'action_type' not in batch_cols:
         c.execute("ALTER TABLE qianfan_ad_batches ADD COLUMN action_type TEXT NOT NULL DEFAULT 'create'")
@@ -403,7 +445,7 @@ def format_plan_name(template, *, package_name, items, config, index, moment=Non
     replacements = {
         '{计划包}': package_name.strip(),
         '{商品名}': product_label,
-        '{商品ID}': first.get('product_id', ''),
+        '{商品ID}': f'{len(items)}品' if len(items) > 1 else first.get('product_id', ''),
         '{场景}': config.get('marketing_scene', ''),
         '{广告类型}': config.get('ad_type', ''),
         '{投放模式}': config.get('delivery_mode', ''),
@@ -674,6 +716,168 @@ def build_plus_plan_preview(
     }
 
 
+def normalize_remote_delivery_mode(value):
+    """Normalize Chengfeng delivery mode strings to '托管plus', '托管', or ''."""
+    compact_val = re.sub(r'\s+', '', str(value or '')).lower()
+    if compact_val == '托管plus':
+        return '托管plus'
+    if compact_val == '托管':
+        return '托管'
+    return ''
+
+
+def _group_entries_by_product(entries, *, promoted_notes=None, skip_promoted=False):
+    promoted = set(promoted_notes or ())
+    grouped = {}
+    product_names = {}
+    seen_pairs = set()
+    for entry in entries:
+        product_id = str(entry.get('product_id') or '').strip()
+        note_id = str(entry.get('note_id') or '').strip()
+        if not NOTE_ID.fullmatch(product_id) or not NOTE_ID.fullmatch(note_id):
+            continue
+        pair = (product_id, note_id)
+        if skip_promoted and (pair in promoted or note_id in promoted):
+            continue
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        name = str(entry.get('product_name') or '').strip()
+        if product_id not in product_names or (name and not product_names[product_id]):
+            product_names[product_id] = name
+        grouped.setdefault(product_id, []).append(note_id)
+    return grouped, product_names
+
+
+def build_managed_plan_preview(
+    package_name,
+    config,
+    entries,
+    *,
+    strategy=MANAGED_STRATEGY_MULTI,
+    notes_per_plan=3,
+    max_products_per_plan=MANAGED_MAX_PRODUCTS,
+    max_notes_per_product=0,
+    promoted_notes=None,
+    skip_promoted=False,
+    moment=None,
+):
+    """Build standard 「托管」 plans for multi-product packing, single-product all-in, or unlimited splits."""
+    validated = validate_package_config(config)
+    if validated['delivery_mode'] != '托管':
+        raise ValueError('仅「托管」计划包可使用普通托管拆分规则。')
+    if strategy not in MANAGED_STRATEGIES:
+        raise ValueError(f'不支持的托管搭建方式：{strategy}')
+
+    grouped, product_names = _group_entries_by_product(
+        entries,
+        promoted_notes=promoted_notes,
+        skip_promoted=skip_promoted,
+    )
+    warnings = []
+    buckets = []
+
+    if strategy == MANAGED_STRATEGY_SINGLE_ALL:
+        for product_id, note_ids in grouped.items():
+            product_name = product_names.get(product_id, '')
+            label = product_name or product_id[-6:]
+            chunks = [
+                note_ids[start:start + MAX_NOTES_BATCH]
+                for start in range(0, len(note_ids), MAX_NOTES_BATCH)
+            ]
+            if len(chunks) > 1:
+                warnings.append(
+                    f'商品「{label}」所选笔记超过单计划 {MAX_NOTES_BATCH} 篇上限，已自动拆分为 {len(chunks)} 条计划'
+                )
+            for chunk_notes in chunks:
+                buckets.append([{
+                    'product_id': product_id,
+                    'product_name': product_name,
+                    'note_ids': list(chunk_notes),
+                }])
+    elif strategy == MANAGED_STRATEGY_SINGLE_SPLIT:
+        chunk_size = _int_in_range(notes_per_plan, 1, MAX_NOTES_BATCH, '每条放几篇')
+        for product_id, note_ids in grouped.items():
+            product_name = product_names.get(product_id, '')
+            for start in range(0, len(note_ids), chunk_size):
+                buckets.append([{
+                    'product_id': product_id,
+                    'product_name': product_name,
+                    'note_ids': list(note_ids[start:start + chunk_size]),
+                }])
+    else:
+        prod_limit = _int_in_range(max_products_per_plan, 1, MANAGED_MAX_PRODUCTS, '每条最多商品数')
+        per_prod = (
+            MAX_NOTES_BATCH
+            if not max_notes_per_product
+            else _int_in_range(max_notes_per_product, 1, MAX_NOTES_BATCH, '每品最多几篇')
+        )
+        chunks = []
+        for product_id, note_ids in grouped.items():
+            product_name = product_names.get(product_id, '')
+            label = product_name or product_id[-6:]
+            prod_chunks = [
+                note_ids[start:start + per_prod]
+                for start in range(0, len(note_ids), per_prod)
+            ]
+            if len(prod_chunks) > 1:
+                warnings.append(
+                    f'商品「{label}」勾选 {len(note_ids)} 篇笔记（超过单品上限 {per_prod} 篇），已拆入 {len(prod_chunks)} 条计划'
+                )
+            for chunk_notes in prod_chunks:
+                chunks.append({
+                    'product_id': product_id,
+                    'product_name': product_name,
+                    'note_ids': list(chunk_notes),
+                })
+
+        for chunk in chunks:
+            placed = False
+            for bucket in buckets:
+                bucket_products = {item['product_id'] for item in bucket}
+                bucket_notes = sum(len(item['note_ids']) for item in bucket)
+                if (
+                    chunk['product_id'] not in bucket_products
+                    and len(bucket) < prod_limit
+                    and bucket_notes + len(chunk['note_ids']) <= MAX_NOTES_BATCH
+                ):
+                    bucket.append(chunk)
+                    placed = True
+                    break
+            if not placed:
+                buckets.append([chunk])
+
+        if len(buckets) > 1 and not warnings:
+            warnings.append(
+                f'所选商品或笔记超出单条托管计划上限（最多 {prod_limit} 品 / {MAX_NOTES_BATCH} 篇），已自动顺延拆分为 {len(buckets)} 条计划'
+            )
+
+    stamp = (moment or datetime.now(BEIJING)).astimezone(BEIJING)
+    plans = []
+    for position, items in enumerate(buckets, 1):
+        plan_name = format_plan_name(
+            validated['name_template'],
+            package_name=package_name,
+            items=items,
+            config=validated,
+            index=position,
+            moment=stamp,
+        )
+        plans.append({
+            'position': position,
+            'plan_name': plan_name,
+            'bid': validated['default_bid'] if has_bid_input(validated) else '',
+            'items': deepcopy(items),
+            'product_count': len(items),
+            'note_count': sum(len(item['note_ids']) for item in items),
+        })
+
+    return {
+        'plans': plans,
+        'warnings': warnings,
+    }
+
+
 def _remote_plan_status_rank(plan):
     status = str(plan.get('status') or '').strip()
     if status == '有效':
@@ -694,62 +898,98 @@ def _rank_candidate_plans(plans):
     return sorted(ordered, key=_remote_plan_status_rank)
 
 
+def _normalize_remote_plan_entry(raw_plan):
+    rid = str(raw_plan.get('remote_plan_id') or '').strip()
+    mode = normalize_remote_delivery_mode(raw_plan.get('delivery_mode') or '托管plus')
+    if not REMOTE_PLAN_ID.fullmatch(rid) or not mode:
+        return None
+    raw_pids = raw_plan.get('product_ids') or ()
+    product_ids = list(dict.fromkeys(
+        str(p).strip() for p in raw_pids if NOTE_ID.fullmatch(str(p).strip())
+    ))
+    primary_pid = str(raw_plan.get('product_id') or '').strip()
+    if NOTE_ID.fullmatch(primary_pid) and primary_pid not in product_ids:
+        product_ids.insert(0, primary_pid)
+
+    raw_pnotes = raw_plan.get('product_notes')
+    product_notes = {}
+    if isinstance(raw_pnotes, dict):
+        for raw_p, raw_nids in raw_pnotes.items():
+            p = str(raw_p).strip()
+            if not NOTE_ID.fullmatch(p):
+                continue
+            valid_nids = list(dict.fromkeys(
+                str(n).strip() for n in (raw_nids or ()) if NOTE_ID.fullmatch(str(n).strip())
+            ))
+            product_notes[p] = valid_nids
+            if p not in product_ids:
+                product_ids.append(p)
+
+    existing_ids = list(dict.fromkeys(
+        str(n).strip()
+        for n in (
+            *(raw_plan.get('note_ids') or ()),
+            *(nid for nids in product_notes.values() for nid in nids),
+        )
+        if NOTE_ID.fullmatch(str(n).strip())
+    ))
+    if len(product_ids) == 1 and product_ids[0] not in product_notes and existing_ids:
+        product_notes[product_ids[0]] = list(existing_ids)
+
+    note_count = max(len(existing_ids), int(raw_plan.get('note_count') or 0))
+    return {
+        'remote_plan_id': rid,
+        'plan_name': _clean_plan_text(raw_plan.get('plan_name') or ''),
+        'product_id': product_ids[0] if product_ids else '',
+        'product_ids': product_ids,
+        'product_count': len(product_ids),
+        'product_name': str(raw_plan.get('product_name') or '').strip(),
+        'product_notes': product_notes,
+        'delivery_mode': mode,
+        'status': str(raw_plan.get('status') or '').strip(),
+        'note_ids': existing_ids,
+        'note_count': note_count,
+        'edit_url': sanitize_ad_edit_url(raw_plan.get('edit_url'), rid),
+        'created_at': str(raw_plan.get('created_at') or '').strip(),
+    }
+
+
 def build_append_preview(
     entries,
     remote_plans,
     *,
+    delivery_mode='托管plus',
     promoted_notes=None,
     skip_promoted=False,
 ):
-    """Match selected product-bound notes to synced remote 托管plus plans for note appending."""
-    promoted = set(promoted_notes or ())
-    grouped = {}
-    product_names = {}
-    seen_pairs = set()
-    for entry in entries:
-        product_id = str(entry.get('product_id') or '').strip()
-        note_id = str(entry.get('note_id') or '').strip()
-        if not NOTE_ID.fullmatch(product_id) or not NOTE_ID.fullmatch(note_id):
-            continue
-        pair = (product_id, note_id)
-        if skip_promoted and (pair in promoted or note_id in promoted):
-            continue
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
-        name = str(entry.get('product_name') or '').strip()
-        if product_id not in product_names or (name and not product_names[product_id]):
-            product_names[product_id] = name
-        grouped.setdefault(product_id, []).append(note_id)
+    """Match selected product-bound notes to synced remote plans filtered by delivery_mode."""
+    target_mode = normalize_remote_delivery_mode(delivery_mode) or '托管plus'
+    grouped, product_names = _group_entries_by_product(
+        entries,
+        promoted_notes=promoted_notes,
+        skip_promoted=skip_promoted,
+    )
 
+    normalized_plans = []
     candidates_by_product = {}
     for raw_plan in remote_plans or ():
         if not is_remote_plan_appendable(raw_plan):
             continue
-        rid = str(raw_plan.get('remote_plan_id') or '').strip()
-        pid = str(raw_plan.get('product_id') or '').strip()
-        mode = str(raw_plan.get('delivery_mode') or '托管plus').strip()
-        if not REMOTE_PLAN_ID.fullmatch(rid) or not NOTE_ID.fullmatch(pid) or mode != '托管plus':
+        norm = _normalize_remote_plan_entry(raw_plan)
+        if not norm or norm['delivery_mode'] != target_mode or not norm['product_ids']:
             continue
-        existing_ids = list(dict.fromkeys(
-            str(n).strip() for n in (raw_plan.get('note_ids') or ()) if NOTE_ID.fullmatch(str(n).strip())
-        ))
-        note_count = max(len(existing_ids), int(raw_plan.get('note_count') or 0))
-        candidates_by_product.setdefault(pid, []).append({
-            'remote_plan_id': rid,
-            'plan_name': _clean_plan_text(raw_plan.get('plan_name') or ''),
-            'product_id': pid,
-            'product_name': str(raw_plan.get('product_name') or '').strip(),
-            'delivery_mode': mode,
-            'status': str(raw_plan.get('status') or '').strip(),
-            'note_ids': existing_ids,
-            'note_count': note_count,
-            'edit_url': sanitize_ad_edit_url(raw_plan.get('edit_url'), rid),
-            'created_at': str(raw_plan.get('created_at') or '').strip(),
-        })
+        normalized_plans.append(norm)
+        for pid in norm['product_ids']:
+            candidates_by_product.setdefault(pid, []).append(norm)
 
     for pid, plan_list in candidates_by_product.items():
         candidates_by_product[pid] = _rank_candidate_plans(plan_list)
+
+    expandable_plans = (
+        _rank_candidate_plans([p for p in normalized_plans if p['product_count'] < MANAGED_MAX_PRODUCTS])
+        if target_mode == '托管'
+        else []
+    )
 
     tasks = []
     warnings = []
@@ -759,16 +999,56 @@ def build_append_preview(
         label = product_name or product_id[-6:]
         candidates = candidates_by_product.get(product_id, [])
         if not candidates:
+            if target_mode == '托管' and expandable_plans:
+                capped_notes = note_ids[:MAX_NOTES_BATCH]
+                position += 1
+                tasks.append({
+                    'position': position,
+                    'match_status': 'manual_select',
+                    'delivery_mode': '托管',
+                    'remote_plan_id': '',
+                    'plan_name': '',
+                    'remote_status': '',
+                    'edit_url': '',
+                    'existing_product_count': 0,
+                    'existing_product_ids': [],
+                    'existing_note_count': 0,
+                    'existing_note_ids': [],
+                    'is_new_product': True,
+                    'candidate_plans': deepcopy(expandable_plans),
+                    'requested_note_ids': list(note_ids),
+                    'skipped_existing_count': 0,
+                    'items': [{
+                        'product_id': product_id,
+                        'product_name': product_name,
+                        'note_ids': list(capped_notes),
+                    }],
+                    'product_count': 1,
+                    'note_count': len(capped_notes),
+                })
+                warnings.append(
+                    f'商品「{label}」未命中已有托管计划，可在下拉框手动选择未满 {MANAGED_MAX_PRODUCTS} 品的托管计划加入'
+                )
+                if len(note_ids) > MAX_NOTES_BATCH:
+                    warnings.append(
+                        f'商品「{label}」本次待加笔记超过单次上限 {MAX_NOTES_BATCH} 篇，已自动截断为前 {MAX_NOTES_BATCH} 篇（剩余 {len(note_ids) - MAX_NOTES_BATCH} 篇保留勾选供下次追加）'
+                    )
+                continue
+
             position += 1
             tasks.append({
                 'position': position,
                 'match_status': 'missing',
+                'delivery_mode': target_mode,
                 'remote_plan_id': '',
                 'plan_name': '',
                 'remote_status': '',
                 'edit_url': '',
+                'existing_product_count': 0,
+                'existing_product_ids': [],
                 'existing_note_count': 0,
                 'existing_note_ids': [],
+                'is_new_product': False,
                 'candidate_plans': [],
                 'requested_note_ids': list(note_ids),
                 'skipped_existing_count': 0,
@@ -780,7 +1060,7 @@ def build_append_preview(
                 'product_count': 1,
                 'note_count': len(note_ids),
             })
-            warnings.append(f'商品「{label}」未找到已同步的线上托管plus计划，请先同步在投计划或切回新建')
+            warnings.append(f'商品「{label}」未找到已同步的线上{target_mode}计划，请先同步在投计划或切回新建')
             continue
 
         selected = candidates[0]
@@ -814,12 +1094,16 @@ def build_append_preview(
         tasks.append({
             'position': position,
             'match_status': 'multiple' if len(candidates) > 1 else 'matched',
+            'delivery_mode': target_mode,
             'remote_plan_id': selected['remote_plan_id'],
             'plan_name': selected['plan_name'],
             'remote_status': selected['status'],
             'edit_url': selected['edit_url'],
+            'existing_product_count': selected['product_count'],
+            'existing_product_ids': list(selected['product_ids']),
             'existing_note_count': selected['note_count'],
             'existing_note_ids': list(selected['note_ids']),
+            'is_new_product': False,
             'candidate_plans': deepcopy(candidates),
             'requested_note_ids': list(note_ids),
             'skipped_existing_count': skipped_existing,
@@ -836,6 +1120,113 @@ def build_append_preview(
         'plans': tasks,
         'warnings': warnings,
     }
+
+
+def merge_append_tasks(tasks, *, delivery_mode='托管plus', remote_plans_by_id=None):
+    """Group checked per-product append tasks by target remote_plan_id and enforce mode limits."""
+    mode = normalize_remote_delivery_mode(delivery_mode) or '托管plus'
+    remote_map = dict(remote_plans_by_id or {})
+    grouped = {}
+    order = []
+
+    for task in tasks or ():
+        rid = str(task.get('remote_plan_id') or '').strip()
+        if not REMOTE_PLAN_ID.fullmatch(rid):
+            raise ValueError('存在未选择有效目标线上计划的勾选任务。')
+        entry = grouped.get(rid)
+        if entry is None:
+            entry = {
+                'remote_plan_id': rid,
+                'plan_name': _clean_plan_text(task.get('plan_name') or '') or f'计划 {rid}',
+                'edit_url': sanitize_ad_edit_url(task.get('edit_url'), rid),
+                'items_by_pid': {},
+                'existing_product_ids': set(
+                    str(p).strip()
+                    for p in (task.get('existing_product_ids') or ())
+                    if NOTE_ID.fullmatch(str(p).strip())
+                ),
+                'row_indices': [],
+            }
+            grouped[rid] = entry
+            order.append(rid)
+
+        if task.get('row_index') is not None:
+            entry['row_indices'].append(task['row_index'])
+        for ridx in task.get('row_indices') or ():
+            if ridx is not None:
+                entry['row_indices'].append(ridx)
+        for pid in task.get('existing_product_ids') or ():
+            clean_pid = str(pid).strip()
+            if NOTE_ID.fullmatch(clean_pid):
+                entry['existing_product_ids'].add(clean_pid)
+
+        for item in task.get('items') or ():
+            pid = str(item.get('product_id') or '').strip()
+            if not NOTE_ID.fullmatch(pid):
+                raise ValueError('追加任务包含无效的商品 ID。')
+            nids = [str(n).strip() for n in (item.get('note_ids') or ()) if NOTE_ID.fullmatch(str(n).strip())]
+            if not nids:
+                continue
+            bucket = entry['items_by_pid'].get(pid)
+            if bucket is None:
+                entry['items_by_pid'][pid] = {
+                    'product_id': pid,
+                    'product_name': str(item.get('product_name') or '').strip(),
+                    'note_ids': list(dict.fromkeys(nids)),
+                }
+            else:
+                if not bucket['product_name'] and item.get('product_name'):
+                    bucket['product_name'] = str(item['product_name']).strip()
+                bucket['note_ids'] = list(dict.fromkeys([*bucket['note_ids'], *nids]))
+
+    merged_tasks = []
+    for rid in order:
+        entry = grouped[rid]
+        items = list(entry['items_by_pid'].values())
+        if not items:
+            continue
+        remote_rec = remote_map.get(rid) or {}
+        remote_pids = {
+            str(p).strip()
+            for p in (remote_rec.get('product_ids') or ())
+            if NOTE_ID.fullmatch(str(p).strip())
+        }
+        if not remote_pids and NOTE_ID.fullmatch(str(remote_rec.get('product_id') or '').strip()):
+            remote_pids.add(str(remote_rec['product_id']).strip())
+        existing_pids = remote_pids or entry['existing_product_ids']
+
+        new_pids = [it['product_id'] for it in items if it['product_id'] not in existing_pids]
+        if mode == '托管plus':
+            if len(items) != 1:
+                raise ValueError(f'托管plus计划「{entry["plan_name"]}」仅支持单商品追加。')
+            if existing_pids and new_pids:
+                raise ValueError(f'托管plus计划「{entry["plan_name"]}」不支持追加新商品。')
+        else:
+            total_after = len(existing_pids) + len(new_pids)
+            if total_after > MANAGED_MAX_PRODUCTS:
+                raise ValueError(
+                    f'线上托管计划「{entry["plan_name"]}」已有 {len(existing_pids)} 个商品，'
+                    f'加上本次新增的 {len(new_pids)} 个商品后将达 {total_after} 个，超出上限 {MANAGED_MAX_PRODUCTS} 个。'
+                )
+
+        total_notes = sum(len(it['note_ids']) for it in items)
+        if total_notes > MAX_NOTES_BATCH:
+            raise ValueError(
+                f'线上计划「{entry["plan_name"]}」本次合并后待追加笔记共 {total_notes} 篇，超出单次上限 {MAX_NOTES_BATCH} 篇。'
+            )
+
+        deduped_rows = list(dict.fromkeys(entry['row_indices']))
+        merged_tasks.append({
+            'row_index': deduped_rows[0] if deduped_rows else None,
+            'row_indices': deduped_rows,
+            'remote_plan_id': rid,
+            'plan_name': entry['plan_name'],
+            'edit_url': entry['edit_url'],
+            'items': items,
+            'note_count': total_notes,
+            'product_count': len(items),
+        })
+    return merged_tasks
 
 
 class QianfanAds:
@@ -949,16 +1340,48 @@ class QianfanAds:
             if not isinstance(raw, dict):
                 continue
             rid = str(raw.get('remote_plan_id') or '').strip()
-            if not REMOTE_PLAN_ID.fullmatch(rid) or rid in seen_ids:
+            mode = normalize_remote_delivery_mode(raw.get('delivery_mode') or '托管plus')
+            if not REMOTE_PLAN_ID.fullmatch(rid) or rid in seen_ids or not mode:
                 continue
             seen_ids.add(rid)
             plan_name = _clean_plan_text(raw.get('plan_name') or '') or f'计划 {rid}'
-            pid = str(raw.get('product_id') or '').strip()
-            if pid and not NOTE_ID.fullmatch(pid):
-                pid = ''
-            note_ids = list(dict.fromkeys(
-                str(n).strip() for n in (raw.get('note_ids') or ()) if NOTE_ID.fullmatch(str(n).strip())
+            norm_pids = list(dict.fromkeys(
+                str(p).strip() for p in (raw.get('product_ids') or ()) if NOTE_ID.fullmatch(str(p).strip())
             ))
+            pid = str(raw.get('product_id') or '').strip()
+            if NOTE_ID.fullmatch(pid):
+                if pid not in norm_pids:
+                    norm_pids.insert(0, pid)
+            else:
+                pid = norm_pids[0] if norm_pids else ''
+
+            raw_pnotes = raw.get('product_notes')
+            product_notes = {}
+            if isinstance(raw_pnotes, dict):
+                for raw_p, raw_nids in raw_pnotes.items():
+                    p = str(raw_p).strip()
+                    if not NOTE_ID.fullmatch(p):
+                        continue
+                    valid_nids = list(dict.fromkeys(
+                        str(n).strip() for n in (raw_nids or ()) if NOTE_ID.fullmatch(str(n).strip())
+                    ))
+                    product_notes[p] = valid_nids
+                    if p not in norm_pids:
+                        norm_pids.append(p)
+            if not pid and norm_pids:
+                pid = norm_pids[0]
+
+            note_ids = list(dict.fromkeys(
+                str(n).strip()
+                for n in (
+                    *(raw.get('note_ids') or ()),
+                    *(nid for nids in product_notes.values() for nid in nids),
+                )
+                if NOTE_ID.fullmatch(str(n).strip())
+            ))
+            if len(norm_pids) == 1 and norm_pids[0] not in product_notes and note_ids:
+                product_notes[norm_pids[0]] = list(note_ids)
+
             try:
                 reported_count = int(raw.get('note_count') or 0)
             except (TypeError, ValueError):
@@ -969,8 +1392,10 @@ class QianfanAds:
                 'remote_plan_id': rid,
                 'plan_name': plan_name,
                 'product_id': pid,
+                'product_ids': norm_pids,
+                'product_notes': product_notes,
                 'product_name': str(raw.get('product_name') or '').strip(),
-                'delivery_mode': str(raw.get('delivery_mode') or '托管plus').strip() or '托管plus',
+                'delivery_mode': mode,
                 'status': str(raw.get('status') or '').strip(),
                 'note_ids': note_ids,
                 'note_count': note_count,
@@ -981,20 +1406,35 @@ class QianfanAds:
 
         def save(c):
             c.execute('BEGIN IMMEDIATE')
-            # Build local fallback map: plan_name -> single product_id from local published plans
+            # Build local fallback maps from published plans (merge create + append rows chronologically)
+            local_by_remote_id = {}
             local_by_name = {}
             for row in c.execute(
-                "SELECT plan_name, items_json FROM qianfan_ad_plans WHERE state = 'published' ORDER BY updated DESC"
+                "SELECT remote_plan_id, plan_name, items_json FROM qianfan_ad_plans WHERE state = 'published' ORDER BY updated ASC, id ASC"
             ):
-                pname = _clean_plan_text(row[0] or '')
-                if not pname or pname in local_by_name:
-                    continue
+                rid_key = str(row[0] or '').strip()
+                pname = _clean_plan_text(row[1] or '')
                 try:
-                    items = json.loads(row[1] or '[]')
+                    items = json.loads(row[2] or '[]')
                 except ValueError:
                     items = []
-                if len(items) == 1 and NOTE_ID.fullmatch(str(items[0].get('product_id') or '')):
-                    local_by_name[pname] = items[0]['product_id']
+                item_pids = [
+                    str(it.get('product_id') or '').strip()
+                    for it in items
+                    if NOTE_ID.fullmatch(str(it.get('product_id') or '').strip())
+                ]
+                if not item_pids:
+                    continue
+                if rid_key:
+                    bucket = local_by_remote_id.setdefault(rid_key, [])
+                    for pid_item in item_pids:
+                        if pid_item not in bucket:
+                            bucket.append(pid_item)
+                if pname:
+                    bucket = local_by_name.setdefault(pname, [])
+                    for pid_item in item_pids:
+                        if pid_item not in bucket:
+                            bucket.append(pid_item)
             product_names = {
                 row[0]: row[1]
                 for row in c.execute('SELECT external_id, name FROM products')
@@ -1002,7 +1442,9 @@ class QianfanAds:
             }
             previous = {}
             for row in c.execute(
-                'SELECT remote_plan_id, product_id, product_name, note_ids_json, note_count FROM qianfan_ad_remote_plans'
+                '''SELECT remote_plan_id, product_id, product_name, note_ids_json, note_count,
+                          product_ids_json, product_notes_json
+                   FROM qianfan_ad_remote_plans'''
             ):
                 try:
                     prev_notes = [
@@ -1011,22 +1453,52 @@ class QianfanAds:
                     ]
                 except ValueError:
                     prev_notes = []
-                previous[row[0]] = (row[1] or '', row[2] or '', prev_notes, int(row[4] or 0))
+                try:
+                    prev_pids = [
+                        str(p).strip() for p in json.loads(row[5] or '[]')
+                        if NOTE_ID.fullmatch(str(p).strip())
+                    ]
+                except ValueError:
+                    prev_pids = []
+                if not prev_pids and NOTE_ID.fullmatch(str(row[1] or '').strip()):
+                    prev_pids = [str(row[1]).strip()]
+                try:
+                    raw_prev_pnotes = json.loads(row[6] or '{}')
+                except ValueError:
+                    raw_prev_pnotes = {}
+                prev_pnotes = {
+                    str(p).strip(): [
+                        str(n).strip() for n in (nids or ()) if NOTE_ID.fullmatch(str(n).strip())
+                    ]
+                    for p, nids in (raw_prev_pnotes.items() if isinstance(raw_prev_pnotes, dict) else ())
+                    if NOTE_ID.fullmatch(str(p).strip())
+                }
+                previous[row[0]] = (row[1] or '', row[2] or '', prev_notes, int(row[4] or 0), prev_pids, prev_pnotes)
             c.execute('DELETE FROM qianfan_ad_remote_plans')
             for plan in cleaned:
                 prev = previous.get(plan['remote_plan_id'])
                 use_prev = prev is not None and plan['raw'].get('detail_ok') is False
-                pid = (
-                    plan['product_id']
-                    or (prev[0] if use_prev else '')
-                    or local_by_name.get(plan['plan_name'], '')
+                fallback_pids = list(dict.fromkeys([
+                    *local_by_name.get(plan['plan_name'], ()),
+                    *local_by_remote_id.get(plan['remote_plan_id'], ()),
+                ]))
+                pids = (
+                    list(plan['product_ids'])
+                    or (list(prev[4]) if use_prev else [])
+                    or fallback_pids
                 )
+                pid = plan['product_id'] or (prev[0] if use_prev else '') or (pids[0] if pids else '')
+                if pid and pid not in pids:
+                    pids.insert(0, pid)
                 pname = (
                     plan['product_name']
                     or (prev[1] if use_prev else '')
                     or product_names.get(pid, '')
                 )
                 note_ids = plan['note_ids'] or (prev[2] if use_prev else [])
+                product_notes = plan['product_notes'] or (prev[5] if use_prev else {})
+                if not product_notes and len(pids) == 1 and note_ids:
+                    product_notes = {pids[0]: list(note_ids)}
                 note_count = (
                     plan['note_count']
                     if plan['note_ids'] or not use_prev
@@ -1035,14 +1507,17 @@ class QianfanAds:
                 c.execute(
                     '''INSERT INTO qianfan_ad_remote_plans(
                            remote_plan_id, plan_name, product_id, product_name,
+                           product_ids_json, product_notes_json,
                            delivery_mode, status, note_ids_json, note_count,
                            edit_url, created_at, raw_json, synced_at
-                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                     (
                         plan['remote_plan_id'],
                         plan['plan_name'],
                         pid,
                         pname,
+                        encode(pids),
+                        encode(product_notes),
                         plan['delivery_mode'],
                         plan['status'],
                         encode(note_ids),
@@ -1078,12 +1553,38 @@ class QianfanAds:
                    LEFT JOIN products pr ON pr.external_id = r.product_id
                    ORDER BY (r.status != '有效'), r.created_at DESC, CAST(r.remote_plan_id AS INTEGER) DESC, r.remote_plan_id DESC'''
             )
+        product_names_map = {
+            row['external_id']: row['name']
+            for row in self.library.query('SELECT external_id, name FROM products')
+            if row.get('external_id')
+        }
         for rec in records:
             rec['product_name'] = rec.pop('resolved_product_name', rec.get('product_name', ''))
             try:
                 rec['note_ids'] = json.loads(rec.get('note_ids_json') or '[]')
             except ValueError:
                 rec['note_ids'] = []
+            try:
+                pids = [
+                    str(p).strip() for p in json.loads(rec.get('product_ids_json') or '[]')
+                    if NOTE_ID.fullmatch(str(p).strip())
+                ]
+            except ValueError:
+                pids = []
+            if not pids and NOTE_ID.fullmatch(str(rec.get('product_id') or '').strip()):
+                pids = [str(rec['product_id']).strip()]
+            rec['product_ids'] = pids
+            rec['product_count'] = len(pids)
+            rec['product_names'] = {pid: product_names_map.get(pid, '') for pid in pids}
+            try:
+                pnotes = json.loads(rec.get('product_notes_json') or '{}')
+            except ValueError:
+                pnotes = {}
+            if not isinstance(pnotes, dict):
+                pnotes = {}
+            if not pnotes and len(pids) == 1 and rec['note_ids']:
+                pnotes = {pids[0]: list(rec['note_ids'])}
+            rec['product_notes'] = pnotes
             try:
                 rec['raw'] = json.loads(rec.get('raw_json') or '{}')
             except ValueError:
@@ -1097,15 +1598,27 @@ class QianfanAds:
         rows_res = self.library.query('SELECT MAX(synced_at) AS ts FROM qianfan_ad_remote_plans')
         return (rows_res[0]['ts'] or '') if rows_res else ''
 
-    def mark_remote_plan_notes_appended(self, remote_plan_id, note_ids):
+    def mark_remote_plan_notes_appended(self, remote_plan_id, note_ids, *, items=None):
         rid = str(remote_plan_id or '').strip()
-        valid_ids = [str(n).strip() for n in (note_ids or ()) if NOTE_ID.fullmatch(str(n).strip())]
-        if not rid or not valid_ids:
+        item_list = []
+        for it in items or ():
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get('product_id') or '').strip()
+            nids = [str(n).strip() for n in (it.get('note_ids') or ()) if NOTE_ID.fullmatch(str(n).strip())]
+            if NOTE_ID.fullmatch(pid) and nids:
+                item_list.append((pid, nids))
+        valid_ids = list(dict.fromkeys([
+            *[str(n).strip() for n in (note_ids or ()) if NOTE_ID.fullmatch(str(n).strip())],
+            *[nid for _, nids in item_list for nid in nids],
+        ]))
+        if not rid or (not valid_ids and not item_list):
             return
 
         def update(c):
             row = c.execute(
-                'SELECT note_ids_json, note_count FROM qianfan_ad_remote_plans WHERE remote_plan_id=?',
+                '''SELECT note_ids_json, note_count, product_id, product_ids_json, product_notes_json
+                   FROM qianfan_ad_remote_plans WHERE remote_plan_id=?''',
                 (rid,),
             ).fetchone()
             if not row:
@@ -1116,9 +1629,36 @@ class QianfanAds:
                 existing = []
             merged = list(dict.fromkeys([*existing, *valid_ids]))
             new_count = max(int(row[1] or 0), len(merged))
+
+            primary_pid = str(row[2] or '').strip()
+            try:
+                existing_pids = [
+                    str(p).strip() for p in json.loads(row[3] or '[]')
+                    if NOTE_ID.fullmatch(str(p).strip())
+                ]
+            except ValueError:
+                existing_pids = []
+            if not existing_pids and NOTE_ID.fullmatch(primary_pid):
+                existing_pids = [primary_pid]
+            try:
+                existing_pnotes = json.loads(row[4] or '{}')
+            except ValueError:
+                existing_pnotes = {}
+            if not isinstance(existing_pnotes, dict):
+                existing_pnotes = {}
+
+            for pid, nids in item_list:
+                if pid not in existing_pids:
+                    existing_pids.append(pid)
+                existing_pnotes[pid] = list(dict.fromkeys([*(existing_pnotes.get(pid) or []), *nids]))
+            if not primary_pid and existing_pids:
+                primary_pid = existing_pids[0]
+
             c.execute(
-                'UPDATE qianfan_ad_remote_plans SET note_ids_json=?, note_count=? WHERE remote_plan_id=?',
-                (encode(merged), new_count, rid),
+                '''UPDATE qianfan_ad_remote_plans
+                   SET note_ids_json=?, note_count=?, product_id=?, product_ids_json=?, product_notes_json=?
+                   WHERE remote_plan_id=?''',
+                (encode(merged), new_count, primary_pid, encode(existing_pids), encode(existing_pnotes), rid),
             )
 
         self.db.submit(update).result()
@@ -1254,16 +1794,30 @@ class QianfanAds:
                 raise ValueError(f'第 {idx} 条任务的目标线上计划 ID 无效。')
             plan_name = _clean_plan_text(task.get('plan_name') or '') or f'计划 {remote_plan_id}'
             items = task.get('items') or []
-            if len(items) != 1:
-                raise ValueError(f'第 {idx} 条追加任务须仅包含 1 个商品。')
-            item = items[0]
-            pid = str(item.get('product_id') or '').strip()
-            if not NOTE_ID.fullmatch(pid):
-                raise ValueError(f'第 {idx} 条追加任务的商品 ID 无效。')
-            note_ids = list(dict.fromkeys(str(n).strip() for n in (item.get('note_ids') or []) if str(n).strip()))
-            if not note_ids or any(not NOTE_ID.fullmatch(n) for n in note_ids):
-                raise ValueError(f'第 {idx} 条追加任务缺少有效待加笔记 ID。')
-            if len(note_ids) > MAX_NOTES_BATCH:
+            if not items:
+                raise ValueError(f'第 {idx} 条追加任务缺少商品。')
+            if len(items) > MAX_PRODUCTS_BY_MODE[validated['delivery_mode']]:
+                raise ValueError(
+                    f'第 {idx} 条追加任务的商品数量超出「{validated["delivery_mode"]}」上限 {MAX_PRODUCTS_BY_MODE[validated["delivery_mode"]]}。'
+                )
+            normalized_items = []
+            seen_products = set()
+            total_notes = 0
+            for item in items:
+                pid = str(item.get('product_id') or '').strip()
+                if not NOTE_ID.fullmatch(pid) or pid in seen_products:
+                    raise ValueError(f'第 {idx} 条追加任务存在无效或重复的商品 ID。')
+                seen_products.add(pid)
+                note_ids = list(dict.fromkeys(str(n).strip() for n in (item.get('note_ids') or []) if str(n).strip()))
+                if not note_ids or any(not NOTE_ID.fullmatch(n) for n in note_ids):
+                    raise ValueError(f'第 {idx} 条追加任务的商品 {pid} 缺少有效待加笔记 ID。')
+                total_notes += len(note_ids)
+                normalized_items.append({
+                    'product_id': pid,
+                    'product_name': str(item.get('product_name') or '').strip(),
+                    'note_ids': note_ids,
+                })
+            if total_notes > MAX_NOTES_BATCH:
                 raise ValueError(f'第 {idx} 条追加任务的笔记总数超过单次上限 {MAX_NOTES_BATCH}。')
             edit_url = sanitize_ad_edit_url(task.get('edit_url'), remote_plan_id)
             cleaned_tasks.append({
@@ -1271,11 +1825,7 @@ class QianfanAds:
                 'remote_plan_id': remote_plan_id,
                 'plan_name': plan_name,
                 'edit_url': edit_url,
-                'items': [{
-                    'product_id': pid,
-                    'product_name': str(item.get('product_name') or '').strip(),
-                    'note_ids': note_ids,
-                }],
+                'items': normalized_items,
             })
 
         batch_id = uuid4().hex

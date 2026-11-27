@@ -13,6 +13,9 @@ from xhs_assistant.qianfan import BEIJING
 from xhs_assistant.qianfan_ads import (
     BATCH_ACTION_APPEND,
     BATCH_ACTION_CREATE,
+    MANAGED_STRATEGY_MULTI,
+    MANAGED_STRATEGY_SINGLE_ALL,
+    MANAGED_STRATEGY_SINGLE_SPLIT,
     PLUS_STRATEGY_SINGLE,
     PLUS_STRATEGY_SPLIT,
     QianfanAds,
@@ -120,10 +123,9 @@ def test_qianfan_ads_ui_package_checklist_and_offline_batch_execution(tmp_path, 
         assert ads.pkg_expansion.isEnabled()
 
         ads.pkg_mode.setCurrentText('托管')
-        assert not ads.pkg_managed_split_host.isHidden()
-        assert ads.pkg_plus_split_hint.isHidden()
-        assert ads.pkg_max_products.isEnabled()
-        assert ads.pkg_max_products.maximum() == 18
+        assert ads.pkg_managed_split_host.isHidden()
+        assert not ads.pkg_plus_split_hint.isHidden()
+        assert '18 个商品' in ads.pkg_plus_split_hint.text()
         assert not ads.pkg_expansion.isEnabled()
 
         ads.pkg_mode.setCurrentText('托管plus')
@@ -136,16 +138,11 @@ def test_qianfan_ads_ui_package_checklist_and_offline_batch_execution(tmp_path, 
         saved_plus = next(p for p in QianfanAds(lib).list_packages() if p['name'] == '标准ROI包')
         assert saved_plus['config']['pin_comment_component'] is True
 
-        # Reloading a 托管 package after 托管plus must preserve max_products_per_plan > 1
+        # Saving a 托管 package succeeds and switches runner controls cleanly
         ads.new_package()
-        ads.pkg_name.setText('托管3品包')
+        ads.pkg_name.setText('托管默认包')
         ads.pkg_mode.setCurrentText('托管')
-        ads.pkg_max_products.setValue(3)
         ads.save_current_package()
-        ads._load_package(next(p for p in ads._packages if p['name'] == '标准ROI包'))
-        assert ads.pkg_max_products.value() == 1
-        ads._load_package(next(p for p in ads._packages if p['name'] == '托管3品包'))
-        assert ads.pkg_max_products.value() == 3
         ads._refresh_packages(select_id=next(p for p in ads._packages if p['name'] == '标准ROI包')['id'])
 
         # 2) Send 3 rows from 商品笔记 to 推广计划 (and respect blocked navigate())
@@ -402,7 +399,7 @@ def test_qianfan_ads_ui_sync_and_append_notes_workflow(tmp_path, monkeypatch):
         )
         ads.poll()
         assert not ads.running
-        assert '已同步 2 条托管plus计划' in ads.sync_info_label.text()
+        assert '已同步 2 条托管plus' in ads.sync_info_label.text()
 
         # 2) Select 3 notes (e001 is already in plan 238764762) and generate append checklist
         ads._selected_pairs = {
@@ -542,20 +539,316 @@ def test_qianfan_ads_ui_sync_and_append_notes_workflow(tmp_path, monkeypatch):
         assert not ads.running
         assert combo2.isEnabled()
 
-        # 7) Empty sync updates label to 上次同步无托管plus计划
+        # 7) Empty sync updates label to 上次同步无在投托管计划
         ads.start_sync_remote_plans()
         empty_sync_job = ads._active_sync_job
         edge.write_json(
             edge.ad_result_path(mailbox, empty_sync_job['id']),
-            {'state': 'synced', 'reason': '已同步 0 条托管plus计划。', 'plans': []},
+            {'state': 'synced', 'reason': '已同步 0 条在投计划。', 'plans': []},
         )
         ads.poll()
-        assert '上次同步无托管plus计划' in ads.sync_info_label.text()
+        assert '上次同步无在投托管计划' in ads.sync_info_label.text()
 
         # 8) reset_for_library from append mode resets run_action_mode back to create
         ads.reset_for_library()
         assert ads._run_action_mode() == BATCH_ACTION_CREATE
         assert ads.append_bar_box.isHidden()
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()
+
+
+def test_qianfan_ads_ui_managed_create_sync_and_merged_append_workflow(tmp_path, monkeypatch):
+    if 'QT_QPA_PLATFORM' not in os.environ:
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        p1 = _seed(lib)
+        p2 = '6af5b8f0de1d8200152f6e7b'
+        p3 = '6af5b8f0de1d8200152f6e7c'
+        track = lib.query('SELECT id FROM tracks LIMIT 1')[0]['id']
+        lib.save_product(track, p2, '简约藤蔓缠绕耳环')
+        lib.save_product(track, p3, '新品蝴蝶耳骨夹')
+        lib.db.submit(lambda c: (
+            c.execute(
+                'INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at) VALUES (?,?,?,?,?)',
+                ('6b05279f0000000023010c01', '', 'Sylux.寻光', '藤蔓笔记1', '2026-11-26T10:00:00+08:00'),
+            ),
+            c.execute('INSERT INTO qianfan_products(note_id,product_id) VALUES (?,?)', ('6b05279f0000000023010c01', p2)),
+            c.execute(
+                'INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at) VALUES (?,?,?,?,?)',
+                ('6b06974c000000002a00f001', '', 'Sylux.寻光', '蝴蝶笔记1', '2026-11-26T11:00:00+08:00'),
+            ),
+            c.execute('INSERT INTO qianfan_products(note_id,product_id) VALUES (?,?)', ('6b06974c000000002a00f001', p3)),
+        )).result()
+
+        settings = {
+            'extension': 'a' * 32,
+            'binding': '1' * 32,
+            'edge': 'offline-edge.exe',
+            'profile': 'Default',
+            'store': 'Sylux.寻光的店',
+        }
+        lib.db.set('qianfan_edge', json.dumps(settings))
+
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+
+        # Save a 托管 package and verify runner managed controls switch cleanly
+        ads.new_package()
+        ads.pkg_name.setText('普通托管包')
+        ads.pkg_mode.setCurrentText('托管')
+        ads.pkg_bid.setText('4.0')
+        ads.save_current_package()
+        ads.run_package.setCurrentIndex(ads.run_package.findText('普通托管包'))
+
+        assert ads.plus_split_box.isHidden()
+        assert not ads.managed_split_box.isHidden()
+        assert not ads.run_managed_max_products.isHidden()
+        assert not ads.run_managed_notes_per_product.isHidden()
+        assert ads.run_managed_notes_per_plan.isHidden()
+
+        # 1) Create strategies in Runner: multi-product packing -> 1 plan with {商品ID} == 2品
+        ads._selected_pairs = {
+            (p1, '6b06974c000000002a00e001'),
+            (p1, '6b06974c000000002a00e002'),
+            (p2, '6b05279f0000000023010c01'),
+        }
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 1
+        assert ads._preview_plans[0]['product_count'] == 2
+        assert '_2品_' in ads._preview_plans[0]['plan_name']
+
+        # Switch strategy to 单品拆分多计划 -> reveals 每条放几篇, hides 多品 controls
+        ads.run_managed_strategy.setCurrentIndex(ads.run_managed_strategy.findData(MANAGED_STRATEGY_SINGLE_SPLIT))
+        assert ads.run_managed_max_products.isHidden()
+        assert not ads.run_managed_notes_per_plan.isHidden()
+        ads.run_managed_notes_per_plan.setValue(1)
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 3
+
+        # Switch strategy to 单品全装 1 条 -> hides all spinboxes, creates 2 plans
+        ads.run_managed_strategy.setCurrentIndex(ads.run_managed_strategy.findData(MANAGED_STRATEGY_SINGLE_ALL))
+        assert ads.run_managed_max_products.isHidden()
+        assert ads.run_managed_notes_per_plan.isHidden()
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 2
+
+        # 2) Append mode in 托管: syncs mixed plans, isolates to 托管, supports manual_select + merged execution
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_APPEND))
+        assert '仅匹配「托管」计划' in ads.package_summary.text()
+
+        ads.start_sync_remote_plans()
+        sync_job = ads._active_sync_job
+        edge.write_json(
+            edge.ad_result_path(mailbox, sync_job['id']),
+            {
+                'state': 'synced',
+                'reason': '已同步 1 条托管plus计划、1 条托管计划。',
+                'plans': [
+                    {
+                        'remote_plan_id': '800001',
+                        'plan_name': 'plus干扰计划',
+                        'product_id': p1,
+                        'product_ids': [p1],
+                        'delivery_mode': '托管plus',
+                        'status': '有效',
+                        'note_ids': ['6b06974c000000002a00e004'],
+                        'note_count': 1,
+                        'created_at': '2026-11-27 09:00:00',
+                    },
+                    {
+                        'remote_plan_id': '900001',
+                        'plan_name': '托管2品计划',
+                        'product_id': p1,
+                        'product_ids': [p1, p2],
+                        'product_notes': {
+                            p1: ['6b06974c000000002a00e001'],
+                            p2: ['6b05279f0000000023010c01'],
+                        },
+                        'delivery_mode': '托管',
+                        'status': '有效',
+                        'note_ids': ['6b06974c000000002a00e001', '6b05279f0000000023010c01'],
+                        'note_count': 2,
+                        'created_at': '2026-11-27 10:00:00',
+                    },
+                ],
+            },
+        )
+        ads.poll()
+        assert '已同步 1 条托管plus / 1 条托管计划' in ads.sync_info_label.text()
+
+        # Select e002 for p1 (matched to 900001) and f001 for new p3 (manual_select)
+        ads._selected_pairs = {
+            (p1, '6b06974c000000002a00e002'),
+            (p3, '6b06974c000000002a00f001'),
+        }
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 2
+        row_p1 = next(i for i, t in enumerate(ads._preview_plans) if t['items'][0]['product_id'] == p1)
+        row_p3 = next(i for i, t in enumerate(ads._preview_plans) if t['items'][0]['product_id'] == p3)
+        assert ads.plan_table.item(row_p1, 0).checkState() == Qt.Checked
+        assert ads.plan_table.item(row_p3, 0).checkState() == Qt.Unchecked
+        assert not bool(ads.plan_table.item(row_p3, 0).flags() & Qt.ItemIsUserCheckable)
+
+        # User chooses 900001 from p3's manual_select dropdown -> row enables & auto-checks
+        p3_combo = ads.plan_table.cellWidget(row_p3, 2)
+        assert p3_combo is not None
+        assert p3_combo.itemData(0) == ''
+        p3_combo.setCurrentIndex(p3_combo.findData('900001'))
+        assert ads.plan_table.item(row_p3, 0).checkState() == Qt.Checked
+        assert '新加品' in ads.plan_table.item(row_p3, 4).text()
+
+        # Execute merges both UI rows into 1 ad_append_notes Edge job with delivery_mode=='托管'
+        ads.start_execution(submit=True)
+        assert ads.running
+        merged_job = ads._active_job
+        assert merged_job['kind'] == 'ad_append_notes'
+        assert merged_job['delivery_mode'] == '托管'
+        assert merged_job['remote_plan_id'] == '900001'
+        assert {it['product_id'] for it in merged_job['items']} == {p1, p3}
+        assert ads.plan_table.item(row_p1, 6).text() == '搭建中'
+        assert ads.plan_table.item(row_p3, 6).text() == '搭建中'
+
+        edge.write_json(edge.ad_result_path(mailbox, merged_job['id']), {'state': 'published', 'reason': '已追加并保存'})
+        ads.poll()
+        assert not ads.running
+        assert ads.plan_table.item(row_p1, 6).text() == '已发布'
+        assert ads.plan_table.item(row_p3, 6).text() == '已发布'
+
+        refreshed = next(r for r in QianfanAds(lib).list_remote_plans(delivery_mode='托管') if r['remote_plan_id'] == '900001')
+        assert refreshed['product_count'] == 3
+        assert p3 in refreshed['product_ids']
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()
+
+
+def test_managed_append_manual_select_truncation_notice_and_sync_clears_stale_checklist(tmp_path, monkeypatch):
+    if 'QT_QPA_PLATFORM' not in os.environ:
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        p1 = _seed(lib)
+        p3 = '6af5b8f0de1d8200152f6e7c'
+        track = lib.query('SELECT id FROM tracks LIMIT 1')[0]['id']
+        lib.save_product(track, p3, '新品蝴蝶耳骨夹')
+        many_nids = [f'6b06974c000000002a02{i:04x}' for i in range(105)]
+
+        def seed_many(c):
+            for idx, nid in enumerate(many_nids):
+                c.execute(
+                    'INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at) VALUES (?,?,?,?,?)',
+                    (nid, '', 'Sylux.寻光', f'批量笔记{idx}', f'2026-11-26T10:{idx // 60:02d}:{idx % 60:02d}+08:00'),
+                )
+                c.execute('INSERT INTO qianfan_products(note_id,product_id) VALUES (?,?)', (nid, p3))
+
+        lib.db.submit(seed_many).result()
+
+        settings = {
+            'extension': 'a' * 32,
+            'binding': '1' * 32,
+            'edge': 'offline-edge.exe',
+            'profile': 'Default',
+            'store': 'Sylux.寻光的店',
+        }
+        lib.db.set('qianfan_edge', json.dumps(settings))
+
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+
+        ads.new_package()
+        ads.pkg_name.setText('普通托管包')
+        ads.pkg_mode.setCurrentText('托管')
+        ads.pkg_bid.setText('4.0')
+        ads.save_current_package()
+        ads.run_package.setCurrentIndex(ads.run_package.findText('普通托管包'))
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_APPEND))
+
+        ads.start_sync_remote_plans()
+        sync_job = ads._active_sync_job
+        edge.write_json(
+            edge.ad_result_path(mailbox, sync_job['id']),
+            {
+                'state': 'synced',
+                'plans': [{
+                    'remote_plan_id': '900001',
+                    'plan_name': '托管1品计划',
+                    'product_id': p1,
+                    'product_ids': [p1],
+                    'delivery_mode': '托管',
+                    'status': '有效',
+                    'note_ids': ['6b06974c000000002a00e001'],
+                    'note_count': 1,
+                    'created_at': '2026-11-27 10:00:00',
+                }],
+            },
+        )
+        ads.poll()
+
+        ads._selected_pairs = {(p3, nid) for nid in many_nids}
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 1
+        assert ads._preview_plans[0]['match_status'] == 'manual_select'
+        assert ads._preview_plans[0]['note_count'] == 100
+        assert '100' in ads.run_status.text()
+
+        combo = ads.plan_table.cellWidget(0, 2)
+        combo.setCurrentIndex(combo.findData('900001'))
+        assert '100' in ads.plan_table.item(0, 7).text()
+        assert '100' in ads.run_status.text()
+
+        # Re-syncing clears stale append checklist and prompts to regenerate
+        ads.start_sync_remote_plans()
+        sync_job2 = ads._active_sync_job
+        edge.write_json(
+            edge.ad_result_path(mailbox, sync_job2['id']),
+            {
+                'state': 'synced',
+                'reason': '已同步 0 条托管plus计划、1 条托管计划。',
+                'plans': [{
+                    'remote_plan_id': '900001',
+                    'plan_name': '托管1品计划',
+                    'product_id': p1,
+                    'product_ids': [p1],
+                    'delivery_mode': '托管',
+                    'status': '有效',
+                    'note_ids': ['6b06974c000000002a00e001'],
+                    'note_count': 1,
+                    'created_at': '2026-11-27 10:00:00',
+                }],
+            },
+        )
+        ads.poll()
+        assert ads._preview_plans == []
+        assert ads.plan_table.rowCount() == 0
+        assert '生成追加清单' in ads.run_status.text()
 
         ads.shutdown()
         host.close()

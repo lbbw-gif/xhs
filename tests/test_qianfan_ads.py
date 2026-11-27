@@ -10,15 +10,22 @@ from xhs_assistant.qianfan import BEIJING
 from xhs_assistant.qianfan_ads import (
     BATCH_ACTION_APPEND,
     BATCH_ACTION_CREATE,
+    MANAGED_MAX_PRODUCTS,
+    MANAGED_STRATEGY_MULTI,
+    MANAGED_STRATEGY_SINGLE_ALL,
+    MANAGED_STRATEGY_SINGLE_SPLIT,
     PLUS_STRATEGY_SINGLE,
     PLUS_STRATEGY_SPLIT,
     QianfanAds,
     build_append_preview,
+    build_managed_plan_preview,
     build_plan_preview,
     build_plus_plan_preview,
     default_standard_config,
     format_plan_name,
     is_low_bid,
+    merge_append_tasks,
+    normalize_remote_delivery_mode,
     validate_package_config,
 )
 from xhs_assistant.storage import Runtime
@@ -757,10 +764,394 @@ def test_empty_sync_timestamp_numeric_id_ranking_preview_cap_and_url_validation(
         {
             'plan_id': 'p1',
             'remote_plan_id': '100000000',
+            'delivery_mode': '托管',
             'edit_url': 'https://evil.example.com/phish',
             'items': [{'product_id': p1, 'note_ids': ['6b06974c000000002a00e001']}],
         },
         settings,
     )
+    assert job['delivery_mode'] == '托管'
     assert job['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/create/100000000?from=manage'
     edge.release_ad_plan(job)
+
+
+def test_managed_create_strategies_naming_sync_manual_append_and_merge(tmp_path):
+    p1 = '6b03c2ba7f46d50015481f84'
+    p2 = '6af5b8f0de1d8200152f6e7b'
+    p3 = '6af5b8f0de1d8200152f6e7c'
+    moment = datetime(2026, 11, 27, 15, 0, 0, tzinfo=BEIJING)
+    managed_cfg = validate_package_config({**default_standard_config(), 'delivery_mode': '托管'})
+
+    # 1) format_plan_name renders {商品ID} -> N品 only when >1 products in a plan
+    single_name = format_plan_name(
+        '{计划包}_{商品ID}_{日期}_{序号}',
+        package_name='普通托管包',
+        items=[{'product_id': p1, 'product_name': '品1', 'note_ids': ['6b06974c000000002a00e001']}],
+        config=managed_cfg,
+        index=1,
+        moment=moment,
+    )
+    multi_name = format_plan_name(
+        '{计划包}_{商品ID}_{日期}_{序号}',
+        package_name='普通托管包',
+        items=[
+            {'product_id': p1, 'product_name': '品1', 'note_ids': ['6b06974c000000002a00e001']},
+            {'product_id': p2, 'product_name': '品2', 'note_ids': ['6b05279f0000000023010c01']},
+        ],
+        config=managed_cfg,
+        index=1,
+        moment=moment,
+    )
+    assert single_name == f'普通托管包_{p1}_20261127_01'
+    assert multi_name == '普通托管包_2品_20261127_01'
+
+    # 2) build_managed_plan_preview: multi-product packing (18-product rollover + 100-note rollover),
+    #    single-product all-in (>100 split), and single-product unlimited split
+    entries = [
+        {'product_id': p1, 'product_name': '耳钉1', 'note_id': f'6b06974c000000002a00e0{i:02x}'}
+        for i in range(1, 5)
+    ] + [
+        {'product_id': p2, 'product_name': '耳环2', 'note_id': f'6b05279f0000000023010c{i:02x}'}
+        for i in range(1, 3)
+    ]
+    res_multi = build_managed_plan_preview(
+        '普通托管包', managed_cfg, entries,
+        strategy=MANAGED_STRATEGY_MULTI, max_products_per_plan=18, max_notes_per_product=0, moment=moment,
+    )
+    assert len(res_multi['plans']) == 1
+    assert res_multi['plans'][0]['product_count'] == 2
+    assert res_multi['plans'][0]['note_count'] == 6
+    assert '_2品_' in res_multi['plans'][0]['plan_name']
+
+    # Rollover on 19 products (>18) -> Plan 1 has 18, Plan 2 has 1
+    many_prod_entries = [
+        {'product_id': f'6b03c2ba7f46d5001548{i:04x}', 'product_name': f'品{i}', 'note_id': f'6b06974c000000002a01{i:04x}'}
+        for i in range(19)
+    ]
+    res_roll_prod = build_managed_plan_preview(
+        '普通托管包', managed_cfg, many_prod_entries,
+        strategy=MANAGED_STRATEGY_MULTI, max_products_per_plan=MANAGED_MAX_PRODUCTS, max_notes_per_product=0, moment=moment,
+    )
+    assert [p['product_count'] for p in res_roll_prod['plans']] == [18, 1]
+    assert res_roll_prod['warnings']
+
+    # Rollover on total notes >100 across products
+    heavy_entries = [
+        {'product_id': p1, 'product_name': '品1', 'note_id': f'6b06974c000000002a02{i:04x}'}
+        for i in range(60)
+    ] + [
+        {'product_id': p2, 'product_name': '品2', 'note_id': f'6b06974c000000002a03{i:04x}'}
+        for i in range(60)
+    ]
+    res_roll_notes = build_managed_plan_preview(
+        '普通托管包', managed_cfg, heavy_entries,
+        strategy=MANAGED_STRATEGY_MULTI, max_products_per_plan=18, max_notes_per_product=0, moment=moment,
+    )
+    assert [p['note_count'] for p in res_roll_notes['plans']] == [60, 60]
+
+    # Single-product all-in with 105 notes splits 100 + 5 with warning
+    single_heavy = [
+        {'product_id': p1, 'product_name': '耳钉1', 'note_id': f'6b06974c000000002a04{i:04x}'}
+        for i in range(105)
+    ]
+    res_single_all = build_managed_plan_preview(
+        '普通托管包', managed_cfg, single_heavy,
+        strategy=MANAGED_STRATEGY_SINGLE_ALL, moment=moment,
+    )
+    assert [p['note_count'] for p in res_single_all['plans']] == [100, 5]
+    assert any('100 篇上限' in w for w in res_single_all['warnings'])
+
+    # Single-product unlimited split (13 notes @ 2 per plan -> 7 plans, no 5-plan cap)
+    split_13 = [
+        {'product_id': p1, 'product_name': '耳钉1', 'note_id': f'6b06974c000000002a05{i:04x}'}
+        for i in range(13)
+    ]
+    res_single_split = build_managed_plan_preview(
+        '普通托管包', managed_cfg, split_13,
+        strategy=MANAGED_STRATEGY_SINGLE_SPLIT, notes_per_plan=2, moment=moment,
+    )
+    assert [p['note_count'] for p in res_single_split['plans']] == [2, 2, 2, 2, 2, 2, 1]
+
+    # 3) Multi-product remote plan sync, detail_ok=False fallback, mode-isolated append preview,
+    #    manual_select, and merge_append_tasks
+    rt = Runtime(tmp_path / 'managed_data')
+    try:
+        lib = Library(rt)
+        svc = QianfanAds(lib)
+        p1_s, p2_s = _seed_ledger(lib)
+        p3_s = p3
+        track_id = lib.query('SELECT id FROM tracks LIMIT 1')[0]['id']
+        lib.save_product(track_id, p3_s, '新品蝴蝶耳骨夹')
+        pkg_managed_id = svc.save_package('普通托管包', managed_cfg)
+
+        assert normalize_remote_delivery_mode('托管 plus') == '托管plus'
+        assert normalize_remote_delivery_mode(' 托管 ') == '托管'
+
+        full_18_pids = [f'6af5b8f0de1d8200152f{i:04x}' for i in range(18)]
+        svc.save_remote_plans([
+            {
+                'remote_plan_id': '800001',
+                'plan_name': 'plus干扰计划',
+                'product_id': p1_s,
+                'delivery_mode': '托管plus',
+                'status': '有效',
+                'note_ids': ['6b06974c000000002a00e001'],
+                'note_count': 1,
+                'detail_ok': True,
+            },
+            {
+                'remote_plan_id': '900001',
+                'plan_name': '托管2品计划',
+                'product_ids': [p1_s, p2_s],
+                'product_notes': {
+                    p1_s: ['6b06974c000000002a00e001'],
+                    p2_s: ['6b05279f0000000023010c01'],
+                },
+                'delivery_mode': '托管',
+                'status': '有效',
+                'note_ids': ['6b06974c000000002a00e001', '6b05279f0000000023010c01'],
+                'note_count': 2,
+                'created_at': '2026-11-27 10:00:00',
+                'detail_ok': True,
+            },
+            {
+                'remote_plan_id': '900002',
+                'plan_name': '托管已满18品计划',
+                'product_ids': full_18_pids,
+                'delivery_mode': '托管',
+                'status': '有效',
+                'note_ids': ['6b06974c000000002a00e009'],
+                'note_count': 1,
+                'created_at': '2026-11-26 10:00:00',
+                'detail_ok': True,
+            },
+        ])
+
+        all_remote = svc.list_remote_plans(delivery_mode=None)
+        assert len(all_remote) == 3
+        managed_only = svc.list_remote_plans(delivery_mode='托管')
+        assert [r['remote_plan_id'] for r in managed_only] == ['900001', '900002']
+        assert managed_only[0]['product_count'] == 2
+        assert managed_only[0]['product_ids'] == [p1_s, p2_s]
+
+        # detail_ok=False fallback preserves product_ids & product_notes
+        svc.save_remote_plans([
+            {
+                'remote_plan_id': '900001',
+                'plan_name': '托管2品计划',
+                'product_id': '',
+                'product_ids': [],
+                'delivery_mode': '托管',
+                'status': '有效',
+                'note_ids': [],
+                'note_count': 0,
+                'detail_ok': False,
+            },
+        ])
+        preserved = svc.list_remote_plans(delivery_mode='托管')[0]
+        assert preserved['product_ids'] == [p1_s, p2_s]
+        assert preserved['product_notes'][p2_s] == ['6b05279f0000000023010c01']
+
+        # build_append_preview in '托管' mode: p2 matched to 900001, p3 gets manual_select with ONLY <18 plans (900001, not 900002)
+        append_entries = [
+            {'product_id': p2_s, 'product_name': '简约藤蔓缠绕耳环', 'note_id': '6b05279f0000000023010c01'},
+            {'product_id': p2_s, 'product_name': '简约藤蔓缠绕耳环', 'note_id': '6b05279f0000000023010c02'},
+            {'product_id': p3_s, 'product_name': '新品蝴蝶耳骨夹', 'note_id': '6b06974c000000002a00f001'},
+        ]
+        preview = build_append_preview(append_entries, managed_only, delivery_mode='托管')
+        assert len(preview['plans']) == 2
+        row_p2, row_p3 = preview['plans']
+        assert row_p2['match_status'] == 'matched'
+        assert row_p2['remote_plan_id'] == '900001'
+        assert row_p2['items'][0]['note_ids'] == ['6b05279f0000000023010c02']
+        assert row_p3['match_status'] == 'manual_select'
+        assert row_p3['remote_plan_id'] == ''
+        assert [c['remote_plan_id'] for c in row_p3['candidate_plans']] == ['900001']
+
+        # Plus-mode append preview ignores 托管 plans
+        plus_preview = build_append_preview(append_entries, all_remote, delivery_mode='托管plus')
+        assert all(t['match_status'] == 'missing' for t in plus_preview['plans'])
+
+        # Merge p2 + manually assigned p3 targeting 900001 -> 1 task with 2 items
+        remote_by_id = {r['remote_plan_id']: r for r in all_remote}
+        merged = merge_append_tasks(
+            [
+                {'row_index': 0, **row_p2},
+                {'row_index': 1, 'remote_plan_id': '900001', 'plan_name': '托管2品计划', 'items': row_p3['items']},
+            ],
+            delivery_mode='托管',
+            remote_plans_by_id=remote_by_id,
+        )
+        assert len(merged) == 1
+        assert merged[0]['row_indices'] == [0, 1]
+        assert [it['product_id'] for it in merged[0]['items']] == [p2_s, p3_s]
+
+        # Exceeding 18 products raises ValueError before batch creation
+        with pytest.raises(ValueError, match='超出上限 18 个'):
+            merge_append_tasks(
+                [{'row_index': 0, 'remote_plan_id': '900002', 'plan_name': '托管已满18品计划', 'items': row_p3['items']}],
+                delivery_mode='托管',
+                remote_plans_by_id=remote_by_id,
+            )
+
+        # Save multi-item append batch & update remote cache
+        _, append_pids = svc.create_append_batch(pkg_managed_id, '普通托管包', managed_cfg, merged)
+        svc.record_plan_result(append_pids[0], 'published', message='已追加')
+        svc.mark_remote_plan_notes_appended('900001', ['6b05279f0000000023010c02', '6b06974c000000002a00f001'], items=merged[0]['items'])
+        refreshed = next(r for r in svc.list_remote_plans(delivery_mode='托管') if r['remote_plan_id'] == '900001')
+        assert refreshed['product_count'] == 3
+        assert p3_s in refreshed['product_ids']
+        assert '6b06974c000000002a00f001' in refreshed['product_notes'][p3_s]
+    finally:
+        rt.close()
+
+
+def test_schema_v27_to_v28_migration_adds_remote_product_columns(tmp_path):
+    from xhs_assistant.schema import VERSION, migrate
+
+    db_path = tmp_path / 'v27.sqlite3'
+    conn = sqlite3.connect(db_path)
+    p1 = '6b03c2ba7f46d50015481f84'
+    n1 = '6b06974c000000002a00e001'
+    try:
+        conn.execute('CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute('''CREATE TABLE qianfan_ad_batches (
+            id TEXT PRIMARY KEY,
+            package_id TEXT,
+            package_name TEXT NOT NULL,
+            package_snapshot TEXT NOT NULL,
+            execution_mode TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL,
+            action_type TEXT NOT NULL DEFAULT 'create')''')
+        conn.execute('''CREATE TABLE qianfan_ad_plans (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            plan_name TEXT NOT NULL,
+            bid TEXT NOT NULL,
+            items_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            message TEXT NOT NULL DEFAULT '',
+            evidence TEXT NOT NULL DEFAULT '{}',
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL,
+            remote_plan_id TEXT NOT NULL DEFAULT '')''')
+        conn.execute('''CREATE TABLE qianfan_ad_remote_plans (
+            remote_plan_id TEXT PRIMARY KEY,
+            plan_name TEXT NOT NULL,
+            product_id TEXT NOT NULL DEFAULT '',
+            product_name TEXT NOT NULL DEFAULT '',
+            delivery_mode TEXT NOT NULL DEFAULT '托管plus',
+            status TEXT NOT NULL DEFAULT '',
+            note_ids_json TEXT NOT NULL DEFAULT '[]',
+            note_count INTEGER NOT NULL DEFAULT 0,
+            edit_url TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            raw_json TEXT NOT NULL DEFAULT '{}',
+            synced_at TEXT NOT NULL)''')
+        conn.execute(
+            '''INSERT INTO qianfan_ad_remote_plans(
+                   remote_plan_id, plan_name, product_id, delivery_mode, status, note_ids_json, note_count, synced_at
+               ) VALUES (?,?,?,?,?,?,?,?)''',
+            ('238764762', '旧计划', p1, '托管plus', '有效', json.dumps([n1]), 1, '2026-11-26T20:00:00+08:00'),
+        )
+        conn.execute('PRAGMA user_version=27')
+        conn.commit()
+
+        migrate(conn, db_path, 27)
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == VERSION
+        cols = {row[1] for row in conn.execute('PRAGMA table_info(qianfan_ad_remote_plans)')}
+        assert 'product_ids_json' in cols
+        assert 'product_notes_json' in cols
+        pids_raw, pnotes_raw = conn.execute(
+            'SELECT product_ids_json, product_notes_json FROM qianfan_ad_remote_plans WHERE remote_plan_id=?',
+            ('238764762',),
+        ).fetchone()
+        assert json.loads(pids_raw) == [p1]
+        assert json.loads(pnotes_raw) == {p1: [n1]}
+    finally:
+        conn.close()
+
+
+def test_manual_select_caps_over_100_notes_and_save_remote_merges_local_fallback(tmp_path):
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        svc = QianfanAds(lib)
+        p1 = '6b03c2ba7f46d50015481f84'
+        p2 = '6af5b8f0de1d8200152f6e7b'
+        p3 = '6af5b8f0de1d8200152f6e7c'
+        managed_cfg = validate_package_config({**default_standard_config(), 'delivery_mode': '托管'})
+        pkg_id = svc.save_package('普通托管包', managed_cfg)
+
+        # 1) build_append_preview manual_select caps > 100 notes and emits warning
+        remote_plans = [{
+            'remote_plan_id': '900099',
+            'plan_name': '托管多品计划',
+            'product_id': p1,
+            'product_ids': [p1, p2],
+            'delivery_mode': '托管',
+            'status': '有效',
+            'note_ids': ['6b06974c000000002a00e001'],
+            'note_count': 1,
+        }]
+        many_entries = [
+            {'product_id': p3, 'product_name': '新蝴蝶品', 'note_id': f'6b06974c000000002a01{i:04x}'}
+            for i in range(105)
+        ]
+        preview = build_append_preview(many_entries, remote_plans, delivery_mode='托管')
+        assert len(preview['plans']) == 1
+        task = preview['plans'][0]
+        assert task['match_status'] == 'manual_select'
+        assert task['note_count'] == 100
+        assert len(task['items'][0]['note_ids']) == 100
+        assert len(task['requested_note_ids']) == 105
+        assert any('100' in w and '截断' in w for w in preview['warnings'])
+
+        # 2) save_remote_plans merges create + append published local plans chronologically when detail_ok=False
+        _, create_pids = svc.create_batch(
+            pkg_id,
+            '普通托管包',
+            managed_cfg,
+            [{
+                'plan_name': '托管多品计划',
+                'bid': '4.0',
+                'items': [
+                    {'product_id': p1, 'product_name': '品1', 'note_ids': ['6b06974c000000002a00e001']},
+                    {'product_id': p2, 'product_name': '品2', 'note_ids': ['6b05279f0000000023010c01']},
+                ],
+            }],
+        )
+        svc.record_plan_result(create_pids[0], 'published', message='已发布')
+
+        _, append_pids = svc.create_append_batch(
+            pkg_id,
+            '普通托管包',
+            managed_cfg,
+            [{
+                'remote_plan_id': '900099',
+                'plan_name': '托管多品计划',
+                'items': [
+                    {'product_id': p3, 'product_name': '品3', 'note_ids': ['6b06974c000000002a00f001']},
+                ],
+            }],
+        )
+        svc.record_plan_result(append_pids[0], 'published', message='已追加')
+
+        svc.save_remote_plans([{
+            'remote_plan_id': '900099',
+            'plan_name': '托管多品计划',
+            'product_id': '',
+            'product_ids': [],
+            'delivery_mode': '托管',
+            'status': '有效',
+            'note_ids': [],
+            'note_count': 0,
+            'detail_ok': False,
+        }])
+        saved_plan = next(r for r in svc.list_remote_plans(delivery_mode='托管') if r['remote_plan_id'] == '900099')
+        assert saved_plan['product_ids'] == [p1, p2, p3]
+    finally:
+        rt.close()

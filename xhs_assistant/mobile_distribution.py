@@ -14,7 +14,14 @@ from .android_motion import FORMATS, split_motion_photo, without_motion_index, w
 from .android_photo_metadata import load_camera_presets, prepare_metadata
 from .library import encode, now, sha
 from .local_live import DURATION
-from .note_android_live import HUAWEI_PRESETS, NoteAndroidLive, batch_profile, tool_paths
+from .note_android_live import (
+    HUAWEI_PRESETS,
+    NoteAndroidLive,
+    batch_profile,
+    normalize_camera_presets,
+    tool_paths,
+)
+from .qianfan import BEIJING
 from .review import Review
 from .topics import parse_topics
 
@@ -49,15 +56,16 @@ def publication_topics(copy):
 
 
 def stage_media(staged, files, hashes, target_format):
-    huawei = target_format == 'huawei'
-    if huawei:
+    if target_format:
         _, exiftool, presets_path = tool_paths()
-        presets_path = presets_path.with_name(HUAWEI_PRESETS)
+        if target_format == 'huawei':
+            presets_path = presets_path.with_name(HUAWEI_PRESETS)
+            label = '华为／荣耀'
+        else:
+            label = '小米／通用'
         if not exiftool.is_file() or not presets_path.is_file():
-            raise ValueError('华为实况分发缺少 ExifTool 或华为／荣耀拍摄预设，请检查程序目录。')
-        presets = load_camera_presets(presets_path)
-        if len(presets) != 20:
-            raise ValueError('华为／荣耀拍摄预设须包含 20 组。')
+            raise ValueError(f'{label}实况分发缺少 ExifTool 或{label}拍摄预设，请检查程序目录。')
+        presets = normalize_camera_presets(load_camera_presets(presets_path))
     for file in files:
         if target_format:
             data = file.read_bytes()
@@ -65,14 +73,13 @@ def stage_media(staged, files, hashes, target_format):
                 raise ValueError('成稿图片已变化，请重新确认。')
             cover, video = split_motion_photo(data)
             cover = without_motion_index(cover)
-            if huawei:
-                with TemporaryDirectory(prefix='photo-', dir=staged) as work:
-                    photo = Path(work) / 'cover.jpg'
-                    photo.write_bytes(cover)
-                    # Keep the existing cover and make retries produce identical bytes.
-                    prepare_metadata(exiftool, photo, photo, preserve=False, presets=presets,
-                                     stamp_modified=False)
-                    cover = photo.read_bytes()
+            with TemporaryDirectory(prefix='photo-', dir=staged) as work:
+                photo = Path(work) / 'cover.jpg'
+                photo.write_bytes(cover)
+                # Keep the existing cover and make retries produce identical bytes.
+                prepare_metadata(exiftool, photo, photo, preserve=False, presets=presets,
+                                 stamp_modified=False)
+                cover = photo.read_bytes()
             write_motion_photo(staged, file.stem.removesuffix('_MP'), target_format,
                                cover, video, DURATION, None)
         else:
@@ -108,8 +115,8 @@ def package_version(version, profile):
     return sha256(encode([version, 'live-format-v1', profile]).encode('utf-8')).hexdigest()
 
 
-def sync_package_version(version, profile):
-    if profile == 'huawei':
+def sync_package_version(version, profile, assigned=None):
+    if distribution_format(profile, assigned):
         return sha256(encode([version, 'live-format-v2-camera-presets', profile]).encode('utf-8')).hexdigest()
     return package_version(version, profile)
 
@@ -133,8 +140,9 @@ def dispatch_records(c, versions):
     for version in versions:
         for profile in LIVE_FORMATS:
             delivery_version = package_version(version, profile)
-            if profile == 'huawei':
-                yield get_meta(c, 'mobile_dispatch:' + sync_package_version(version, profile), {})
+            converted_version = sync_package_version(version, profile, 'huawei')
+            if converted_version != delivery_version:
+                yield get_meta(c, 'mobile_dispatch:' + converted_version, {})
             yield get_meta(c, 'mobile_dispatch:' + delivery_version, {})
             yield get_meta(c, 'mobile_pickup_dispatch:' + delivery_version, {})
 
@@ -450,7 +458,7 @@ class MobileDistribution:
             current = self._confirmed(c, track, key, motion, verify=False)
             if not current:
                 return {}
-            records = {profile: get_meta(c, 'mobile_dispatch:' + sync_package_version(current[3], profile), {})
+            records = {profile: get_meta(c, 'mobile_dispatch:' + sync_package_version(current[3], profile, current[6]), {})
                        for profile in LIVE_FORMATS}
             return {account['id']: record for account in get_meta(c, ACCOUNTS, [])
                     if (record := records.get(live_format(account), {}).get(account['id']))}
@@ -473,20 +481,25 @@ class MobileDistribution:
             return self._last_dispatch(c, key, current) if current else {}
         return self.db.submit(read).result()
 
+    @staticmethod
+    def _parse_dispatch_time(timestamp):
+        try:
+            parsed = datetime.fromisoformat(timestamp)
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+
     def latest_account_dispatches(self):
         """Latest successful dispatch for each phone account across the library."""
         def read(c):
             latest = {}
 
             def include(identity, timestamp):
-                try:
-                    time = datetime.fromisoformat(timestamp)
-                except (TypeError, ValueError):
-                    return
-                if time.tzinfo is None:
-                    time = time.replace(tzinfo=timezone.utc)
-                if identity not in latest or time > latest[identity]:
-                    latest[identity] = time
+                parsed = self._parse_dispatch_time(timestamp)
+                if parsed is not None and (identity not in latest or parsed > latest[identity]):
+                    latest[identity] = parsed
 
             for (value,) in c.execute("SELECT value FROM app_meta WHERE key GLOB 'mobile_last_dispatch:*'"):
                 for identity, folders in json.loads(value).items():
@@ -498,6 +511,71 @@ class MobileDistribution:
                     if record.get('state') == 'written':
                         include(identity, record.get('time'))
             return latest
+        return self.db.submit(read).result()
+
+    @staticmethod
+    def _dispatch_key_to_draft(c):
+        mapping = {}
+        for draft_id, review_id, raw_snapshot, raw_batch in c.execute("""
+            SELECT r.draft_id, r.id, r.snapshot, m.value
+            FROM reviews r
+            JOIN app_meta m ON m.key = 'mobile_live_review:' || r.id
+        """):
+            try:
+                snapshot = json.loads(raw_snapshot)
+                batch = json.loads(raw_batch)
+            except ValueError:
+                continue
+            product_id = (snapshot.get('product', {}).get('external_id') or '').strip()
+            if snapshot.get('publication_mode') == 'manual_no_product':
+                product_id = ''
+            for version in distribution_versions(review_id, batch, product_id):
+                for profile in LIVE_FORMATS:
+                    mapping['mobile_dispatch:' + package_version(version, profile)] = draft_id
+                    converted = sync_package_version(version, profile, 'huawei')
+                    mapping['mobile_dispatch:' + converted] = draft_id
+        return mapping
+
+    def today_account_dispatch_counts(self, day=None):
+        """Count distinct notes dispatched to each phone account on the target Beijing date."""
+        if day is None:
+            current = self._parse_dispatch_time(now()) or datetime.now(timezone.utc)
+            target_day = current.astimezone(BEIJING).date()
+        else:
+            target_day = day
+
+        def read(c):
+            counted = {}
+            seen_timestamps = set()
+            for key, value in c.execute("SELECT key, value FROM app_meta WHERE key GLOB 'mobile_last_dispatch:*'"):
+                draft_id = key.removeprefix('mobile_last_dispatch:')
+                for identity, folders in json.loads(value).items():
+                    for timestamp in folders.values():
+                        parsed = self._parse_dispatch_time(timestamp)
+                        if parsed is not None and parsed.astimezone(BEIJING).date() == target_day:
+                            counted.setdefault(identity, set()).add(('draft', draft_id))
+                            seen_timestamps.add((identity, timestamp))
+            version_to_draft = None
+            # Older versions did not always save a per-note history entry.
+            for key, value in c.execute("SELECT key, value FROM app_meta WHERE key GLOB 'mobile_dispatch:*'"):
+                for identity, record in json.loads(value).items():
+                    timestamp = record.get('time')
+                    if record.get('state') != 'written' or (identity, timestamp) in seen_timestamps:
+                        continue
+                    parsed = self._parse_dispatch_time(timestamp)
+                    if parsed is None or parsed.astimezone(BEIJING).date() != target_day:
+                        continue
+                    draft_id = record.get('draft_id')
+                    if not draft_id:
+                        if version_to_draft is None:
+                            version_to_draft = self._dispatch_key_to_draft(c)
+                        draft_id = version_to_draft.get(key)
+                    if draft_id:
+                        counted.setdefault(identity, set()).add(('draft', draft_id))
+                    else:
+                        counted.setdefault(identity, set()).add(('legacy', key))
+            return {identity: len(items) for identity, items in counted.items()}
+
         return self.db.submit(read).result()
 
     def latest_account_publications(self):
@@ -546,12 +624,12 @@ class MobileDistribution:
             if profile not in LIVE_FORMATS:
                 raise ValueError('手机设置中的 Live 格式无效。')
             conversion = distribution_format(profile, assigned)
-            delivery_version = sync_package_version(version, profile)
+            delivery_version = sync_package_version(version, profile, assigned)
             record_key = 'mobile_dispatch:' + delivery_version
             records = get_meta(c, record_key, {})
             results = []
             for account in selected:
-                result = dict(name=account['name'], folder=account['folder'], time=now())
+                result = dict(name=account['name'], folder=account['folder'], time=now(), draft_id=key)
                 cached = records.get(account['id'], {})
                 cached_hashes = cached.get('media_hashes') if cached.get('folder') == account['folder'] else None
                 try:

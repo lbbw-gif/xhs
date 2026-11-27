@@ -216,23 +216,22 @@ class MobileDistributionDialog(QDialog):
         chosen = self.selected()
         self.accounts.clear()
         history = self.service.latest_account_dispatches()
-        publications = self.service.latest_account_publications()
+        today_counts = self.service.today_account_dispatch_counts()
         accounts = sorted(self.service.accounts(), key=lambda a: (
             history[a['id']].timestamp() if a['id'] in history else float('-inf')
         ), reverse=True)
         for account in accounts:
             time = history.get(account['id'])
             last = time.astimezone(BEIJING).strftime('%Y-%m-%d %H:%M:%S') if time else '暂无记录'
-            published = publications.get(account['id'])
-            last_published = published.astimezone(BEIJING).strftime('%Y-%m-%d %H:%M:%S') if published else '暂无采集记录'
+            today_count = today_counts.get(account['id'], 0)
             format_label = LIVE_FORMATS.get(live_format(account), '未识别')
             item = QListWidgetItem(
-                f'{account["name"]} · {format_label}\n账号上次发布：{last_published} · 账号上次分发：{last}\n{account["folder"]}')
+                f'{account["name"]} · {format_label}\n账号上次分发：{last} · 今日分发：{today_count} 篇')
             item.setToolTip(item.text())
             item.setData(Qt.UserRole, account)
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if account in chosen else Qt.Unchecked)
             self.accounts.addItem(item)
-        self.hint.setText('发布时间来自千帆采集。手机端接收进度可在微力同步查看。' if self.accounts.count()
+        self.hint.setText('今日分发数量按北京时间当天统计（包含扫码领取与目录分发）。' if self.accounts.count()
                           else '请先添加手机，软件会自动创建专属同步文件夹。')
         self.update_button()

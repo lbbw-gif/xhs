@@ -163,6 +163,50 @@ def test_download_preserves_selected_live_container(confirmed, profile):
     assert not Path(pickup.directory.name).exists()
 
 
+def test_pickup_huawei_cache_for_universal_phone_rewrites_xiaomi_exif(scene):
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    output = live_ready(library, track, key, profile='huawei')
+    source = output / '01_MP.jpg'
+    cover, video = split_motion_photo(source.read_bytes())
+    with Image.open(io.BytesIO(cover)) as image, io.BytesIO() as seeded:
+        exif = Image.Exif()
+        exif[271] = 'HONOR'
+        exif[272] = 'REA-AN00'
+        image.save(seeded, 'JPEG', exif=exif)
+        write_motion_photo(output, '01', 'huawei', seeded.getvalue(), video, 3, None)
+    live = NoteAndroidLive(library, key)
+    receipt = live.saved_batch()
+    receipt['files'][source.name] = sha(source)
+    write_json(live.receipt, receipt)
+
+    original = source.read_bytes()
+    original_cover, original_video = split_motion_photo(original)
+    with Image.open(io.BytesIO(original_cover)) as image:
+        assert (image.getexif()[271], image.getexif()[272]) == ('HONOR', 'REA-AN00')
+
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'], live_motion=MOTION)
+    distribution = MobileDistribution(library)
+    account = distribution.save_account('小米手机')
+    pickup = distribution.prepare_pickup(track, key, MOTION, account)
+    origin = PickupServer(pickup, lambda: distribution.pickup_current(pickup))
+    try:
+        status, _, received = request(origin, origin.prefix + 'download/1')
+        assert status == 200
+        assert b'GCamera:MotionPhoto=' in received
+        assert b'LIVE_' not in received[-60:]
+        cover, video = split_motion_photo(received)
+        assert video == original_video
+        with Image.open(io.BytesIO(cover)) as actual:
+            assert (actual.getexif()[271], actual.getexif()[272]) == ('Xiaomi', 'Xiaomi 17 Pro')
+        assert source.read_bytes() == original
+    finally:
+        origin.close()
+        pickup.close()
+
+
 def test_changed_copy_and_expiry_revoke_link(confirmed):
     distribution, context, account, _ = confirmed
     pickup = distribution.prepare_pickup(*context, account)

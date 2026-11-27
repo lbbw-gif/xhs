@@ -467,9 +467,7 @@ def enqueue_ad_plan(payload, settings):
 def enqueue_ad_sync(settings):
     return _enqueue_ad_mailbox_job(
         'ad_sync_plans',
-        {
-            'store': str(settings.get('store') or '').strip(),
-        },
+        {},
         settings,
         timeout_seconds=180,
     )
@@ -498,6 +496,7 @@ def enqueue_ad_append(payload, settings):
             'plan_id': payload['plan_id'],
             'remote_plan_id': remote_plan_id,
             'plan_name': str(payload.get('plan_name') or '').strip(),
+            'delivery_mode': str(payload.get('delivery_mode') or '托管plus').strip(),
             'edit_url': edit_url,
             'items': items,
             'pin_comment_component': bool(payload.get('pin_comment_component')),

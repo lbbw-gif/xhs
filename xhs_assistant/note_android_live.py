@@ -28,6 +28,16 @@ HUAWEI_PRESETS = "honor_rea_an00_camera_presets.json"
 GPS_METADATA_VERSION = 2
 
 
+def normalize_camera_presets(presets):
+    """Ensure 20 presets and normalize hardware lens tags to the dominant lens."""
+    if len(presets) != 20:
+        raise ValueError("对应机型的拍摄预设须包含 20 组。")
+    # The most frequent sampled lens configuration represents this device.
+    configurations = Counter(tuple(row[tag] for tag in HARDWARE_TAGS) for row in presets)
+    hardware = dict(zip(HARDWARE_TAGS, configurations.most_common(1)[0][0]))
+    return tuple({**row, **hardware} for row in presets)
+
+
 def image_signature(snapshot):
     return [[row["id"], row["adopted_version_id"], row["sha256"]] for row in snapshot]
 
@@ -260,13 +270,7 @@ class NoteAndroidLive:
         reused = self._reusable(self.saved_batch(), signature, names, previous_output)
         if not reused and not (ffmpeg.is_file() and exiftool.is_file()):
             raise ValueError("FFmpeg 或 ExifTool 缺失，请检查程序目录。")
-        presets = load_camera_presets(presets_path)
-        if len(presets) != 20:
-            raise ValueError("对应机型的拍摄预设须包含 20 组。")
-        # The most frequent sampled lens configuration represents this device.
-        configurations = Counter(tuple(row[tag] for tag in HARDWARE_TAGS) for row in presets)
-        hardware = dict(zip(HARDWARE_TAGS, configurations.most_common(1)[0][0]))
-        presets = tuple({**row, **hardware} for row in presets)
+        presets = normalize_camera_presets(load_camera_presets(presets_path))
         options = BatchOptions("image", DURATION, motion, (profile,), camera_presets=presets)
         with TemporaryDirectory(prefix="batch-", dir=self.work) as temp:
             staged = Path(temp) / "output"

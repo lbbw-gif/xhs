@@ -6,6 +6,22 @@ const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
 const compact = value => String(value || '').replace(/\s+/g, '');
 const textOf = node => clean(node?.innerText ?? node?.textContent ?? '');
 
+function normalizeDeliveryMode(value) {
+  const c = compact(value).toLowerCase();
+  if (c === '托管plus') return '托管plus';
+  if (c === '托管') return '托管';
+  return '';
+}
+
+function normalizeApiDeliveryMode(value) {
+  const text = normalizeDeliveryMode(value);
+  if (text) return text;
+  const num = Number(value);
+  if (num === 3) return '托管plus';
+  if (num === 2) return '托管';
+  return '';
+}
+
 function sameNumericValue(actual, expected) {
   const a = clean(actual);
   const b = clean(expected);
@@ -73,6 +89,7 @@ function findButton(root, label, {allowPrefix = false} = {}) {
         return ![...node.children].some(child => visible(child) && textOf(child) === label);
       }
       if (allowPrefix && t.startsWith(label + ' ')) {
+        if (label === '托管' && compact(t).toLowerCase().includes('plus')) return false;
         return node.tagName === 'BUTTON' || node.classList?.contains('d-button') || node.getAttribute?.('role') === 'button';
       }
       return false;
@@ -505,7 +522,7 @@ async function fillBatchNoteIds(modal, noteIds) {
   }
 }
 
-async function addProducts(items) {
+async function addProducts(items, {expectNewContentSection = true} = {}) {
   const goodsForm = findFormByHeading('选择商品');
   if (!goodsForm) throw Error('找不到「选择商品」区块。');
   const openBtn = findButton(goodsForm, '添加商品');
@@ -563,13 +580,43 @@ async function addProducts(items) {
   if (!confirmBtn || isDisabled(confirmBtn)) throw Error('「添加商品」抽屉中的「确认添加」不可点击。');
   triggerClick(confirmBtn);
 
-  const contentForm = await waitFor(() => findFormByHeading('投放内容'), 10000, 250);
+  const isAttached = el => {
+    let cur = el;
+    while (cur) {
+      if (cur === document.body) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  const drawerClosed = await waitFor(
+    () => !findVisibleOverlay('添加商品', '确认添加') && (!isAttached(drawer) || !visible(drawer)),
+    8000,
+    200,
+  );
+  if (!drawerClosed) throw Error('「添加商品」抽屉点击确认后未能关闭。');
+
+  if (!expectNewContentSection) {
+    const goodsUpdated = await waitFor(
+      () => added.every(pid => textOf(findFormByHeading('选择商品') || goodsForm).includes(pid)),
+      4000,
+      200,
+    );
+    if (!goodsUpdated) {
+      throw Error(`已点击「确认添加」，但「选择商品」区块未出现新增商品（${added.join('、')}），已中止以防误改。`);
+    }
+  }
+  const contentForm = await waitFor(() => findFormByHeading('投放内容'), expectNewContentSection ? 10000 : 4000, 250);
   if (!contentForm) throw Error('添加商品后未出现「投放内容」区块。');
   await pause(SECTION_DELAY);
   return {contentForm, added};
 }
 
-async function addNotesForProducts(contentForm, items, smartNotes, {touchSmartNotes = true} = {}) {
+async function addNotesForProducts(
+  contentForm,
+  items,
+  smartNotes,
+  {touchSmartNotes = true, selectProductInDrawer = null} = {},
+) {
   const beforeContentText = textOf(findFormByHeading('投放内容') || contentForm);
   if (touchSmartNotes) {
     await setCheckboxByLabel(contentForm, '智能优选账户笔记', Boolean(smartNotes), {optional: true});
@@ -582,10 +629,11 @@ async function addNotesForProducts(contentForm, items, smartNotes, {touchSmartNo
   if (!drawer) throw Error('「添加笔记」抽屉未能打开。');
   await pause(SECTION_DELAY);
 
+  const shouldSelectProduct = selectProductInDrawer !== null ? Boolean(selectProductInDrawer) : items.length > 1;
   const rawReports = [];
   for (const item of items) {
     const pid = item.product_id;
-    if (items.length > 1) {
+    if (shouldSelectProduct) {
       const candidates = [...drawer.querySelectorAll('div, li, button, span, p')].filter(
         el => visible(el) && textOf(el).includes(pid) &&
           ![...el.children].some(child => visible(child) && textOf(child).includes(pid))
@@ -1193,15 +1241,43 @@ async function fetchCampaignDetail(campaignId) {
     ? data.creativityConfig.creativityList
     : [];
   const spuIds = [];
+  const productNotes = {};
   const noteIds = [];
   const seenNotes = new Set();
+  const registerSpu = rawSpu => {
+    const s = String(rawSpu || '').trim();
+    if (!HEX24_RE.test(s)) return '';
+    if (!spuIds.includes(s)) spuIds.push(s);
+    if (!productNotes[s]) productNotes[s] = [];
+    return s;
+  };
+  for (const list of [data?.productList, data?.spuList, data?.baseConfig?.spuIdList, data?.spuConfig?.spuList]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      registerSpu(typeof entry === 'string' ? entry : (entry?.spuId || entry?.productId || entry?.id));
+    }
+  }
   for (const item of creatives) {
-    const rawSpu = String(item?.spuId || item?.multiSpuList?.[0]?.spuId || '').trim();
-    if (HEX24_RE.test(rawSpu) && !spuIds.includes(rawSpu)) spuIds.push(rawSpu);
+    const itemSpus = [];
+    const primarySpu = registerSpu(item?.spuId);
+    if (primarySpu) itemSpus.push(primarySpu);
+    if (Array.isArray(item?.multiSpuList)) {
+      for (const entry of item.multiSpuList) {
+        const s = registerSpu(typeof entry === 'string' ? entry : (entry?.spuId || entry?.productId || entry?.id));
+        if (s && !itemSpus.includes(s)) itemSpus.push(s);
+      }
+    }
     const rawNote = String(item?.noteId || '').trim();
-    if (HEX24_RE.test(rawNote) && !seenNotes.has(rawNote)) {
-      seenNotes.add(rawNote);
-      noteIds.push(rawNote);
+    if (HEX24_RE.test(rawNote)) {
+      if (!seenNotes.has(rawNote)) {
+        seenNotes.add(rawNote);
+        noteIds.push(rawNote);
+      }
+      for (const spu of itemSpus) {
+        if (!productNotes[spu].includes(rawNote)) {
+          productNotes[spu].push(rawNote);
+        }
+      }
     }
   }
   return {
@@ -1210,6 +1286,8 @@ async function fetchCampaignDetail(campaignId) {
     deliveryMode: base.deliveryMode,
     productId: spuIds[0] || '',
     productIds: spuIds,
+    productCount: spuIds.length,
+    productNotes,
     noteIds,
     noteCount: noteIds.length,
   };
@@ -1322,19 +1400,6 @@ function findNextPageButton() {
   return candidates[0] || null;
 }
 
-function matchesExpectedStore(expectedStore) {
-  const target = clean(expectedStore);
-  if (!target) return true;
-  if (textOf(document.body).includes(target)) return true;
-  const nodes = [...document.querySelectorAll('[title], [aria-label]')];
-  return nodes.some(el => {
-    if (!visible(el)) return false;
-    const title = clean(el.getAttribute?.('title') || '');
-    const aria = clean(el.getAttribute?.('aria-label') || '');
-    return title.includes(target) || aria.includes(target);
-  });
-}
-
 async function runSyncPlansJob(job) {
   if (!location.pathname.startsWith('/cf/ad/manage')) {
     return {state: 'failed', reason: '未进入乘风标准推广列表页，请检查 Edge 登录状态。', plans: []};
@@ -1348,15 +1413,6 @@ async function runSyncPlansJob(job) {
 
   if (!loaded) {
     return {state: 'failed', reason: '乘风标准推广列表加载超时，请检查 Edge 登录状态。', plans: []};
-  }
-
-  const expectedStore = clean(job?.store);
-  if (expectedStore && !matchesExpectedStore(expectedStore)) {
-    return {
-      state: 'failed',
-      reason: `当前乘风页面未匹配到已绑定店铺「${expectedStore}」，请确认 Edge 登录的是正确店铺后重试。`,
-      plans: [],
-    };
   }
 
   const allRows = [];
@@ -1415,16 +1471,18 @@ async function runSyncPlansJob(job) {
     };
   }
 
-  const plusRows = allRows.filter(row => clean(row.delivery_mode).toLowerCase() === '托管plus');
-  const plans = new Array(plusRows.length);
+  const targetRows = allRows
+    .map(row => ({row, mode: normalizeDeliveryMode(row.delivery_mode)}))
+    .filter(entry => Boolean(entry.mode));
+  const plans = new Array(targetRows.length);
   let detailFailedCount = 0;
   let cursor = 0;
-  const workerCount = Math.min(4, plusRows.length);
+  const workerCount = Math.min(4, targetRows.length);
   await Promise.all(
     Array.from({length: workerCount}, async () => {
-      while (cursor < plusRows.length) {
+      while (cursor < targetRows.length) {
         const index = cursor++;
-        const row = plusRows[index];
+        const {row, mode} = targetRows[index];
         let detail = null;
         try {
           detail = await fetchCampaignDetail(row.remote_plan_id);
@@ -1437,7 +1495,10 @@ async function runSyncPlansJob(job) {
           remote_plan_id: row.remote_plan_id,
           plan_name: detail?.campaignName || row.plan_name,
           product_id: detail?.productId || '',
-          delivery_mode: '托管plus',
+          product_ids: detail?.productIds || [],
+          product_count: detail ? detail.productCount : 0,
+          product_notes: detail?.productNotes || {},
+          delivery_mode: mode,
           status: row.status,
           note_ids: detail?.noteIds || [],
           note_count: detail ? detail.noteCount : 0,
@@ -1449,7 +1510,7 @@ async function runSyncPlansJob(job) {
     }),
   );
 
-  if (plusRows.length > 0 && detailFailedCount === plusRows.length) {
+  if (targetRows.length > 0 && detailFailedCount === targetRows.length) {
     return {
       state: 'failed',
       reason: '无法读取乘风计划详情（接口异常或登录已失效），已中止以避免覆盖本地缓存，请检查登录后重试。',
@@ -1460,13 +1521,15 @@ async function runSyncPlansJob(job) {
   const partialSuffix = detailFailedCount > 0
     ? `（另有 ${detailFailedCount} 条详情读取失败，已保留原缓存）`
     : '';
+  const plusCount = plans.filter(p => p.delivery_mode === '托管plus').length;
+  const managedCount = plans.filter(p => p.delivery_mode === '托管').length;
 
   return {
     state: 'synced',
     plans,
     total_scanned: allRows.length,
     detail_failed: detailFailedCount,
-    reason: `已同步 ${plans.length} 条托管plus计划（共扫描 ${allRows.length} 条标准推广计划）。${partialSuffix}`,
+    reason: `已同步 ${plusCount} 条托管plus计划、${managedCount} 条托管计划（共扫描 ${allRows.length} 条标准推广计划）。${partialSuffix}`,
   };
 }
 
@@ -1515,25 +1578,9 @@ async function runAppendNotesJob(job) {
     return {state: 'failed', reason: '计划编辑页表单未加载完成，请检查 Edge 登录状态。', evidence};
   }
 
-  const items = Array.isArray(job.items) ? job.items : [];
-  if (items.length !== 1) {
-    return {state: 'failed', reason: '追加任务仅支持单商品托管plus计划。', evidence};
-  }
-  const targetItem = items[0];
-  const targetPid = String(targetItem.product_id || '').trim();
-  const requestedNotes = [...new Set((targetItem.note_ids || []).map(n => String(n).trim()).filter(Boolean))];
-  if (!HEX24_RE.test(targetPid) || !requestedNotes.length) {
-    return {state: 'failed', reason: '追加任务缺少有效的商品 ID 或笔记 ID。', evidence};
-  }
-
   const {goodsForm, contentForm} = formsReady;
-  if (!textOf(goodsForm).includes(targetPid)) {
-    return {
-      state: 'failed',
-      reason: `编辑页商品 ID 与目标任务不一致（期望 ${targetPid}），已中止以防误改。`,
-      evidence,
-    };
-  }
+  const rawItems = Array.isArray(job.items) ? job.items : [];
+  const isManaged = normalizeDeliveryMode(job.delivery_mode) === '托管';
 
   let detail = null;
   try {
@@ -1541,31 +1588,126 @@ async function runAppendNotesJob(job) {
   } catch {
     detail = null;
   }
-  if (detail?.productIds?.length > 1) {
-    return {
-      state: 'failed',
-      reason: `线上计划包含多个商品（${detail.productIds.length} 个），当前仅支持单商品托管plus计划追加，已中止以防误改。`,
-      evidence,
-    };
-  }
-  if (detail?.productId && detail.productId !== targetPid) {
-    return {
-      state: 'failed',
-      reason: `线上计划商品 ID 校验不一致（线上 ${detail.productId}，期望 ${targetPid}），已中止以防误改。`,
-      evidence,
-    };
+
+  let normalizedItems = [];
+  const existingProductIds = new Set();
+
+  if (!isManaged) {
+    const remoteMode = detail ? normalizeApiDeliveryMode(detail.deliveryMode) : '';
+    if (remoteMode && remoteMode !== '托管plus') {
+      return {
+        state: 'failed',
+        reason: `线上计划投放模式为「${remoteMode}」，与「托管plus」追加任务不一致，已中止以防误改。`,
+        evidence,
+      };
+    }
+    if (rawItems.length !== 1) {
+      return {state: 'failed', reason: '追加任务仅支持单商品托管plus计划。', evidence};
+    }
+    const targetItem = rawItems[0];
+    const targetPid = String(targetItem.product_id || '').trim();
+    const requestedNotes = [...new Set((targetItem.note_ids || []).map(n => String(n).trim()).filter(Boolean))];
+    if (!HEX24_RE.test(targetPid) || !requestedNotes.length) {
+      return {state: 'failed', reason: '追加任务缺少有效的商品 ID 或笔记 ID。', evidence};
+    }
+    if (!textOf(goodsForm).includes(targetPid)) {
+      return {
+        state: 'failed',
+        reason: `编辑页商品 ID 与目标任务不一致（期望 ${targetPid}），已中止以防误改。`,
+        evidence,
+      };
+    }
+    if (detail?.productIds?.length > 1) {
+      return {
+        state: 'failed',
+        reason: `线上计划包含多个商品（${detail.productIds.length} 个），当前仅支持单商品托管plus计划追加，已中止以防误改。`,
+        evidence,
+      };
+    }
+    if (detail?.productId && detail.productId !== targetPid) {
+      return {
+        state: 'failed',
+        reason: `线上计划商品 ID 校验不一致（线上 ${detail.productId}，期望 ${targetPid}），已中止以防误改。`,
+        evidence,
+      };
+    }
+    existingProductIds.add(targetPid);
+    normalizedItems = [{product_id: targetPid, note_ids: requestedNotes}];
+  } else {
+    if (!rawItems.length || rawItems.length > 18) {
+      return {state: 'failed', reason: `普通托管追加任务商品数须在 1 到 18 之间（实际 ${rawItems.length}）。`, evidence};
+    }
+    const seenPids = new Set();
+    for (const rawItem of rawItems) {
+      const pid = String(rawItem?.product_id || '').trim();
+      const noteIds = [...new Set((rawItem?.note_ids || []).map(n => String(n).trim()).filter(Boolean))];
+      if (!HEX24_RE.test(pid) || seenPids.has(pid) || !noteIds.length || noteIds.some(n => !HEX24_RE.test(n))) {
+        return {state: 'failed', reason: '追加任务缺少有效的商品 ID 或笔记 ID。', evidence};
+      }
+      seenPids.add(pid);
+      normalizedItems.push({product_id: pid, note_ids: noteIds});
+    }
+    if (!detail) {
+      return {
+        state: 'failed',
+        reason: '未能读取线上托管计划详情（接口异常或登录已失效），无法确认当前商品数量与投放模式，已中止以防误改。',
+        evidence,
+      };
+    }
+    const remoteMode = normalizeApiDeliveryMode(detail.deliveryMode);
+    if (remoteMode && remoteMode !== '托管') {
+      return {
+        state: 'failed',
+        reason: `线上计划投放模式为「${remoteMode}」，与普通「托管」追加任务不一致，已中止以防误改。`,
+        evidence,
+      };
+    }
+    for (const pid of detail?.productIds || []) {
+      if (HEX24_RE.test(pid)) existingProductIds.add(pid);
+    }
+    const goodsText = textOf(goodsForm);
+    for (const match of goodsText.match(/(?<![0-9a-f])[0-9a-f]{24}(?![0-9a-f])/g) || []) {
+      existingProductIds.add(match);
+    }
   }
 
   const existingNoteSet = collectExistingNoteIdsFromDom(contentForm);
   if (detail?.noteIds) {
     for (const nid of detail.noteIds) existingNoteSet.add(nid);
   }
-  const pendingNotes = requestedNotes.filter(nid => !existingNoteSet.has(nid));
-  const skippedExisting = requestedNotes.filter(nid => existingNoteSet.has(nid));
-  evidence.products = [targetPid];
+  const skippedExisting = [];
+  const pendingItems = [];
+  for (const item of normalizedItems) {
+    const fresh = [];
+    for (const nid of item.note_ids) {
+      if (existingNoteSet.has(nid)) {
+        if (!skippedExisting.includes(nid)) skippedExisting.push(nid);
+      } else {
+        fresh.push(nid);
+      }
+    }
+    if (fresh.length) {
+      pendingItems.push({product_id: item.product_id, note_ids: fresh});
+    }
+  }
+
+  const newProductItems = isManaged
+    ? pendingItems.filter(it => !existingProductIds.has(it.product_id))
+    : [];
+  if (isManaged && existingProductIds.size + newProductItems.length > 18) {
+    return {
+      state: 'failed',
+      reason: `线上托管计划已有 ${existingProductIds.size} 个商品，本次新增 ${newProductItems.length} 个商品后将超过 18 个上限，已中止以防误改。`,
+      evidence,
+    };
+  }
+
+  evidence.products = pendingItems.length
+    ? pendingItems.map(it => it.product_id)
+    : normalizedItems.map(it => it.product_id);
   evidence.skipped_existing = skippedExisting;
 
-  if (!pendingNotes.length) {
+  if (!pendingItems.length) {
     return {
       state: 'published',
       reason: '所选笔记已全部存在于该线上计划中，无需重复追加。',
@@ -1586,12 +1728,20 @@ async function runAppendNotesJob(job) {
     creativeSectionBefore ? findCreativeTabs(creativeSectionBefore).map(t => t.index) : []
   );
 
-  // Append notes only: never touch basic config, bid, budget, targeting, plan name, AI optimize, or smart_notes.
+  // Append products (when 托管 includes new products) & notes only: never touch budget, bid, targeting, plan name, AI optimize, or smart_notes.
+  if (newProductItems.length) {
+    const prodRes = await addProducts(newProductItems, {expectNewContentSection: false});
+    evidence.added_products = prodRes.added;
+  }
+  const totalProductsAfter = new Set([
+    ...existingProductIds,
+    ...newProductItems.map(it => it.product_id),
+  ]).size;
   evidence.notes = await addNotesForProducts(
-    contentForm,
-    [{...targetItem, note_ids: pendingNotes}],
+    findFormByHeading('投放内容') || contentForm,
+    pendingItems,
     false,
-    {touchSmartNotes: false},
+    {touchSmartNotes: false, selectProductInDrawer: totalProductsAfter > 1},
   );
 
   if (job.pin_comment_component) {

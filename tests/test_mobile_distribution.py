@@ -105,7 +105,10 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
     dialog = MobileDistributionDialog(None, distribution, '另一商品的笔记')
     assert '账号上次分发：20' in dialog.accounts.item(0).text()
-    assert '账号上次分发：暂无记录' in dialog.accounts.item(1).text()
+    assert '今日分发：1 篇' in dialog.accounts.item(0).text()
+    assert '账号上次分发：暂无记录 · 今日分发：0 篇' in dialog.accounts.item(1).text()
+    assert '账号上次发布' not in dialog.accounts.item(0).text()
+    assert a['folder'] not in dialog.accounts.item(0).text()
     assert not list(roots[1].iterdir()) and not list(roots[2].iterdir())
     existing, = distribution.distribute(*context, [a])
     retry, = distribution.distribute(*context, [b])
@@ -120,7 +123,7 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
     assert [dialog.accounts.item(i).data(Qt.UserRole)['id'] for i in range(3)] == [
         b['id'], a['id'], c['id'],
     ]
-    assert '账号上次分发：暂无记录' in dialog.accounts.item(2).text()
+    assert '账号上次分发：暂无记录 · 今日分发：0 篇' in dialog.accounts.item(2).text()
     dialog.close()
     sent = Path(first['path'])
     assert sent != old_path and old_path.is_dir()
@@ -351,7 +354,10 @@ def test_huawei_base_can_be_distributed_to_any_phone_after_account_selection(sce
     dialog = MobileDistributionDialog(None, service, '准备分发')
     try:
         assert dialog.accounts.count() == 3
-        assert '账号上次发布：2026-11-17 15:02:33' in dialog.accounts.item(1).text()
+        text = dialog.accounts.item(1).text()
+        assert '账号上次分发：暂无记录 · 今日分发：0 篇' in text
+        assert '账号上次发布' not in text
+        assert xiaomi['folder'] not in text
     finally:
         dialog.close()
     original = (output/'01_MP.jpg').read_bytes()
@@ -364,10 +370,19 @@ def test_huawei_base_can_be_distributed_to_any_phone_after_account_selection(sce
     assert b'GCamera:MotionPhoto=' in universal
     from io import BytesIO
     from PIL import Image
+    from xhs_assistant.android_photo_metadata import PRESET_TAGS, _read, load_camera_presets
+    from xhs_assistant.note_android_live import normalize_camera_presets, tool_paths
     huawei_cover, huawei_video = split_motion_photo((Path(direct['path'])/'01_MP.jpg').read_bytes())
     assert huawei_video == split_motion_photo(original)[1]
     with Image.open(BytesIO(huawei_cover)) as picture:
         assert picture.getexif()[272] == 'REA-AN00'
+    _, exiftool, presets_path = tool_paths()
+    actual = _read(exiftool, Path(converted['path']).parent, str(Path(converted['path'])/'01_MP.jpg'),
+                   [f'-EXIF:{tag}' for tag in PRESET_TAGS])
+    assert (actual['Make'], actual['Model']) == ('Xiaomi', 'Xiaomi 17 Pro')
+    xiaomi_presets = normalize_camera_presets(load_camera_presets(presets_path))
+    assert any(actual == {**preset, **{tag: pytest.approx(preset[tag], rel=1e-4) for tag in PRESET_TAGS[2:]}}
+               for preset in xiaomi_presets)
     assert original == (output/'01_MP.jpg').read_bytes()
     assert service.distribute(*context, [xiaomi])[0]['state'] == 'existing'
 
@@ -443,3 +458,166 @@ def test_nickname_binding_keeps_stable_identity_and_recovers_version_receipt(sce
         reconcile(c)
     library.db.submit(renamed).result()
     assert library.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (note,)) == [{'draft_id': key}]
+
+
+def test_today_account_dispatch_counts_and_dialog_display(scene, monkeypatch):
+    from datetime import date
+    from test_production_ui import APP
+    from xhs_assistant.mobile_distribution import set_meta
+    from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
+
+    _, library, *_ = scene
+    service = MobileDistribution(library)
+    phone_a = service.save_account('小米k50')
+    phone_b = service.save_account('华为90')
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: '2026-11-27T13:15:00+08:00')
+
+    def seed(c):
+        # 2026-11-27 Beijing time (UTC+8):
+        # - draft1 -> phone_a (UTC 2026-11-26T16:30:00+00:00 == 2026-11-27 00:30:00+08:00)
+        # - draft2 -> phone_a across two folders/timestamps (same draft must count once)
+        # - draft3 -> phone_a yesterday (UTC 2026-11-26T15:59:59+00:00 == 2026-11-26 23:59:59+08:00)
+        # - legacy1 -> phone_a today, plus duplicate timestamp matching draft1 (must not double count)
+        # - draft2 -> phone_b today
+        set_meta(c, 'mobile_last_dispatch:draft1', {
+            phone_a['id']: {phone_a['folder']: '2026-11-26T16:30:00+00:00'},
+        })
+        set_meta(c, 'mobile_last_dispatch:draft2', {
+            phone_a['id']: {
+                phone_a['folder']: '2026-11-27T10:00:00+08:00',
+                phone_a['folder'] + '-alt': '2026-11-27T11:00:00+08:00',
+            },
+            phone_b['id']: {phone_b['folder']: '2026-11-27T09:00:00+08:00'},
+        })
+        set_meta(c, 'mobile_last_dispatch:draft3', {
+            phone_a['id']: {phone_a['folder']: '2026-11-26T15:59:59+00:00'},
+        })
+        set_meta(c, 'mobile_dispatch:legacy-same-ts', {
+            phone_a['id']: {'state': 'written', 'time': '2026-11-26T16:30:00+00:00'},
+        })
+        set_meta(c, 'mobile_dispatch:legacy-extra', {
+            phone_a['id']: {'state': 'written', 'time': '2026-11-27T12:00:00+08:00'},
+            phone_b['id']: {'state': 'failed', 'time': '2026-11-27T12:30:00+08:00'},
+        })
+
+    library.db.submit(seed).result()
+    assert service.today_account_dispatch_counts() == {phone_a['id']: 3, phone_b['id']: 1}
+    assert service.today_account_dispatch_counts(date(2026, 11, 26)) == {phone_a['id']: 1}
+
+    dialog = MobileDistributionDialog(None, service, '测试统计')
+    try:
+        items = [dialog.accounts.item(i).text() for i in range(dialog.accounts.count())]
+        assert items == [
+            '小米k50 · 安卓通用\n账号上次分发：2026-11-27 12:00:00 · 今日分发：3 篇',
+            '华为90 · 安卓通用\n账号上次分发：2026-11-27 09:00:00 · 今日分发：1 篇',
+        ]
+        assert phone_a['folder'] not in items[0]
+        assert '账号上次发布' not in items[0]
+    finally:
+        dialog.close()
+
+
+def test_huawei_to_universal_version_bump_ignores_pre_upgrade_directory(scene):
+    from io import BytesIO
+    from PIL import Image
+    from xhs_assistant.android_motion import split_motion_photo
+    from xhs_assistant.library import sha
+    from xhs_assistant.mobile_distribution import set_meta
+
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    output = live_ready(library, track, key, profile='huawei')
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'])
+    service = MobileDistribution(library)
+    xiaomi = service.save_account('小米手机')
+    context = (track, key, '缓慢放大')
+
+    current = library.db.submit(lambda c: service._confirmed(c, *context, verify=False)).result()
+    _, files, hashes, legacy_version, product_id, _, assigned = current
+    assert assigned == 'huawei'
+
+    legacy_path, _ = MobileDistribution._write_note(
+        Path(xiaomi['folder']),
+        key,
+        snapshot['copy'],
+        files,
+        hashes,
+        legacy_version,
+        product_id,
+    )
+    legacy_hashes = {name: sha(legacy_path / name) for name in hashes}
+    library.db.submit(lambda c: set_meta(c, 'mobile_dispatch:' + legacy_version, {
+        xiaomi['id']: {
+            'folder': xiaomi['folder'],
+            'state': 'written',
+            'time': '2026-11-26T12:00:00+08:00',
+            'media_hashes': legacy_hashes,
+        },
+    })).result()
+
+    written, = service.distribute(*context, [xiaomi])
+    assert written['state'] == 'written'
+    assert Path(written['path']) != legacy_path
+    assert legacy_path.is_dir()
+    cover, _ = split_motion_photo((Path(written['path']) / '01_MP.jpg').read_bytes())
+    with Image.open(BytesIO(cover)) as img:
+        assert (img.getexif()[271], img.getexif()[272]) == ('Xiaomi', 'Xiaomi 17 Pro')
+
+    repeated, = service.distribute(*context, [xiaomi])
+    assert repeated['state'] == 'existing'
+    assert repeated['path'] == written['path']
+    assert service.account_status(*context)[xiaomi['id']]['state'] == 'existing'
+
+
+def test_today_account_dispatch_counts_deduplicates_same_day_re_dispatch_and_pickup(scene, monkeypatch):
+    from xhs_assistant.mobile_distribution import get_meta, set_meta, sync_package_version
+
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    live_ready(library, track, key)
+    review = Review(library)
+    snapshot = review.preview(track, key)['snapshot']
+    review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'])
+    service = MobileDistribution(library)
+    phone_a = service.save_account('小米k50')
+    context = (track, key, '缓慢放大')
+
+    timestamps = iter([
+        '2026-11-27T10:00:00+08:00',  # first directory dispatch
+        '2026-11-27T10:05:00+08:00',  # same-day QR pickup
+        '2026-11-27T11:00:00+08:00',  # same-day edit + re-confirm + re-distribute
+    ])
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: next(timestamps))
+
+    first, = service.distribute(*context, [phone_a])
+    assert first['state'] == 'written'
+
+    # Strip draft_id from the first mobile_dispatch:* record to verify legacy reverse-lookup as well.
+    current_v1 = library.db.submit(lambda c: service._confirmed(c, *context, verify=False)).result()
+    first_dispatch_key = 'mobile_dispatch:' + sync_package_version(current_v1[3], 'universal', current_v1[6])
+
+    def strip_draft_id(c):
+        records = get_meta(c, first_dispatch_key, {})
+        records[phone_a['id']].pop('draft_id', None)
+        set_meta(c, first_dispatch_key, records)
+
+    library.db.submit(strip_draft_id).result()
+
+    pickup = service.prepare_pickup(*context, phone_a)
+    try:
+        service.confirm_pickup(pickup)
+    finally:
+        pickup.close()
+
+    from xhs_assistant.content_progress import ContentProgress
+    Copywriting(library).save(track, key, snapshot['copy_revision'], {'title': '当天微调后的标题'})
+    updated_snapshot = review.preview(track, key)['snapshot']
+    ContentProgress(library).confirm(track, key, 'copy', updated_snapshot['copy_revision'])
+    review.finish(track, key, updated_snapshot['image_revision'], updated_snapshot['copy_revision'])
+    second, = service.distribute(*context, [phone_a])
+    assert second['state'] == 'written'
+
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: '2026-11-27T12:00:00+08:00')
+    assert service.today_account_dispatch_counts() == {phone_a['id']: 1}
