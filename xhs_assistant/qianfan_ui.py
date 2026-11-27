@@ -186,12 +186,14 @@ class QianfanWidget(QWidget):
             root = edge.mailbox()
             extension = settings.get('extension')
             inbox = edge.product_inbox(root, extension, settings['binding'])
+            if extension and edge._source_bridge_enabled():
+                edge.ensure_registered(extension)
             if not edge.owns_product_bridge(root, extension):
                 return
             library = self.host.service
             target = sha256(str(library.root).encode()).hexdigest()
             ready = inbox / 'ready.json'
-            receiver = {'target': target, 'store': settings['store'], 'program': sys.executable}
+            receiver = {'target': target, 'store': settings['store'], 'program': edge.bridge_program(root)}
             if not ready.is_file() or json.loads(ready.read_text(encoding='utf-8')) != receiver:
                 edge.write_json(ready, receiver)
             else:

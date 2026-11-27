@@ -131,11 +131,58 @@ def product_inbox(root, extension, binding):
     return root / 'product-push' / identity
 
 
+def source_python_executable():
+    current = Path(sys.executable)
+    if current.name.lower() == 'pythonw.exe':
+        sibling = current.with_name('python.exe')
+        if sibling.is_file():
+            return str(sibling)
+    return str(current)
+
+
+def source_bridge_command(root=None):
+    return (root or mailbox()) / 'native-host.cmd'
+
+
+def bridge_program(root=None):
+    if getattr(sys, 'frozen', False):
+        return sys.executable
+    return str(source_bridge_command(root))
+
+
+def _source_bridge_enabled():
+    return (
+        not getattr(sys, 'frozen', False)
+        and os.environ.get('XHS_ENABLE_SOURCE_BRIDGE') == '1'
+        and os.environ.get('XHS_OFFLINE_SERVICES') != '1'
+        and 'pytest' not in sys.modules
+    )
+
+
+def _source_bridge_cmd_content():
+    main_script = Path(__file__).resolve().parents[1] / 'main.py'
+    return f'@echo off\r\nchcp 65001 >nul 2>nul\r\n"{source_python_executable()}" "{main_script}" %*\r\n'
+
+
+def _write_source_bridge_cmd(root):
+    cmd_path = source_bridge_command(root)
+    cmd_path.write_bytes(_source_bridge_cmd_content().encode('utf-8'))
+    return str(cmd_path)
+
+
 def owns_product_bridge(root, extension):
+    manifest = root / 'native-host.json'
     if not getattr(sys, 'frozen', False):
-        return True
+        if not manifest.is_file():
+            return True
+        try:
+            registered = json.loads(manifest.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        return (registered.get('path') == bridge_program(root)
+                and registered.get('allowed_origins') == [f'chrome-extension://{extension}/'])
     try:
-        registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
+        registered = json.loads(manifest.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return False
     return (registered.get('path') == sys.executable
@@ -177,7 +224,10 @@ def product_request(root, extension, binding, message):
         if not ready.is_file() or epoch() - ready.stat().st_mtime > 20:
             return {'state': 'unavailable', 'error': '请打开新版小红书助手并确认千帆扩展已绑定。'}
         target = json.loads(ready.read_text(encoding='utf-8'))
-        if getattr(sys, 'frozen', False) and target.get('program') != sys.executable:
+        if getattr(sys, 'frozen', False):
+            if target.get('program') != sys.executable:
+                return {'state': 'unavailable', 'error': '正在切换推送接收程序，请稍后再推送。'}
+        elif (root / 'native-host.json').is_file() and target.get('program') and target.get('program') != bridge_program(root):
             return {'state': 'unavailable', 'error': '正在切换推送接收程序，请稍后再推送。'}
         if method == 'push_store':
             return {'state': 'ready', 'store': target['store']}
@@ -232,17 +282,38 @@ def subscribe(root, extension, binding, source_fd, output):
 def register(extension):
     if not re.fullmatch('[a-p]{32}', extension):
         raise ValueError('请输入 Edge 扩展管理页显示的扩展 ID。')
-    if not getattr(sys, 'frozen', False):
-        raise ValueError('本机消息桥需要使用打包版助手注册。')
     import winreg
     root = mailbox()
     root.mkdir(parents=True, exist_ok=True)
+    host_path = sys.executable if getattr(sys, 'frozen', False) else _write_source_bridge_cmd(root)
     manifest = root / 'native-host.json'
     write_json(manifest, dict(name=HOST, description='千帆商品笔记本机消息桥',
-                              path=sys.executable, type='stdio',
+                              path=host_path, type='stdio',
                               allowed_origins=[f'chrome-extension://{extension}/']))
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Edge\NativeMessagingHosts' + chr(92) + HOST) as key:
         winreg.SetValueEx(key, '', 0, winreg.REG_SZ, str(manifest))
+
+
+def ensure_registered(extension):
+    root = mailbox()
+    expected_path = bridge_program(root)
+    try:
+        registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        registered = {}
+    cmd_ok = True
+    if not getattr(sys, 'frozen', False):
+        cmd_path = source_bridge_command(root)
+        try:
+            cmd_ok = cmd_path.is_file() and cmd_path.read_bytes() == _source_bridge_cmd_content().encode('utf-8')
+        except OSError:
+            cmd_ok = False
+    if (
+        not cmd_ok
+        or registered.get('path') != expected_path
+        or registered.get('allowed_origins') != [f'chrome-extension://{extension}/']
+    ):
+        register(extension)
 
 
 def host():
@@ -306,13 +377,8 @@ def enqueue(target, settings):
         existing = json.loads(current.read_text(encoding='utf-8'))
         if moment < datetime.fromisoformat(existing['expires']):
             raise ValueError('已有千帆采集正在进行。')
-    if getattr(sys, 'frozen', False):
-        try:
-            registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
-        except FileNotFoundError:
-            registered = {}
-        if registered.get('path') != sys.executable or registered.get('allowed_origins') != [f'chrome-extension://{extension}/']:
-            register(extension)
+    if getattr(sys, 'frozen', False) or _source_bridge_enabled():
+        ensure_registered(extension)
     job = dict(id=uuid4().hex, target=target.isoformat(), store=settings['store'],
                extension=extension, binding=binding, history=target < moment.date() - timedelta(days=1),
                expires=(moment + timedelta(minutes=3)).isoformat())
@@ -355,13 +421,8 @@ def _enqueue_ad_mailbox_job(kind, body, settings, *, timeout_seconds):
             existing_expires = None
         if existing_expires and moment < existing_expires and not ad_result_path(root, existing['id']).exists():
             raise ValueError('已有推广任务正在 Edge 中执行，请等待当前任务完成。')
-    if getattr(sys, 'frozen', False):
-        try:
-            registered = json.loads((root / 'native-host.json').read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            registered = {}
-        if registered.get('path') != sys.executable or registered.get('allowed_origins') != [f'chrome-extension://{extension}/']:
-            register(extension)
+    if getattr(sys, 'frozen', False) or _source_bridge_enabled():
+        ensure_registered(extension)
     job = dict(
         id=uuid4().hex,
         kind=kind,

@@ -1,6 +1,7 @@
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-const STEP_DELAY = typeof __AD_FAST_TEST__ !== 'undefined' && __AD_FAST_TEST__ ? 60 : 550;
-const SECTION_DELAY = typeof __AD_FAST_TEST__ !== 'undefined' && __AD_FAST_TEST__ ? 80 : 750;
+const FAST_TEST = typeof __AD_FAST_TEST__ !== 'undefined' && Boolean(__AD_FAST_TEST__);
+const STEP_DELAY = FAST_TEST ? 60 : 550;
+const SECTION_DELAY = FAST_TEST ? 80 : 750;
 const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
 const compact = value => String(value || '').replace(/\s+/g, '');
 const textOf = node => clean(node?.innerText ?? node?.textContent ?? '');
@@ -31,11 +32,13 @@ function isDisabled(node) {
 }
 
 async function waitFor(fn, timeoutMs = 10000, stepMs = 200) {
-  const deadline = Date.now() + timeoutMs;
+  const effectiveTimeout = FAST_TEST ? Math.min(timeoutMs, 350) : timeoutMs;
+  const effectiveStep = FAST_TEST ? Math.min(stepMs, 25) : stepMs;
+  const deadline = Date.now() + effectiveTimeout;
   while (Date.now() <= deadline) {
     const value = fn();
     if (value) return value;
-    await pause(stepMs);
+    await pause(effectiveStep);
   }
   return null;
 }

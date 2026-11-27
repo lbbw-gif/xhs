@@ -384,3 +384,65 @@ print(json.dumps(dict(type='turn.completed')))
     assert jobs.rounds(batch['id'])[-1]['state'] == 'succeeded'
     assert len(downloads) == 5
     runner.shutdown()
+
+
+def test_source_native_host_bridge_registration_and_stdio_roundtrip(tmp_path, monkeypatch):
+    import struct
+    import subprocess
+    import winreg
+    from contextlib import contextmanager
+
+    extension = 'a' * 32
+    binding = 'b' * 32
+    monkeypatch.setattr(edge, 'mailbox', lambda: tmp_path)
+    monkeypatch.setattr(sys, 'frozen', False, raising=False)
+
+    recorded_reg = {}
+
+    @contextmanager
+    def fake_create_key(root_key, sub_key):
+        recorded_reg['sub_key'] = sub_key
+        yield object()
+
+    monkeypatch.setattr(winreg, 'CreateKey', fake_create_key)
+    monkeypatch.setattr(winreg, 'SetValueEx', lambda k, name, r, t, val: recorded_reg.__setitem__('value', val))
+
+    edge.register(extension)
+    cmd_path = tmp_path / 'native-host.cmd'
+    manifest_path = tmp_path / 'native-host.json'
+    assert cmd_path.is_file()
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    assert manifest['path'] == str(cmd_path)
+    assert manifest['allowed_origins'] == [f'chrome-extension://{extension}/']
+    assert recorded_reg['value'] == str(manifest_path)
+    assert edge.owns_product_bridge(tmp_path, extension) is True
+
+    inbox = edge.product_inbox(tmp_path, extension, binding)
+    edge.write_json(inbox / 'ready.json', {
+        'store': '测试店铺',
+        'target': 'test-target',
+        'program': edge.bridge_program(tmp_path),
+    })
+    assert edge.request(tmp_path, extension, binding, {'method': 'push_store'})['state'] == 'ready'
+
+    edge.write_json(inbox / 'ready.json', {
+        'store': '测试店铺',
+        'target': 'test-target',
+        'program': 'other.exe',
+    })
+    assert edge.request(tmp_path, extension, binding, {'method': 'push_store'})['state'] == 'unavailable'
+
+    body = json.dumps({'extension': extension, 'binding': binding, 'method': 'ad_next'}).encode('utf-8')
+    framed = struct.pack('<I', len(body)) + body
+    proc = subprocess.run(
+        [str(cmd_path), f'chrome-extension://{extension}/'],
+        input=framed,
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode('utf-8', errors='replace')
+    assert len(proc.stdout) >= 4
+    out_len = struct.unpack('<I', proc.stdout[:4])[0]
+    assert len(proc.stdout) == 4 + out_len
+    assert json.loads(proc.stdout[4:].decode('utf-8')) == {}
