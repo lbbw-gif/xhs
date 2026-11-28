@@ -20,6 +20,9 @@ URL = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods'
 AD_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard'
 AD_MANAGE_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard'
 AD_EDIT_URL_TEMPLATE = 'https://chengfeng.xiaohongshu.com/cf/ad/create/{campaign_id}?from=manage'
+R2_AD_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create?marketingDemand=1&from=manage'
+R2_AD_MANAGE_URL = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=increment'
+R2_AD_EDIT_URL_TEMPLATE = 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/{campaign_id}?from=manage'
 AD_JOB_KINDS = ('ad_plan', 'ad_sync_plans', 'ad_append_notes')
 RETRY_INTERVAL = timedelta(minutes=30)
 # Old, still-connected Native Messaging hosts only read job.json.
@@ -464,10 +467,12 @@ def enqueue_ad_plan(payload, settings):
     )
 
 
-def enqueue_ad_sync(settings):
+def enqueue_ad_sync(settings, *, scope='standard'):
+    if scope not in ('standard', 'r2'):
+        raise ValueError(f'不支持的同步范围：{scope}')
     return _enqueue_ad_mailbox_job(
         'ad_sync_plans',
-        {},
+        {'scope': scope},
         settings,
         timeout_seconds=180,
     )
@@ -479,11 +484,21 @@ def enqueue_ad_append(payload, settings):
         raise ValueError('缺少目标线上计划 ID。')
     if not re.fullmatch(r'\d{1,32}', remote_plan_id):
         raise ValueError('目标线上计划 ID 无效。')
+    delivery_mode = str(payload.get('delivery_mode') or '托管plus').strip()
+    is_r2 = delivery_mode == '全域推广'
     items = payload.get('items') or []
     total_notes = sum(len(item.get('note_ids') or []) for item in items if isinstance(item, dict))
     timeout_seconds = min(1800, max(600, 360 + total_notes * 6))
     raw_url = str(payload.get('edit_url') or '').strip()
-    if raw_url and re.fullmatch(
+    if is_r2:
+        if raw_url and re.fullmatch(
+            rf'https://chengfeng\.xiaohongshu\.com/cf/ad/r2/create/{re.escape(remote_plan_id)}(?:$|[/?#]).*',
+            raw_url,
+        ):
+            edit_url = raw_url
+        else:
+            edit_url = R2_AD_EDIT_URL_TEMPLATE.format(campaign_id=remote_plan_id)
+    elif raw_url and re.fullmatch(
         rf'https://chengfeng\.xiaohongshu\.com/cf/ad/create/{re.escape(remote_plan_id)}(?:$|[/?#]).*',
         raw_url,
     ):
@@ -496,7 +511,7 @@ def enqueue_ad_append(payload, settings):
             'plan_id': payload['plan_id'],
             'remote_plan_id': remote_plan_id,
             'plan_name': str(payload.get('plan_name') or '').strip(),
-            'delivery_mode': str(payload.get('delivery_mode') or '托管plus').strip(),
+            'delivery_mode': delivery_mode,
             'edit_url': edit_url,
             'items': items,
             'pin_comment_component': bool(payload.get('pin_comment_component')),

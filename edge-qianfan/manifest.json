@@ -12,6 +12,7 @@
     {
       "matches": [
         "https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create*",
+        "https://chengfeng.xiaohongshu.com/cf/ad/r2/create*",
         "https://chengfeng.xiaohongshu.com/cf/ad/manage*",
         "https://chengfeng.xiaohongshu.com/cf/ad/create/*"
       ],

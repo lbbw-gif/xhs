@@ -10,6 +10,7 @@ function normalizeDeliveryMode(value) {
   const c = compact(value).toLowerCase();
   if (c === '托管plus') return '托管plus';
   if (c === '托管') return '托管';
+  if (['全域推广', '全域', 'r2', '简单投', '全站推广'].includes(c)) return '全域推广';
   return '';
 }
 
@@ -276,7 +277,9 @@ function isSwitchChecked(el) {
 function makeControlPair(el) {
   if (!el) return null;
   if (el.tagName === 'INPUT') {
-    const clickable = el.closest?.('.d-switch, [role="switch"], .d-checkbox, label, [class*="checkbox"], [class*="switch"]') || el;
+    const clickable = el.closest?.('.d-switch, [role="switch"], .d-checkbox, label')
+      || el.closest?.('[class*="checkbox"], [class*="switch"]')
+      || el;
     return {control: el, clickable, readChecked: () => Boolean(el.checked)};
   }
   const innerInput = el.querySelector?.('input[type="checkbox"]');
@@ -522,7 +525,7 @@ async function fillBatchNoteIds(modal, noteIds) {
   }
 }
 
-async function addProducts(items, {expectNewContentSection = true} = {}) {
+async function addProducts(items, {expectNewContentSection = true, requireContentForm = true} = {}) {
   const goodsForm = findFormByHeading('选择商品');
   if (!goodsForm) throw Error('找不到「选择商品」区块。');
   const openBtn = findButton(goodsForm, '添加商品');
@@ -569,6 +572,9 @@ async function addProducts(items, {expectNewContentSection = true} = {}) {
     const input = row.querySelector('input[type="checkbox"]');
     const wrapper = input?.closest('.d-checkbox, label, [class*="checkbox"]') || input;
     if (!input.checked) {
+      if (isDisabled(input) || isDisabled(wrapper)) {
+        throw Error(`商品 ${pid} 当前不可选（可能已在全域推广中、已下架或0库存）。`);
+      }
       triggerClick(wrapper);
       await pause(STEP_DELAY);
     }
@@ -595,7 +601,7 @@ async function addProducts(items, {expectNewContentSection = true} = {}) {
   );
   if (!drawerClosed) throw Error('「添加商品」抽屉点击确认后未能关闭。');
 
-  if (!expectNewContentSection) {
+  if (!expectNewContentSection || !requireContentForm) {
     const goodsUpdated = await waitFor(
       () => added.every(pid => textOf(findFormByHeading('选择商品') || goodsForm).includes(pid)),
       4000,
@@ -604,6 +610,10 @@ async function addProducts(items, {expectNewContentSection = true} = {}) {
     if (!goodsUpdated) {
       throw Error(`已点击「确认添加」，但「选择商品」区块未出现新增商品（${added.join('、')}），已中止以防误改。`);
     }
+  }
+  if (!requireContentForm) {
+    await pause(SECTION_DELAY);
+    return {contentForm: null, added};
   }
   const contentForm = await waitFor(() => findFormByHeading('投放内容'), expectNewContentSection ? 10000 : 4000, 250);
   if (!contentForm) throw Error('添加商品后未出现「投放内容」区块。');
@@ -615,9 +625,9 @@ async function addNotesForProducts(
   contentForm,
   items,
   smartNotes,
-  {touchSmartNotes = true, selectProductInDrawer = null} = {},
+  {touchSmartNotes = true, selectProductInDrawer = null, containerHeading = '投放内容'} = {},
 ) {
-  const beforeContentText = textOf(findFormByHeading('投放内容') || contentForm);
+  const beforeContentText = textOf(findFormByHeading(containerHeading) || contentForm);
   if (touchSmartNotes) {
     await setCheckboxByLabel(contentForm, '智能优选账户笔记', Boolean(smartNotes), {optional: true});
   }
@@ -697,7 +707,7 @@ async function addNotesForProducts(
   if (!drawerClosed) throw Error('「添加笔记」抽屉点击确认后未能关闭。');
   await pause(SECTION_DELAY);
 
-  const liveContentText = textOf(findFormByHeading('投放内容') || contentForm);
+  const liveContentText = textOf(findFormByHeading(containerHeading) || contentForm);
   const noteReport = rawReports.map(({product_id, note_ids, modalFailedCount, modalHitCount, modalHasFailBanner, modalMentioned}) => {
     let matched = [];
     let missing = [];
@@ -762,11 +772,20 @@ async function addNotesForProducts(
   return noteReport;
 }
 
-function findBudgetInput(form) {
+function findBudgetInput(form, excludedInput = null) {
   const inputSelector = 'input[type="text"], input[type="number"], input[type="tel"], input:not([type])';
+  const labelLeaf = exactLeaves(form, '日预算')[0];
+  const roiRow = findRowContainer(form, '目标整体投入产出比');
+  const roiInputs = new Set(roiRow ? [...roiRow.querySelectorAll(inputSelector)] : []);
   const pickVisible = container => {
     if (!container) return null;
-    const inputs = [...container.querySelectorAll(inputSelector)].filter(visible);
+    const inputs = [...container.querySelectorAll(inputSelector)].filter(el => {
+      if (!visible(el) || el === excludedInput) return false;
+      if (labelLeaf && typeof labelLeaf.compareDocumentPosition === 'function') {
+        return Boolean(labelLeaf.compareDocumentPosition(el) & 4);
+      }
+      return !roiInputs.has(el);
+    });
     return inputs[0] || null;
   };
   const row = findRowContainer(form, '日预算');
@@ -788,12 +807,8 @@ function findBudgetInput(form) {
       cur = parent;
     }
   }
-  const labelLeaf = exactLeaves(form, '日预算')[0];
   if (labelLeaf && typeof labelLeaf.compareDocumentPosition === 'function') {
-    const following = [...form.querySelectorAll(inputSelector)].filter(
-      el => visible(el) && Boolean(labelLeaf.compareDocumentPosition(el) & 4)
-    );
-    if (following.length) return following[0];
+    return pickVisible(form);
   }
   return null;
 }
@@ -1123,6 +1138,10 @@ async function submitPromotion({
   buttonLabels = ['发布推广'],
   successReason = '页面提示推广计划发布成功。',
   redirectReason = '已发布推广计划并跳转结果页。',
+  confirmModalMatch = null,
+  confirmRetryDelayMs = 0,
+  timeoutMs = 15000,
+  isRedirected = startUrl => location.href !== startUrl && !location.pathname.includes('/create'),
 } = {}) {
   const startUrl = location.href;
   let publishBtn = null;
@@ -1137,10 +1156,25 @@ async function submitPromotion({
     throw Error(`找不到可用的「${buttonLabels[0]}」按钮。`);
   }
   const existingNotices = new Set(collectNotices());
+  const findConfirmDialogButton = () => {
+    if (!confirmModalMatch) return null;
+    const dialogs = [...document.querySelectorAll('.d-modal, [role="dialog"], [class*="modal"], [class*="dialog"]')]
+      .filter(visible);
+    for (const dialog of dialogs) {
+      const t = textOf(dialog);
+      if (!t || !confirmModalMatch.test(t)) continue;
+      const btn = findButton(dialog, '确认')?.closest('button, .d-button, [role="button"]');
+      if (!btn || isDisabled(btn) || btn.getAttribute('aria-busy') === 'true'
+          || dialog.getAttribute('aria-busy') === 'true'
+          || /\bloading\b/.test(String(btn.className || ''))) continue;
+      return btn;
+    }
+    return null;
+  };
   triggerClick(publishBtn);
 
-  const outcome = await waitFor(() => {
-    if (location.href !== startUrl && !location.pathname.includes('/create')) {
+  const readOutcome = () => {
+    if (isRedirected(startUrl)) {
       return {state: 'published', reason: redirectReason};
     }
     const errors = collectValidationErrors();
@@ -1148,7 +1182,7 @@ async function submitPromotion({
       return {state: 'failed', reason: '提交校验未通过：' + errors.join('；')};
     }
     const freshNotices = collectNotices().filter(msg => !existingNotices.has(msg));
-    const failNotice = freshNotices.find(msg => /失败|错误|不能为空|不能小于|不能大于|请填写|不足/.test(msg));
+    const failNotice = freshNotices.find(msg => /失败|错误|不能为空|不能小于|不能大于|请填写|不足|禁投笔记|风险笔记/.test(msg));
     if (failNotice) {
       return {state: 'failed', reason: '平台提示：' + failNotice};
     }
@@ -1157,12 +1191,205 @@ async function submitPromotion({
       return {state: 'published', reason: successReason};
     }
     return null;
-  }, 15000, 300);
+  };
+
+  let outcome = await waitFor(() => {
+    const result = readOutcome();
+    if (result) return result;
+    const confirmBtn = findConfirmDialogButton();
+    return confirmBtn ? {confirmBtn} : null;
+  }, timeoutMs, 300);
+
+  if (outcome?.confirmBtn) {
+    const {confirmBtn} = outcome;
+    triggerClick(confirmBtn);
+    const retryAt = Date.now() + (FAST_TEST ? Math.min(confirmRetryDelayMs, 50) : confirmRetryDelayMs);
+    let canRetry = confirmRetryDelayMs > 0;
+    outcome = await waitFor(() => {
+      const result = readOutcome();
+      if (result) return result;
+      if (canRetry && findConfirmDialogButton() !== confirmBtn) {
+        canRetry = false;
+      }
+      if (canRetry && Date.now() >= retryAt) {
+        canRetry = false;
+        triggerClick(confirmBtn);
+      }
+      return null;
+    }, timeoutMs, 300);
+  }
 
   return outcome || {
     state: 'uncertain',
     reason: `已点击「${textOf(publishBtn) || buttonLabels[0]}」，但未确认平台返回结果，请在千帆推广管理核实。`,
   };
+}
+
+const R2_SUBMIT_OPTIONS = {
+  confirmModalMatch: /点击确认按钮则视为同意|产品功能服务协议/,
+  confirmRetryDelayMs: 800,
+  timeoutMs: 30000,
+};
+
+function isR2CreateRedirect(startUrl) {
+  if (location.href === startUrl) return false;
+  const current = new URL(location.href);
+  const original = new URL(startUrl);
+  if (current.origin !== original.origin || !current.pathname.startsWith('/cf/ad/')) return false;
+  if (!current.pathname.includes('/create')) return true;
+
+  const campaignId = current.searchParams.get('campaignId') || '';
+  return (current.pathname === original.pathname
+      || /^\/cf\/ad\/(?:r2|new-customer-trial)\/create(?:\/|$)/.test(current.pathname))
+    && /^[1-9]\d*$/.test(campaignId)
+    && campaignId !== original.searchParams.get('campaignId');
+}
+
+async function ensureR2Mode() {
+  const forms = await waitFor(() => {
+    const goalForm = findFormByHeading('营销目标');
+    const goalBtn = goalForm ? findButton(goalForm, '商品推广', {allowPrefix: true}) : null;
+    const goodsForm = findFormByHeading('选择商品');
+    const addGoodsBtn = goodsForm ? findButton(goodsForm, '添加商品') : null;
+    const deliveryForm = findFormByHeading('投放设置');
+    const roiRow = deliveryForm
+      ? (findRowContainer(deliveryForm, '目标整体投入产出比') || findRowContainer(deliveryForm, '目标7日整体投入产出比'))
+      : null;
+    return goalForm && goalBtn && (isOptionSelected(goalBtn) || !isDisabled(goalBtn)) && goodsForm && addGoodsBtn && deliveryForm && roiRow
+      ? {goalForm, goalBtn, goodsForm, deliveryForm}
+      : null;
+  }, 15000, 250);
+  if (!forms) {
+    throw Error('乘风全域推广页面未加载完成，请检查 Edge 登录状态。');
+  }
+  if (isDisabled(forms.goalBtn)) {
+    await waitFor(() => {
+      const btn = findButton(forms.goalForm, '商品推广', {allowPrefix: true});
+      return btn && !isDisabled(btn);
+    }, FAST_TEST ? 80 : 3000, 150);
+  }
+  return forms;
+}
+
+async function runR2AdJob(job, evidence) {
+  const config = job.config || {};
+  if (!location.pathname.startsWith('/cf/ad/r2/create')) {
+    return {state: 'failed', reason: '未进入乘风全域推广新建页，请检查登录状态。', evidence};
+  }
+  if (!Array.isArray(job.items) || job.items.length !== 1) {
+    return {state: 'failed', reason: '全域推广仅支持单品计划。', evidence};
+  }
+
+  const {goalForm, goalBtn: initialGoalBtn, deliveryForm: initialDeliveryForm} = await ensureR2Mode();
+  const goalBtn = findButton(goalForm, '商品推广', {allowPrefix: true}) || initialGoalBtn;
+  if (!goalBtn) throw Error('在「营销目标」下找不到「商品推广」按钮。');
+  if (!isOptionSelected(goalBtn)) {
+    let targetGoalBtn = goalBtn;
+    if (isDisabled(targetGoalBtn)) {
+      targetGoalBtn = await waitFor(() => {
+        const btn = findButton(goalForm, '商品推广', {allowPrefix: true});
+        return btn && (isOptionSelected(btn) || !isDisabled(btn)) ? btn : null;
+      }, 5000, 200);
+      if (!targetGoalBtn || (!isOptionSelected(targetGoalBtn) && isDisabled(targetGoalBtn))) {
+        throw Error('「商品推广」当前不可选。');
+      }
+    }
+    if (!isOptionSelected(targetGoalBtn)) {
+      triggerClick(targetGoalBtn);
+      await confirmModalIfAny(1500);
+      await pause(STEP_DELAY);
+      const refreshedGoalBtn = findButton(goalForm, '商品推广', {allowPrefix: true}) || targetGoalBtn;
+      if (!isOptionSelected(refreshedGoalBtn)) {
+        throw Error('未能确认选中「商品推广」营销目标。');
+      }
+    }
+  }
+
+  const {added} = await addProducts(job.items, {expectNewContentSection: false, requireContentForm: false});
+  evidence.products = added;
+
+  const deliveryForm = findFormByHeading('投放设置') || initialDeliveryForm;
+  if (!deliveryForm) throw Error('找不到「投放设置」表单。');
+
+  const roiRow = findRowContainer(deliveryForm, '目标整体投入产出比') || findRowContainer(deliveryForm, '目标7日整体投入产出比');
+  const roiInput = (roiRow || deliveryForm).querySelector('input[type="text"], input[type="number"], input:not([type])');
+  if (!roiInput || !visible(roiInput)) throw Error('找不到「目标整体投入产出比」输入框。');
+  if (clean(roiInput.value) === '0' || clean(roiInput.value) === '') {
+    await waitFor(() => {
+      const val = clean(roiInput.value);
+      return val !== '' && val !== '0';
+    }, FAST_TEST ? 100 : 2500, 150);
+  }
+  roiInput.focus?.();
+  setInputValue(roiInput, String(job.bid));
+  roiInput.blur?.();
+  await pause(STEP_DELAY);
+  if (!sameNumericValue(roiInput.value, job.bid)) {
+    await pause(STEP_DELAY);
+    roiInput.focus?.();
+    setInputValue(roiInput, String(job.bid));
+    roiInput.blur?.();
+    await pause(STEP_DELAY);
+  }
+  if (!sameNumericValue(roiInput.value, job.bid)) {
+    throw Error(`「目标整体投入产出比」回读不一致：期望「${job.bid}」，实际「${roiInput.value}」。`);
+  }
+  evidence.roi_verified = roiInput.value;
+
+  const budgetMode = config.budget_mode || '不限';
+  await selectRowOption(deliveryForm, '日预算', budgetMode, {verify: true});
+  if (budgetMode === '自定义预算') {
+    const budgetInput = await waitFor(() => findBudgetInput(deliveryForm, roiInput), 4000, 150);
+    if (!budgetInput) throw Error('选择自定义预算后找不到日预算输入框。');
+    budgetInput.focus?.();
+    setInputValue(budgetInput, String(config.daily_budget));
+    budgetInput.blur?.();
+    await pause(STEP_DELAY);
+    if (!sameNumericValue(budgetInput.value, config.daily_budget)) {
+      throw Error(`「日预算」回读不一致：期望「${config.daily_budget}」，实际「${budgetInput.value}」。`);
+    }
+  }
+
+  await setCheckboxByLabel(deliveryForm, '新客快投', Boolean(config.fast_new_customer));
+  if (!findButton(deliveryForm, '添加笔记')) {
+    await setCheckboxByLabel(deliveryForm, '手动上传笔记', true);
+  }
+
+  const addNoteBtn = await waitFor(() => findButton(deliveryForm, '添加笔记'), 5000, 150);
+  if (!addNoteBtn) throw Error('开启「手动上传笔记」后找不到「添加笔记」按钮。');
+  evidence.notes = await addNotesForProducts(deliveryForm, job.items, false, {
+    touchSmartNotes: false,
+    selectProductInDrawer: false,
+    containerHeading: '投放设置',
+  });
+  await pause(300);
+
+  const errors = collectValidationErrors();
+  if (errors.length) {
+    return {state: 'failed', reason: '表单校验未通过：' + errors.join('；'), evidence};
+  }
+
+  const missingCount = evidence.notes.reduce(
+    (sum, entry) => sum + (typeof entry.missing_count === 'number' ? entry.missing_count : (entry.missing?.length || 0)),
+    0,
+  );
+  const missingSuffix = missingCount
+    ? `（注意：有 ${missingCount} 篇笔记未在千帆批量搜索中命中，已跳过）`
+    : '';
+
+  if (!job.submit) {
+    return {state: 'filled', reason: '已按全域计划包预填完成，停在「发布推广」前。' + missingSuffix, evidence};
+  }
+
+  const submitted = await submitPromotion({
+    ...R2_SUBMIT_OPTIONS,
+    buttonLabels: ['发布推广', '立即投放'],
+    isRedirected: isR2CreateRedirect,
+  });
+  const reason = submitted.state === 'published'
+    ? (submitted.reason || '') + missingSuffix
+    : submitted.reason;
+  return {...submitted, reason, evidence};
 }
 
 async function runAdJob(job) {
@@ -1174,6 +1401,10 @@ async function runAdJob(job) {
     products: [],
     notes: [],
   };
+
+  if (config.ad_mode === 'r2' || normalizeDeliveryMode(config.delivery_mode) === '全域推广') {
+    return runR2AdJob(job, evidence);
+  }
 
   if (!location.pathname.startsWith('/cf/ad/new-customer-trial/create')) {
     return {state: 'failed', reason: '未进入乘风标准推广新建页，请检查登录状态。', evidence};
@@ -1400,7 +1631,318 @@ function findNextPageButton() {
   return candidates[0] || null;
 }
 
+const SYSTEM_RECOMMENDED_NOTE_REC_TYPES = new Set([5, 8, 9, 10, 20]);
+
+async function fetchR2CampaignDetail(campaignId) {
+  if (typeof fetch !== 'function') return null;
+  const numericId = Number(campaignId);
+  const resp = await fetch('/api/wind/r2/ad/detail', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({
+      campaignId: Number.isFinite(numericId) && numericId > 0 ? numericId : String(campaignId),
+    }),
+  });
+  if (!resp || !resp.ok) return null;
+  const payload = await resp.json();
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.success === false) return null;
+  if (payload.code !== undefined && payload.code !== 0 && payload.code !== 200) return null;
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+  const detailData = data.detailData && typeof data.detailData === 'object' ? data.detailData : data;
+  if (!detailData || typeof detailData !== 'object') return null;
+
+  const spuIds = [];
+  const registerSpu = rawSpu => {
+    const s = String(rawSpu || '').trim();
+    if (HEX24_RE.test(s) && !spuIds.includes(s)) spuIds.push(s);
+  };
+  registerSpu(detailData.ecomBizSpuId);
+  registerSpu(detailData.spuId);
+  for (const list of [detailData.ecomBizSpuIds, detailData.spuIds]) {
+    if (Array.isArray(list)) list.forEach(registerSpu);
+  }
+
+  const noteIds = [];
+  const seenNotes = new Set();
+  const addNote = rawNid => {
+    const n = String(rawNid || '').trim();
+    if (HEX24_RE.test(n) && !seenNotes.has(n)) {
+      seenNotes.add(n);
+      noteIds.push(n);
+    }
+  };
+  const r2Materials = Array.isArray(detailData.r2MaterialSetting) ? detailData.r2MaterialSetting : [];
+  for (const entry of r2Materials) {
+    const settings = Array.isArray(entry?.noteSetting) ? entry.noteSetting : [];
+    for (const ns of settings) {
+      const recType = ns?.noteRecType;
+      if (recType !== undefined && recType !== null && SYSTEM_RECOMMENDED_NOTE_REC_TYPES.has(Number(recType))) {
+        continue;
+      }
+      addNote(ns?.noteId);
+    }
+  }
+  if (Array.isArray(detailData.manualNoteIds)) {
+    detailData.manualNoteIds.forEach(addNote);
+  }
+  const pid = spuIds[0] || '';
+  return {
+    campaignId: String(detailData.campaignId || campaignId),
+    productId: pid,
+    productIds: spuIds,
+    productCount: spuIds.length,
+    productNotes: pid ? {[pid]: [...noteIds]} : {},
+    noteIds,
+    noteCount: noteIds.length,
+  };
+}
+
+function readR2ManageTableSnapshot() {
+  const tables = [...document.querySelectorAll('table')].filter(visible);
+  let headerCells = [];
+  let dataRows = [];
+  for (const table of tables) {
+    const ths = [...table.querySelectorAll('th')].map(el => clean(textOf(el)));
+    if (ths.includes('商品信息') && ths.includes('推广状态')) {
+      headerCells = ths;
+      const ownBodyRows = [...table.querySelectorAll('tr')].filter(tr => {
+        const t = textOf(tr);
+        return visible(tr) && t && !/^合计\s*\d+\s*条记录/.test(t) && tr.querySelectorAll('td').length >= 4;
+      });
+      if (ownBodyRows.length) {
+        dataRows = ownBodyRows;
+        break;
+      }
+    }
+  }
+  if (headerCells.length && !dataRows.length) {
+    for (const table of tables) {
+      if (table.querySelector('th')) continue;
+      const trs = [...table.querySelectorAll('tr')].filter(tr => {
+        const t = textOf(tr);
+        return visible(tr) && t && !/^合计\s*\d+\s*条记录/.test(t) && tr.querySelectorAll('td').length >= 4;
+      });
+      if (trs.length) {
+        dataRows = trs;
+        break;
+      }
+    }
+  }
+
+  const colIndex = label => headerCells.indexOf(label);
+  const infoIdx = colIndex('商品信息');
+  const opIdx = colIndex('操作');
+  const statusIdx = colIndex('推广状态');
+  const createdIdx = colIndex('创建时间');
+  const planId = /计划\s*ID\s*[:：]\s*(\d+)(?![0-9a-f])/i;
+  const genericId = /(?<!商品\s*)(?<![a-z])ID\s*[:：]\s*(\d+)(?![0-9a-f])/i;
+
+  const rows = [];
+  for (const tr of dataRows) {
+    const tds = [...tr.querySelectorAll('td')];
+    if (!tds.length) continue;
+    const cellText = idx => (idx >= 0 && idx < tds.length ? clean(textOf(tds[idx])) : '');
+    const editLink = [...tr.querySelectorAll('a[href]')].find(a =>
+      /\/cf\/ad\/r2\/create\/\d+/.test(a.getAttribute('href') || '')
+    );
+    const href = editLink?.getAttribute('href') || '';
+    const hrefId = href.match(/\/cf\/ad\/r2\/create\/(\d+)/)?.[1] || '';
+    const infoCell = cellText(infoIdx >= 0 ? infoIdx : 0);
+    const rowText = textOf(tr);
+    const textId = infoCell.match(planId)?.[1]
+      || rowText.match(planId)?.[1]
+      || infoCell.match(genericId)?.[1]
+      || rowText.match(genericId)?.[1]
+      || '';
+    const remotePlanId = hrefId || textId;
+    if (!remotePlanId) continue;
+    const productId = infoCell.match(/(?<![0-9a-f])([0-9a-f]{24})(?![0-9a-f])/)?.[1]
+      || rowText.match(/(?<![0-9a-f])([0-9a-f]{24})(?![0-9a-f])/)?.[1]
+      || '';
+    const productName = clean(
+      infoCell
+        .replace(/(?:商品)?ID\s*[:：]?\s*[0-9a-f]{24}.*$/i, '')
+        .replace(/(?<![A-Z])ID\s*[:：]\s*\d+.*$/, ''),
+    );
+    const planName = productName ? `全域_${productName}` : (productId ? `全域_${productId.slice(-6)}` : `全域计划 ${remotePlanId}`);
+    const status = cellText(statusIdx);
+    const createdAt = cellText(createdIdx);
+    let editUrl = `https://chengfeng.xiaohongshu.com/cf/ad/r2/create/${remotePlanId}?from=manage`;
+    if (href) {
+      try {
+        const parsed = new URL(href, location.origin);
+        const expectedPath = `/cf/ad/r2/create/${remotePlanId}`;
+        if (
+          parsed.origin === 'https://chengfeng.xiaohongshu.com' &&
+          (parsed.pathname === expectedPath || parsed.pathname.startsWith(expectedPath + '/'))
+        ) {
+          editUrl = parsed.href;
+        }
+      } catch {
+        // keep default template
+      }
+    }
+    rows.push({
+      remote_plan_id: remotePlanId,
+      plan_name: planName,
+      product_id: productId,
+      product_name: productName,
+      delivery_mode: '全域推广',
+      status,
+      created_at: createdAt,
+      edit_url: editUrl,
+      op_text: cellText(opIdx),
+    });
+  }
+
+  const bodyText = textOf(document.body);
+  const pageMatch = bodyText.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/);
+  const total = pageMatch ? Number(pageMatch[1]) : rows.length;
+  const pages = pageMatch ? Number(pageMatch[2]) : (rows.length ? 1 : 0);
+  const empty = /合计\s*0\s*条记录|暂无内容|请尽快创建全站推广计划|暂无数据|暂无计划/.test(bodyText) && rows.length === 0;
+  return {headerReady: headerCells.length > 0, rows, total, pages, empty};
+}
+
+async function runSyncR2PlansJob(job) {
+  if (!location.pathname.startsWith('/cf/ad/manage')) {
+    return {state: 'failed', reason: '未进入乘风全域推广列表页，请检查 Edge 登录状态。', plans: []};
+  }
+  const loaded = await waitFor(() => {
+    const snap = readR2ManageTableSnapshot();
+    if (!snap.headerReady) return null;
+    if (snap.rows.length > 0 || snap.empty) return snap;
+    return null;
+  }, 15000, 300);
+
+  if (!loaded) {
+    return {state: 'failed', reason: '乘风全域推广列表加载超时，请检查 Edge 登录状态。', plans: []};
+  }
+
+  const allRows = [];
+  const seenIds = new Set();
+  const collectRows = rows => {
+    let added = 0;
+    for (const row of rows) {
+      if (!seenIds.has(row.remote_plan_id)) {
+        seenIds.add(row.remote_plan_id);
+        allRows.push(row);
+        added += 1;
+      }
+    }
+    return added;
+  };
+
+  collectRows(loaded.rows);
+  let truncated = loaded.pages > 50;
+  const advancePage = async () => {
+    const prevIds = new Set(readR2ManageTableSnapshot().rows.map(r => r.remote_plan_id));
+    const nextBtn = findNextPageButton();
+    if (!nextBtn) return false;
+    triggerClick(nextBtn);
+    const nextSnap = await waitFor(() => {
+      const snap = readR2ManageTableSnapshot();
+      if (snap.rows.length && snap.rows.some(r => !prevIds.has(r.remote_plan_id))) return snap;
+      return null;
+    }, 8000, 250);
+    if (!nextSnap) return false;
+    return collectRows(nextSnap.rows) > 0;
+  };
+
+  if (loaded.pages > 1) {
+    const maxPages = Math.min(50, loaded.pages);
+    for (let page = 2; page <= maxPages; page++) {
+      if (!(await advancePage())) {
+        truncated = true;
+        break;
+      }
+    }
+  } else if (loaded.total > allRows.length) {
+    for (let page = 2; page <= 50 && allRows.length < loaded.total; page++) {
+      if (!(await advancePage())) {
+        truncated = true;
+        break;
+      }
+    }
+    if (allRows.length < loaded.total) truncated = true;
+  }
+
+  if (truncated || (loaded.total > 0 && allRows.length < loaded.total)) {
+    return {
+      state: 'failed',
+      reason: `乘风全域计划列表分页未完整加载（仅扫描 ${allRows.length}/${loaded.total} 条），已中止以避免覆盖本地缓存，请重试。`,
+      plans: [],
+    };
+  }
+
+  const plans = new Array(allRows.length);
+  let detailFailedCount = 0;
+  let cursor = 0;
+  const workerCount = Math.min(4, allRows.length);
+  await Promise.all(
+    Array.from({length: workerCount}, async () => {
+      while (cursor < allRows.length) {
+        const index = cursor++;
+        const row = allRows[index];
+        let detail = null;
+        try {
+          detail = await fetchR2CampaignDetail(row.remote_plan_id);
+        } catch {
+          detail = null;
+        }
+        const detailOk = Boolean(detail);
+        if (!detailOk) detailFailedCount += 1;
+        const pid = detail?.productId || row.product_id || '';
+        const pids = detail?.productIds?.length ? detail.productIds : (pid ? [pid] : []);
+        const noteIds = detail?.noteIds || [];
+        const productNotes = detail?.productNotes && Object.keys(detail.productNotes).length
+          ? detail.productNotes
+          : (pid ? {[pid]: [...noteIds]} : {});
+        plans[index] = {
+          remote_plan_id: row.remote_plan_id,
+          plan_name: row.plan_name,
+          product_id: pid,
+          product_ids: pids,
+          product_count: pids.length,
+          product_notes: productNotes,
+          delivery_mode: '全域推广',
+          status: row.status,
+          note_ids: noteIds,
+          note_count: detail ? detail.noteCount : 0,
+          detail_ok: detailOk,
+          edit_url: row.edit_url,
+          created_at: row.created_at,
+        };
+      }
+    }),
+  );
+
+  if (allRows.length > 0 && detailFailedCount === allRows.length) {
+    return {
+      state: 'failed',
+      reason: '无法读取乘风全域计划详情（接口异常或登录已失效），已中止以避免覆盖本地缓存，请检查登录后重试。',
+      plans: [],
+    };
+  }
+
+  const partialSuffix = detailFailedCount > 0
+    ? `（另有 ${detailFailedCount} 条详情读取失败，已保留原缓存）`
+    : '';
+  return {
+    state: 'synced',
+    scope: 'r2',
+    plans,
+    total_scanned: allRows.length,
+    detail_failed: detailFailedCount,
+    reason: `已同步 ${plans.length} 条全域推广计划。${partialSuffix}`,
+  };
+}
+
 async function runSyncPlansJob(job) {
+  if (job?.scope === 'r2') {
+    return runSyncR2PlansJob(job);
+  }
   if (!location.pathname.startsWith('/cf/ad/manage')) {
     return {state: 'failed', reason: '未进入乘风标准推广列表页，请检查 Edge 登录状态。', plans: []};
   }
@@ -1544,6 +2086,141 @@ function collectExistingNoteIdsFromDom(contentForm) {
   return found;
 }
 
+async function runR2AppendNotesJob(job, evidence) {
+  const remotePlanId = String(job.remote_plan_id || '').trim();
+  const expectedPath = `/cf/ad/r2/create/${remotePlanId}`;
+  if (
+    !remotePlanId ||
+    (location.pathname !== expectedPath && !location.pathname.startsWith(expectedPath + '/'))
+  ) {
+    return {
+      state: 'failed',
+      reason: `未进入目标全域计划编辑页（期望 /cf/ad/r2/create/${remotePlanId}），请检查 Edge 登录状态。`,
+      evidence,
+    };
+  }
+
+  const rawItems = Array.isArray(job.items) ? job.items : [];
+  if (rawItems.length !== 1) {
+    return {state: 'failed', reason: '追加任务仅支持单商品全域推广计划。', evidence};
+  }
+  const targetItem = rawItems[0];
+  const targetPid = String(targetItem.product_id || '').trim();
+  const requestedNotes = [...new Set((targetItem.note_ids || []).map(n => String(n).trim()).filter(Boolean))];
+  if (!HEX24_RE.test(targetPid) || !requestedNotes.length || requestedNotes.some(n => !HEX24_RE.test(n))) {
+    return {state: 'failed', reason: '追加任务缺少有效的商品 ID 或笔记 ID。', evidence};
+  }
+  const formsReady = await waitFor(() => {
+    const goodsForm = findFormByHeading('选择商品');
+    const deliveryForm = findFormByHeading('投放设置');
+    const productIds = textOf(goodsForm).match(/(?<![0-9a-f])[0-9a-f]{24}(?![0-9a-f])/gi);
+    return deliveryForm && productIds ? {deliveryForm, productIds} : null;
+  }, 15000, 250);
+  if (!formsReady) {
+    return {state: 'failed', reason: '全域计划编辑页的商品信息未加载完成，请检查 Edge 登录状态。', evidence};
+  }
+  const {deliveryForm, productIds} = formsReady;
+  if (!productIds.some(pid => pid.toLowerCase() === targetPid)) {
+    return {
+      state: 'failed',
+      reason: `编辑页商品 ID 与目标任务不一致（期望 ${targetPid}），已中止以防误改。`,
+      evidence,
+    };
+  }
+
+  let detail = null;
+  try {
+    detail = await fetchR2CampaignDetail(remotePlanId);
+  } catch {
+    detail = null;
+  }
+  if (detail?.productId && detail.productId !== targetPid) {
+    return {
+      state: 'failed',
+      reason: `线上全域计划商品 ID 校验不一致（线上 ${detail.productId}，期望 ${targetPid}），已中止以防误改。`,
+      evidence,
+    };
+  }
+
+  const existingNoteSet = collectExistingNoteIdsFromDom(deliveryForm);
+  if (detail?.noteIds) {
+    for (const nid of detail.noteIds) existingNoteSet.add(nid);
+  }
+  const skippedExisting = [];
+  const pendingNotes = [];
+  for (const nid of requestedNotes) {
+    if (existingNoteSet.has(nid)) {
+      if (!skippedExisting.includes(nid)) skippedExisting.push(nid);
+    } else {
+      pendingNotes.push(nid);
+    }
+  }
+
+  evidence.products = [targetPid];
+  evidence.skipped_existing = skippedExisting;
+
+  if (!pendingNotes.length) {
+    return {
+      state: 'published',
+      reason: '所选笔记已全部存在于该线上全域计划中，无需重复追加。',
+      evidence,
+    };
+  }
+
+  // Append notes only: never touch ROI, 日预算, 新客快投, or 智能优惠券.
+  if (!findButton(deliveryForm, '添加笔记')) {
+    await setCheckboxByLabel(deliveryForm, '手动上传笔记', true);
+  }
+  const addNoteBtn = await waitFor(() => findButton(deliveryForm, '添加笔记'), 5000, 150);
+  if (!addNoteBtn) {
+    throw Error('开启「手动上传笔记」后找不到「添加笔记」按钮。');
+  }
+  evidence.notes = await addNotesForProducts(
+    deliveryForm,
+    [{product_id: targetPid, note_ids: pendingNotes}],
+    false,
+    {touchSmartNotes: false, selectProductInDrawer: false, containerHeading: '投放设置'},
+  );
+  await pause(300);
+
+  const errors = collectValidationErrors();
+  if (errors.length) {
+    return {state: 'failed', reason: '表单校验未通过：' + errors.join('；'), evidence};
+  }
+
+  const missingCount = evidence.notes.reduce(
+    (sum, entry) => sum + (typeof entry.missing_count === 'number' ? entry.missing_count : (entry.missing?.length || 0)),
+    0,
+  );
+  const notesSuffixParts = [];
+  if (skippedExisting.length) {
+    notesSuffixParts.push(`已跳过计划内重复笔记 ${skippedExisting.length} 篇`);
+  }
+  if (missingCount) {
+    notesSuffixParts.push(`有 ${missingCount} 篇笔记未在千帆批量搜索中命中`);
+  }
+  const detailSuffix = notesSuffixParts.length ? `（${notesSuffixParts.join('；')}）` : '';
+
+  if (!job.submit) {
+    return {
+      state: 'filled',
+      reason: '已在全域计划编辑页预填新增笔记，停在「发布推广」前（原ROI/预算/新客快投未改动）。' + detailSuffix,
+      evidence,
+    };
+  }
+
+  const submitted = await submitPromotion({
+    ...R2_SUBMIT_OPTIONS,
+    buttonLabels: ['发布推广', '保存修改', '确认修改', '保存计划', '保存'],
+    successReason: '已为全域计划追加新笔记并保存。',
+    redirectReason: '已为全域计划追加新笔记并跳转结果页。',
+  });
+  const reason = submitted.state === 'published'
+    ? (submitted.reason || '已为全域计划追加新笔记并保存。') + detailSuffix
+    : submitted.reason;
+  return {...submitted, reason, evidence};
+}
+
 async function runAppendNotesJob(job) {
   const remotePlanId = String(job.remote_plan_id || '').trim();
   const evidence = {
@@ -1554,6 +2231,10 @@ async function runAppendNotesJob(job) {
     notes: [],
     skipped_existing: [],
   };
+
+  if (normalizeDeliveryMode(job.delivery_mode) === '全域推广') {
+    return runR2AppendNotesJob(job, evidence);
+  }
 
   const expectedPath = `/cf/ad/create/${remotePlanId}`;
   if (

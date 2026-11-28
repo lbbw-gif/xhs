@@ -176,7 +176,7 @@ function matchesSimple(el, selectorList) {
   return selectorList.split(',').some(part => matchesSingle(el, part));
 }
 
-function buildSyntheticChengfengDom({availableProducts, availableNotes, failPublish = false, formErrorText = '', staticHelpText = '', hideModalNoteIds = false, failedIdsInModal = false, skipDomNoteIds = false}) {
+function buildSyntheticChengfengDom({availableProducts, availableNotes, failPublish = false, formErrorText = '', staticHelpText = '', hideModalNoteIds = false, failedIdsInModal = false, skipDomNoteIds = false, onPublish = null}) {
   const state = {
     modeTab: 'all_site',
     selectedProducts: [],
@@ -604,7 +604,9 @@ function buildSyntheticChengfengDom({availableProducts, availableNotes, failPubl
     const publishBtn = el('button', {text: '发布推广'});
     publishBtn.addEventListener('click', () => {
       state.submitted = true;
-      if (failPublish) {
+      if (onPublish) {
+        onPublish(body);
+      } else if (failPublish) {
         body.append(el('div', {className: 'd-message', attrs: {role: 'alert'}, text: '出价不能低于最低限制，发布失败'}));
       } else {
         body.append(el('div', {className: 'd-message', text: '计划创建成功'}));
@@ -794,6 +796,25 @@ async function testWorkerAdPlanFlow() {
   assert.equal(appendTab.url, 'https://chengfeng.xiaohongshu.com/cf/ad/create/238764762?from=manage');
   assert.equal(results[results.length - 1].result.state, 'filled');
   assert.ok(!closedTabs.includes(appendTab.id));
+
+  // 7) R2 worker routing for ad_plan, ad_sync_plans (scope=r2), and ad_append_notes (全域推广)
+  pendingAd = {id: 'r2-plan-1', kind: 'ad_plan', config: {ad_mode: 'r2', delivery_mode: '全域推广'}, submit: true};
+  notify({id: 'r2-plan-1', kind: 'ad_plan'});
+  await tick();
+  await tick();
+  assert.equal(openedTabs[openedTabs.length - 1].url, 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create?marketingDemand=1&from=manage');
+
+  pendingAd = {id: 'r2-sync-1', kind: 'ad_sync_plans', scope: 'r2'};
+  notify({id: 'r2-sync-1', kind: 'ad_sync_plans'});
+  await tick();
+  await tick();
+  assert.equal(openedTabs[openedTabs.length - 1].url, 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=increment');
+
+  pendingAd = {id: 'r2-append-1', kind: 'ad_append_notes', remote_plan_id: '880001', delivery_mode: '全域推广', submit: false};
+  notify({id: 'r2-append-1', kind: 'ad_append_notes'});
+  await tick();
+  await tick();
+  assert.equal(openedTabs[openedTabs.length - 1].url, 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage');
 }
 
 function makeDoc() {
@@ -1987,6 +2008,704 @@ async function main() {
   assert.deepEqual([...res16i.plans[0].product_notes[p1]], [n1]);
   assert.deepEqual([...res16i.plans[0].product_notes[p2]], [n1]);
   assert.deepEqual([...res16i.plans[0].product_notes[p3]], [n1]);
+
+  // A standard plan must not click an R2 protocol dialog or treat a query change as success.
+  for (const deliveryMode of ['托管', '托管plus']) {
+    const pathname = '/cf/ad/new-customer-trial/create';
+    const location = {pathname, href: `https://chengfeng.xiaohongshu.com${pathname}?type=standard`};
+    let confirmClicks = 0;
+    const dom = buildSyntheticChengfengDom({
+      availableProducts: [p1],
+      availableNotes: {[p1]: [n1]},
+      onPublish: body => {
+        const confirmButton = el('button', {text: '确认'});
+        confirmButton.addEventListener('click', () => { confirmClicks += 1; });
+        body.append(el('div', {className: 'd-modal', attrs: {role: 'dialog'}},
+          el('div', {text: '点击确认按钮则视为同意《产品功能服务协议》'}), confirmButton,
+        ));
+        location.href += '&campaignId=880001';
+      },
+    });
+    const result = await runContentScript(dom, {
+      ...baseJob,
+      id: `standard-submit-${deliveryMode}`,
+      config: {...baseJob.config, delivery_mode: deliveryMode},
+      items: [{product_id: p1, note_ids: [n1]}],
+    }, {location});
+    assert.equal(dom.state.submitted, true);
+    assert.equal(confirmClicks, 0);
+    assert.equal(result.state, 'uncertain');
+  }
+
+  // Scenario 17: 全域推广 (R2) create, sync, and append DOM automation
+  function buildSyntheticR2CreateDom({
+    availableProducts,
+    availableNotes,
+    asyncSuggestRoi = '4.44',
+    delayGoalButtonsMs = 0,
+    goalInitiallyDisabled = false,
+    disabledProducts = [],
+    requireConfirmModal = false,
+    onPublishSuccess = null,
+    confirmIgnoredOnce = false,
+    useSevenDayRoi = false,
+  }) {
+    const doc = makeDoc();
+    const body = doc.body;
+    const state = {
+      selectedProducts: [],
+      addedNotes: [],
+      submitted: false,
+      confirmModalAccepted: false,
+      confirmClicks: 0,
+      goalClicked: false,
+      couponTouched: false,
+      fastNewChecked: false,
+      manualChecked: false,
+      budgetMode: '不限',
+      dailyBudget: '',
+      roiValue: '0',
+    };
+
+    // Marketing goal form (supports async child mount & disabled+active card like real Vue page)
+    const goodsGoalBtn = el('div', {
+      className: goalInitiallyDisabled
+        ? 'd-button create-page-card disabled active'
+        : 'd-button create-page-card active',
+      text: '商品推广 引导用户进入店铺下单',
+    });
+    goodsGoalBtn.addEventListener('click', () => { state.goalClicked = true; });
+    const liveGoalBtn = el('div', {
+      className: 'd-button create-page-card unactive',
+      text: '直播推广 引导用户进入直播间下单',
+    });
+    const goalForm = el('form', {}, el('h5', {text: '营销目标'}));
+    if (delayGoalButtonsMs > 0) {
+      setTimeout(() => goalForm.append(goodsGoalBtn, liveGoalBtn), delayGoalButtonsMs);
+    } else {
+      goalForm.append(goodsGoalBtn, liveGoalBtn);
+    }
+    body.append(goalForm);
+
+    // Goods form (NO 投放内容 section created!)
+    const selectedGoodsHost = el('div', {className: 'r2-selected-goods'});
+    const addGoodsBtn = el('span', {text: '添加商品'});
+    const goodsForm = el('form', {}, el('h5', {text: '选择商品'}), selectedGoodsHost);
+    if (delayGoalButtonsMs > 0) {
+      setTimeout(() => goodsForm.append(addGoodsBtn), delayGoalButtonsMs);
+    } else {
+      goodsForm.append(addGoodsBtn);
+    }
+    body.append(goodsForm);
+
+    // Delivery form (nested inner form + real d-switch wrapper like real page!)
+    const roiInput = el('input', {type: 'text', value: '0', attrs: {placeholder: '请输入'}});
+    roiInput.addEventListener('input', () => { state.roiValue = roiInput.value; });
+    const budgetInput = el('input', {type: 'text', value: '300', hidden: true, attrs: {placeholder: '请输入'}});
+    budgetInput.addEventListener('input', () => { state.dailyBudget = budgetInput.value; });
+    const budgetInputWrap = el('div', {className: 'budget-wrap', hidden: true}, budgetInput, el('span', {text: '元/个商品'}));
+    const btnUnlimited = el('button', {className: 'd-button active', text: '不限'});
+    const btnCustom = el('button', {className: 'd-button', text: '自定义预算'});
+    btnUnlimited.addEventListener('click', () => {
+      btnUnlimited.classList.add('active');
+      btnCustom.classList.remove('active');
+      budgetInput.hidden = true;
+      budgetInputWrap.hidden = true;
+      state.budgetMode = '不限';
+    });
+    btnCustom.addEventListener('click', () => {
+      btnCustom.classList.add('active');
+      btnUnlimited.classList.remove('active');
+      budgetInput.hidden = false;
+      budgetInputWrap.hidden = false;
+      state.budgetMode = '自定义预算';
+    });
+    const budgetLabel = el('span', {text: '日预算'});
+    const budgetRow = el('div', {className: 'form-row'}, budgetLabel, btnUnlimited, btnCustom);
+    const roiRow = el('div', {className: 'form-row'},
+      el('span', {text: useSevenDayRoi ? '目标7日整体投入产出比' : '目标整体投入产出比'}), roiInput,
+    );
+    const budgetInnerForm = el('form');
+    if (useSevenDayRoi) {
+      budgetLabel.compareDocumentPosition = input => (input === roiInput || input === budgetInput ? 4 : 0);
+      budgetInnerForm.append(budgetRow, roiRow, budgetInputWrap);
+    } else {
+      budgetRow.append(budgetInputWrap);
+      budgetInnerForm.append(roiRow, budgetRow);
+    }
+    const fastNewInput = el('input', {type: 'checkbox', checked: false});
+    const fastNewSim = el('span', {className: 'd-switch-simulator unchecked'}, fastNewInput);
+    const fastNewSwitch = el('div', {className: 'd-switch'}, fastNewSim);
+    fastNewSwitch.addEventListener('click', () => {
+      fastNewInput.checked = !fastNewInput.checked;
+      state.fastNewChecked = fastNewInput.checked;
+      fastNewSim.className = fastNewInput.checked ? 'd-switch-simulator checked' : 'd-switch-simulator unchecked';
+    });
+    const couponInput = el('input', {type: 'checkbox', checked: false, disabled: true});
+    const couponWrap = el('div', {className: 'd-switch disabled', attrs: {'aria-disabled': 'true'}},
+      el('span', {className: 'd-switch-simulator unchecked disabled'}, couponInput),
+    );
+    couponWrap.addEventListener('click', () => { state.couponTouched = true; });
+
+    const manualInput = el('input', {type: 'checkbox', checked: false});
+    const manualWrap = el('div', {className: 'd-checkbox'}, el('span', {className: 'd-checkbox-simulator unchecked'}), manualInput);
+    const addNoteBtn = el('button', {text: '添加笔记', hidden: true});
+    const manualNotesHost = el('div', {className: 'r2-manual-notes'});
+    manualWrap.addEventListener('click', () => {
+      manualInput.checked = !manualInput.checked;
+      state.manualChecked = manualInput.checked;
+      addNoteBtn.hidden = !manualInput.checked;
+    });
+
+    const deliveryForm = el('form', {},
+      el('h5', {text: '投放设置'}),
+      budgetInnerForm,
+      el('div', {className: 'check-row'}, el('span', {text: '新客快投'}), fastNewSwitch),
+      el('div', {className: 'check-row'}, el('span', {text: '智能优惠券'}), couponWrap),
+      el('div', {className: 'check-row'}, el('span', {text: '手动上传笔记'}), manualWrap, addNoteBtn),
+      manualNotesHost,
+    );
+    body.append(deliveryForm);
+
+    addGoodsBtn.addEventListener('click', () => {
+      const searchInput = el('input', {type: 'text', attrs: {placeholder: '搜索商品ID'}});
+      const listHost = el('div', {className: 'goods-list'});
+      const confirmBtn = el('button', {text: '确认添加'});
+      const drawer = el('div', {className: 'd-drawer good-select-drawer'},
+        el('h6', {text: '添加商品'}), searchInput, listHost, confirmBtn,
+      );
+      const checkedSet = new Set();
+      const disabledSet = new Set(disabledProducts);
+      const renderRows = q => {
+        listHost.children.length = 0;
+        for (const pid of availableProducts) {
+          if (q && !pid.includes(q)) continue;
+          const rowDisabled = disabledSet.has(pid);
+          const cb = el('input', {type: 'checkbox', checked: checkedSet.has(pid), disabled: rowDisabled});
+          const wrap = el('label', {className: rowDisabled ? 'd-checkbox disabled' : 'd-checkbox'}, cb, el('span', {text: `商品ID ${pid}`}));
+          wrap.addEventListener('click', () => {
+            if (rowDisabled) return;
+            cb.checked = !cb.checked;
+            if (cb.checked) checkedSet.add(pid);
+            else checkedSet.delete(pid);
+          });
+          listHost.append(el('div', {className: 'd-tr'}, wrap));
+        }
+      };
+      searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') renderRows(searchInput.value.trim()); });
+      confirmBtn.addEventListener('click', () => {
+        state.selectedProducts = [...checkedSet];
+        selectedGoodsHost.children.length = 0;
+        for (const pid of state.selectedProducts) {
+          selectedGoodsHost.append(el('div', {text: `ID：${pid}`}));
+        }
+        drawer.remove();
+        if (asyncSuggestRoi) {
+          setTimeout(() => {
+            roiInput.value = asyncSuggestRoi;
+            state.roiValue = asyncSuggestRoi;
+          }, 5);
+        }
+      });
+      renderRows('');
+      body.append(drawer);
+    });
+
+    addNoteBtn.addEventListener('click', () => {
+      const pid = state.selectedProducts[0];
+      const batchBtn = el('button', {text: 'ID批量添加'});
+      const confirmDrawer = el('button', {text: '确认添加', disabled: true});
+      const drawer = el('div', {className: 'd-drawer', attrs: {role: 'dialog'}},
+        el('h6', {text: '添加笔记'}), batchBtn, confirmDrawer,
+      );
+      let staged = [];
+      batchBtn.addEventListener('click', () => {
+        const ta = el('textarea');
+        const searchBtn = el('button', {text: '搜索'});
+        const resultBox = el('div', {text: '请先在左侧输入'});
+        const confirmBatch = el('button', {text: '确认添加', disabled: true});
+        const modal = el('div', {className: 'd-modal', attrs: {role: 'dialog'}},
+          el('h6', {text: '批量添加'}), el('div', {text: '已选择笔记 ID'}), ta, searchBtn, resultBox, confirmBatch,
+        );
+        searchBtn.addEventListener('click', () => {
+          const ids = ta.value.split(/\s+/).filter(Boolean);
+          const pool = new Set(availableNotes[pid] || []);
+          staged = ids.filter(id => pool.has(id));
+          resultBox.innerText = staged.length ? `共 ${staged.length} 项` : '共 0 项 1个ID搜索失败';
+          confirmBatch.disabled = staged.length === 0;
+        });
+        confirmBatch.addEventListener('click', () => {
+          confirmDrawer.disabled = staged.length === 0;
+          modal.remove();
+        });
+        body.append(modal);
+      });
+      confirmDrawer.addEventListener('click', () => {
+        state.addedNotes.push(...staged);
+        for (const nid of staged) {
+          manualNotesHost.append(el('div', {text: `笔记ID：${nid}`}));
+        }
+        drawer.remove();
+      });
+      body.append(drawer);
+    });
+
+    const publishBtn = el('button', {text: '发布推广'});
+    publishBtn.addEventListener('click', () => {
+      if (!requireConfirmModal) {
+        state.submitted = true;
+        body.append(el('div', {className: 'd-message', text: '计划创建成功'}));
+        return;
+      }
+      const cancelModalBtn = el('button', {text: '取消'});
+      const okModalBtn = el('button', {text: '确认'});
+      const modal = el('div', {className: 'd-modal', attrs: {role: 'dialog'}},
+        el('div', {text: '点击确认按钮则视为同意《"简单投"产品功能服务协议》并开启您选择的商品的「商品简单投」。'}),
+        cancelModalBtn,
+        okModalBtn,
+      );
+      okModalBtn.addEventListener('click', () => {
+        state.confirmClicks += 1;
+        if (confirmIgnoredOnce && state.confirmClicks === 1) return;
+        state.confirmModalAccepted = true;
+        state.submitted = true;
+        modal.remove();
+        if (onPublishSuccess) {
+          onPublishSuccess();
+        } else {
+          body.append(el('div', {className: 'd-message', text: '计划创建成功'}));
+        }
+      });
+      setTimeout(() => body.append(modal), 30);
+    });
+    body.append(publishBtn);
+    return {document: doc, state};
+  }
+
+  const r2Loc = {
+    origin: 'https://chengfeng.xiaohongshu.com',
+    href: 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create?marketingDemand=1&from=manage',
+    pathname: '/cf/ad/r2/create',
+  };
+  const r2Notes200 = Array.from({length: 200}, (_, i) => `6b06974c000000002a04${String(i).padStart(4, '0')}`);
+
+  // 17a: R2 fill_only with disabled+active 商品推广, d-switch 新客快投, 自定义预算, async ROI override, delayed Vue mount
+  const dom17a = buildSyntheticR2CreateDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1, n2]},
+    delayGoalButtonsMs: 12,
+    goalInitiallyDisabled: true,
+    useSevenDayRoi: true,
+  });
+  const res17a = await runContentScript(
+    dom17a,
+    {
+      id: 'r2-17a',
+      kind: 'ad_plan',
+      plan_id: 'plan-r2-17a',
+      plan_name: '全域_耳钉',
+      bid: '5.25',
+      config: {
+        ad_mode: 'r2',
+        delivery_mode: '全域推广',
+        budget_mode: '自定义预算',
+        daily_budget: '350',
+        fast_new_customer: true,
+        manual_notes: true,
+      },
+      items: [{product_id: p1, note_ids: [n1, n2]}],
+      submit: false,
+    },
+    {location: r2Loc},
+  );
+  assert.equal(res17a.state, 'filled');
+  assert.equal(dom17a.state.goalClicked, false);
+  assert.equal(dom17a.state.roiValue, '5.25');
+  assert.equal(dom17a.state.budgetMode, '自定义预算');
+  assert.equal(dom17a.state.dailyBudget, '350');
+  assert.equal(dom17a.state.fastNewChecked, true);
+  assert.equal(dom17a.state.manualChecked, true);
+  assert.equal(dom17a.state.couponTouched, false);
+  assert.deepEqual(dom17a.state.addedNotes, [n1, n2]);
+  assert.equal(dom17a.state.submitted, false);
+
+  // 17b: R2 auto-publish with 200 notes, 不限 budget, and R2 protocol confirmation modal
+  const r2TrialLoc = {...r2Loc};
+  const dom17b = buildSyntheticR2CreateDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: r2Notes200},
+    requireConfirmModal: true,
+    confirmIgnoredOnce: true,
+    onPublishSuccess: () => {
+      r2TrialLoc.href += '&campaignId=880001';
+    },
+  });
+  const res17b = await runContentScript(
+    dom17b,
+    {
+      id: 'r2-17b',
+      kind: 'ad_plan',
+      plan_id: 'plan-r2-17b',
+      plan_name: '全域_耳钉',
+      bid: '4.1',
+      config: {
+        ad_mode: 'r2',
+        delivery_mode: '全域推广',
+        budget_mode: '不限',
+        daily_budget: '',
+        fast_new_customer: false,
+        manual_notes: true,
+      },
+      items: [{product_id: p1, note_ids: r2Notes200}],
+      submit: true,
+    },
+    {location: r2TrialLoc},
+  );
+  assert.equal(res17b.state, 'published');
+  assert.equal(dom17b.state.confirmModalAccepted, true);
+  assert.equal(dom17b.state.confirmClicks, 2);
+  assert.equal(dom17b.state.budgetMode, '不限');
+  assert.equal(dom17b.state.fastNewChecked, false);
+  assert.equal(dom17b.state.addedNotes.length, 200);
+  assert.equal(dom17b.state.submitted, true);
+
+  // 17e: R2 disabled product in ProductSelectDrawer fails fast with clear error
+  const dom17e = buildSyntheticR2CreateDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1]},
+    disabledProducts: [p1],
+  });
+  const res17e = await runContentScript(
+    dom17e,
+    {
+      id: 'r2-17e',
+      kind: 'ad_plan',
+      plan_id: 'plan-r2-17e',
+      plan_name: '全域_禁用商品',
+      bid: '4.1',
+      config: {ad_mode: 'r2', delivery_mode: '全域推广', budget_mode: '不限'},
+      items: [{product_id: p1, note_ids: [n1]}],
+      submit: false,
+    },
+    {location: r2Loc},
+  );
+  assert.equal(res17e.state, 'failed');
+  assert.match(res17e.reason, /当前不可选/);
+
+  // 17c: R2 manage sync (empty state + populated multi-page + /api/wind/r2/ad/detail excluding system notes)
+  function buildSyntheticR2ManageDom(pages) {
+    const doc = makeDoc();
+    const body = doc.body;
+    let currentPage = 0;
+    const headerTable = el('table', {className: 'd-new-table'},
+      el('thead', {}, el('tr', {},
+        el('th', {text: '商品信息'}),
+        el('th', {text: '操作'}),
+        el('th', {text: '推广状态'}),
+        el('th', {text: '创建时间'}),
+      )),
+    );
+    const tbody = el('tbody');
+    const dataTable = el('table', {className: 'd-new-table'}, tbody);
+    const totalCount = pages.reduce((s, p) => s + p.length, 0);
+    const pager = el('div', {className: 'pagination'});
+    const nextBtn = el('button', {text: '下一页', attrs: {title: '下一页'}});
+    function renderPage() {
+      tbody.children.length = 0;
+      const pageRows = pages[currentPage] || [];
+      for (const row of pageRows) {
+        const editLink = row.noEditLink ? [] : [el('a', {text: '编辑', attrs: {href: `/cf/ad/r2/create/${row.id}?from=manage`}})];
+        tbody.append(el('tr', {},
+          el('td', {text: `${row.productName} ${row.idsText ?? `商品ID：${row.productId} ID：${row.id}`}`}),
+          el('td', {}, ...editLink),
+          el('td', {text: row.status}),
+          el('td', {text: row.created}),
+        ));
+      }
+      pager.children.length = 0;
+      nextBtn.disabled = currentPage >= pages.length - 1;
+      pager.append(
+        el('span', {text: totalCount === 0 ? '合计 0 条记录 暂无内容 请尽快创建全站推广计划 共 0 条，1 页' : `共 ${totalCount} 条，${pages.length} 页`}),
+        nextBtn,
+      );
+    }
+    nextBtn.addEventListener('click', () => {
+      if (currentPage < pages.length - 1) {
+        currentPage += 1;
+        renderPage();
+      }
+    });
+    body.append(el('h5', {text: '全域推广列表'}), headerTable, dataTable, pager);
+    renderPage();
+    return {document: doc};
+  }
+
+  const r2ManageLoc = {
+    origin: 'https://chengfeng.xiaohongshu.com',
+    href: 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=increment',
+    pathname: '/cf/ad/manage',
+  };
+  const emptyR2Sync = await runContentScript(
+    buildSyntheticR2ManageDom([[]]),
+    {id: 'r2-sync-empty', kind: 'ad_sync_plans', scope: 'r2'},
+    {location: r2ManageLoc},
+  );
+  assert.equal(emptyR2Sync.state, 'synced');
+  assert.equal(emptyR2Sync.scope, 'r2');
+  assert.deepEqual([...emptyR2Sync.plans], []);
+
+  const r2SyncDom = buildSyntheticR2ManageDom([
+    [{id: '880001', productId: p1, productName: '冰川耳钉', status: '有效', created: '2026-11-27 12:00:00'}],
+    [
+      {id: '880002', productId: p2, productName: '藤蔓耳环', status: '有效', created: '2026-11-27 13:00:00'},
+      {id: '880003', productName: '水晶耳环', status: '有效', noEditLink: true,
+        idsText: '商品ID：6b0571ab0000000026012901 ID：123 计划ID：880003'},
+      {id: '880004', productName: '珐琅耳环', status: '有效', noEditLink: true,
+        idsText: '商品 ID：123456789012345678901234 ID：6b0571ab0000000026012902 ID：880004'},
+    ],
+  ]);
+  const r2SysNote = '6b06974c000000002a00eeee';
+  const r2RequestedCampaigns = [];
+  const r2SyncRes = await runContentScript(
+    r2SyncDom,
+    {id: 'r2-sync-pages', kind: 'ad_sync_plans', scope: 'r2'},
+    {
+      location: r2ManageLoc,
+      fetch: async (url, init) => {
+        assert.equal(url, '/api/wind/r2/ad/detail');
+        assert.equal(init.method, 'POST');
+        const body = JSON.parse(init.body);
+        r2RequestedCampaigns.push(body.campaignId);
+        const isFirst = String(body.campaignId) === '880001';
+        return {
+          ok: true,
+          json: async () => ({
+            code: 0,
+            success: true,
+            data: {
+              detailData: {
+                campaignId: body.campaignId,
+                ecomBizSpuId: isFirst ? p1 : p2,
+                r2MaterialSetting: [{
+                  noteSetting: [
+                    {noteId: isFirst ? n1 : n3, noteRecType: 0},
+                    {noteId: r2SysNote, noteRecType: 10},
+                  ],
+                }],
+              },
+            },
+          }),
+        };
+      },
+    },
+  );
+  assert.equal(r2SyncRes.state, 'synced', r2SyncRes.reason);
+  assert.deepEqual(r2RequestedCampaigns, [880001, 880002, 880003, 880004]);
+  assert.deepEqual(Array.from(r2SyncRes.plans, plan => plan.remote_plan_id), ['880001', '880002', '880003', '880004']);
+  assert.equal(r2SyncRes.plans[0].delivery_mode, '全域推广');
+  assert.equal(r2SyncRes.plans[0].product_id, p1);
+  assert.deepEqual([...r2SyncRes.plans[0].note_ids], [n1]);
+  assert.ok(!r2SyncRes.plans[0].note_ids.includes(r2SysNote));
+  assert.equal(r2SyncRes.plans[1].edit_url, 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880002?from=manage');
+
+  // 17d: R2 append notes on /cf/ad/r2/create/{id} preserves ROI/budget/fastNew and deduplicates
+  function buildSyntheticR2EditDom({
+    productId, existingNotes = [], availableNotes = [], manualInitial = false, delayDetailMs = 0,
+  }) {
+    const doc = makeDoc();
+    const body = doc.body;
+    const state = {
+      submitted: false,
+      confirmModalAccepted: false,
+      confirmClicks: 0,
+      addedNotes: [],
+      roiChanged: false,
+      budgetChanged: false,
+      fastNewChanged: false,
+      couponTouched: false,
+    };
+    const goodsForm = el('form', {}, el('h5', {text: '选择商品'}));
+    const roiInput = el('input', {type: 'text', value: '4.44'});
+    roiInput.addEventListener('input', () => { state.roiChanged = true; });
+    const budgetBtn = el('button', {className: 'd-button active', text: '不限'});
+    budgetBtn.addEventListener('click', () => { state.budgetChanged = true; });
+    const fastNewInput = el('input', {type: 'checkbox', checked: false});
+    const fastNewWrap = el('label', {className: 'd-checkbox'}, fastNewInput);
+    fastNewWrap.addEventListener('click', () => { state.fastNewChanged = true; });
+    const couponInput = el('input', {type: 'checkbox', checked: false, disabled: true});
+    const couponWrap = el('label', {className: 'd-checkbox d-disabled', attrs: {'aria-disabled': 'true'}}, couponInput);
+    couponWrap.addEventListener('click', () => { state.couponTouched = true; });
+
+    const manualInput = el('input', {type: 'checkbox', checked: manualInitial});
+    const manualWrap = el('label', {className: 'd-checkbox'}, manualInput);
+    const addNoteBtn = el('button', {text: '添加笔记', hidden: !manualInitial});
+    manualWrap.addEventListener('click', () => {
+      manualInput.checked = !manualInput.checked;
+      addNoteBtn.hidden = !manualInput.checked;
+    });
+    const notesHost = el('div');
+    const renderDetail = () => {
+      if (productId) goodsForm.append(el('div', {text: `ID：${productId}`}));
+      notesHost.append(...existingNotes.map(nid => el('div', {text: `笔记ID：${nid}`})));
+    };
+    if (delayDetailMs) {
+      setTimeout(renderDetail, delayDetailMs);
+    } else {
+      renderDetail();
+    }
+    const deliveryForm = el('form', {},
+      el('h5', {text: '投放设置'}),
+      el('div', {}, el('span', {text: '目标整体投入产出比'}), roiInput),
+      el('div', {}, el('span', {text: '日预算'}), budgetBtn),
+      el('div', {}, fastNewWrap, el('span', {text: '新客快投'})),
+      el('div', {}, couponWrap, el('span', {text: '智能优惠券'})),
+      el('div', {}, manualWrap, el('span', {text: '手动上传笔记'}), addNoteBtn),
+      notesHost,
+    );
+    addNoteBtn.addEventListener('click', () => {
+      const batchBtn = el('button', {text: 'ID批量添加'});
+      const confirmDrawer = el('button', {text: '确认添加', disabled: true});
+      const drawer = el('div', {className: 'd-drawer', attrs: {role: 'dialog'}},
+        el('h6', {text: '添加笔记'}), batchBtn, confirmDrawer,
+      );
+      let staged = [];
+      batchBtn.addEventListener('click', () => {
+        const ta = el('textarea');
+        const searchBtn = el('button', {text: '搜索'});
+        const resultBox = el('div', {text: '请先在左侧输入'});
+        const confirmBatch = el('button', {text: '确认添加', disabled: true});
+        const modal = el('div', {className: 'd-modal', attrs: {role: 'dialog'}},
+          el('h6', {text: '批量添加'}), el('div', {text: '已选择笔记 ID'}), ta, searchBtn, resultBox, confirmBatch,
+        );
+        searchBtn.addEventListener('click', () => {
+          const ids = ta.value.split(/\s+/).filter(Boolean);
+          staged = ids.filter(id => availableNotes.includes(id));
+          resultBox.innerText = staged.length ? `共 ${staged.length} 项` : '共 0 项 1个ID搜索失败';
+          confirmBatch.disabled = staged.length === 0;
+        });
+        confirmBatch.addEventListener('click', () => {
+          confirmDrawer.disabled = staged.length === 0;
+          modal.remove();
+        });
+        body.append(modal);
+      });
+      confirmDrawer.addEventListener('click', () => {
+        state.addedNotes.push(...staged);
+        staged.forEach(nid => notesHost.append(el('div', {text: `笔记ID：${nid}`})));
+        drawer.remove();
+      });
+      body.append(drawer);
+    });
+    const publishBtn = el('button', {text: '发布推广'});
+    publishBtn.addEventListener('click', () => {
+      const okModalBtn = el('button', {}, el('span', {text: '确认'}));
+      const modal = el('div', {className: 'd-modal', attrs: {role: 'dialog'}},
+        el('div', {text: '点击确认按钮则视为同意《"简单投"产品功能服务协议》并开启您选择的商品的「商品简单投」。'}),
+        okModalBtn,
+      );
+      okModalBtn.addEventListener('click', () => {
+        state.confirmClicks += 1;
+        state.confirmModalAccepted = true;
+        okModalBtn.setAttribute('aria-busy', 'true');
+        setTimeout(() => {
+          state.submitted = true;
+          modal.remove();
+          body.append(el('div', {className: 'd-message', text: '修改成功'}));
+        }, 90);
+      });
+      body.append(modal);
+    });
+    body.append(goodsForm, deliveryForm, publishBtn);
+    return {document: doc, state};
+  }
+
+  const r2EditLoc = {
+    origin: 'https://chengfeng.xiaohongshu.com',
+    href: 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage',
+    pathname: '/cf/ad/r2/create/880001',
+  };
+  const r2DetailFetch = async () => ({
+    ok: true,
+    json: async () => ({
+      code: 0,
+      success: true,
+      data: {
+        detailData: {
+          campaignId: 880001,
+          ecomBizSpuId: p1,
+          r2MaterialSetting: [{noteSetting: [{noteId: n1, noteRecType: 0}]}],
+        },
+      },
+    }),
+  });
+
+  // Mismatched product aborts
+  const dom17dMismatch = buildSyntheticR2EditDom({productId: p2, existingNotes: [n1], availableNotes: [n2]});
+  const res17dMismatch = await runContentScript(
+    dom17dMismatch,
+    {
+      id: 'r2-append-mismatch',
+      kind: 'ad_append_notes',
+      plan_id: 'local-r2-mismatch',
+      remote_plan_id: '880001',
+      delivery_mode: '全域推广',
+      items: [{product_id: p1, note_ids: [n2]}],
+      submit: true,
+    },
+    {location: r2EditLoc, fetch: r2DetailFetch},
+  );
+  assert.equal(res17dMismatch.state, 'failed');
+  assert.match(res17dMismatch.reason, /商品 ID 与目标任务不一致/);
+  assert.equal(dom17dMismatch.state.submitted, false);
+
+  const dom17dUnloaded = buildSyntheticR2EditDom({});
+  const res17dUnloaded = await runContentScript(
+    dom17dUnloaded,
+    {
+      id: 'r2-append-unloaded',
+      kind: 'ad_append_notes',
+      remote_plan_id: '880001',
+      delivery_mode: '全域推广',
+      items: [{product_id: p1, note_ids: [n2]}],
+      submit: true,
+    },
+    {location: r2EditLoc},
+  );
+  assert.equal(res17dUnloaded.state, 'failed');
+  assert.match(res17dUnloaded.reason, /商品信息未加载完成/);
+  assert.equal(dom17dUnloaded.state.submitted, false);
+
+  // Valid R2 append dedups n1, auto-enables 手动上传笔记, adds n2, keeps ROI/budget/fastNew untouched
+  const dom17dOk = buildSyntheticR2EditDom({
+    productId: p1,
+    existingNotes: [n1],
+    availableNotes: [n2],
+    manualInitial: false,
+    delayDetailMs: 30,
+  });
+  const res17dOk = await runContentScript(
+    dom17dOk,
+    {
+      id: 'r2-append-ok',
+      kind: 'ad_append_notes',
+      plan_id: 'local-r2-ok',
+      remote_plan_id: '880001',
+      delivery_mode: '全域推广',
+      items: [{product_id: p1, note_ids: [n1, n2]}],
+      submit: true,
+    },
+    {location: r2EditLoc},
+  );
+  assert.equal(res17dOk.state, 'published');
+  assert.equal(dom17dOk.state.confirmModalAccepted, true);
+  assert.equal(dom17dOk.state.confirmClicks, 1);
+  assert.deepEqual([...res17dOk.evidence.skipped_existing], [n1]);
+  assert.deepEqual(dom17dOk.state.addedNotes, [n2]);
+  assert.equal(dom17dOk.state.roiChanged, false);
+  assert.equal(dom17dOk.state.budgetChanged, false);
+  assert.equal(dom17dOk.state.fastNewChanged, false);
+  assert.equal(dom17dOk.state.couponTouched, false);
+  assert.equal(dom17dOk.state.submitted, true);
 }
 
 main().catch(err => {

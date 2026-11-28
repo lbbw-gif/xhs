@@ -1,6 +1,8 @@
 const url = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods';
 const adUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard';
 const adManageUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard';
+const r2AdUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create?marketingDemand=1&from=manage';
+const r2AdManageUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=increment';
 const AD_JOB_KINDS = new Set(['ad_plan', 'ad_sync_plans', 'ad_append_notes']);
 const host = 'com.xhs_assistant.qianfan';
 let binding;
@@ -78,9 +80,15 @@ async function runAdPlan(pushed) {
     if (!job?.id) return;
     let targetUrl = adUrl;
     if (job.kind === 'ad_sync_plans') {
-      targetUrl = adManageUrl;
+      targetUrl = job.scope === 'r2' ? r2AdManageUrl : adManageUrl;
     } else if (job.kind === 'ad_append_notes') {
-      targetUrl = job.edit_url || `https://chengfeng.xiaohongshu.com/cf/ad/create/${job.remote_plan_id}?from=manage`;
+      const defaultEditUrl = job.delivery_mode === '全域推广'
+        ? `https://chengfeng.xiaohongshu.com/cf/ad/r2/create/${job.remote_plan_id}?from=manage`
+        : `https://chengfeng.xiaohongshu.com/cf/ad/create/${job.remote_plan_id}?from=manage`;
+      targetUrl = job.edit_url || defaultEditUrl;
+    } else {
+      const isR2 = job.config?.ad_mode === 'r2' || job.config?.delivery_mode === '全域推广';
+      targetUrl = isR2 ? r2AdUrl : adUrl;
     }
     const window = await chrome.windows.getLastFocused({windowTypes: ['normal']}).catch(() => null);
     tab = await chrome.tabs.create({url: targetUrl, active: true, ...(window?.id >= 0 ? {windowId: window.id} : {})});

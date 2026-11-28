@@ -18,7 +18,12 @@ from xhs_assistant.qianfan_ads import (
     MANAGED_STRATEGY_SINGLE_SPLIT,
     PLUS_STRATEGY_SINGLE,
     PLUS_STRATEGY_SPLIT,
+    R2_DELIVERY_MODE,
+    R2_MAX_NOTES_BATCH,
+    SYNC_SCOPE_R2,
+    SYNC_SCOPE_STANDARD,
     QianfanAds,
+    build_append_preview,
 )
 from xhs_assistant.qianfan_ads_ui import QianfanAdsWidget
 from xhs_assistant.qianfan_ui import QianfanWidget
@@ -823,6 +828,9 @@ def test_managed_append_manual_select_truncation_notice_and_sync_clears_stale_ch
         combo.setCurrentIndex(combo.findData('900001'))
         assert '100' in ads.plan_table.item(0, 7).text()
         assert '100' in ads.run_status.text()
+        combo.setCurrentIndex(combo.findData(''))
+        assert ads._preview_plans[0]['note_count'] == 100
+        assert ads.plan_table.item(0, 0).checkState() == Qt.Unchecked
 
         # Re-syncing clears stale append checklist and prompts to regenerate
         ads.start_sync_remote_plans()
@@ -849,6 +857,318 @@ def test_managed_append_manual_select_truncation_notice_and_sync_clears_stale_ch
         assert ads._preview_plans == []
         assert ads.plan_table.rowCount() == 0
         assert '生成追加清单' in ads.run_status.text()
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()
+
+
+def test_r2_ui_package_independent_unpromoted_create_sync_and_append(tmp_path, monkeypatch):
+    if 'QT_QPA_PLATFORM' not in os.environ:
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        p1 = _seed(lib)
+        p2 = '6af5b8f0de1d8200152f6e7b'
+        track = lib.query('SELECT id FROM tracks LIMIT 1')[0]['id']
+        lib.save_product(track, p2, '简约藤蔓缠绕耳环')
+        lib.db.submit(lambda c: (
+            c.execute(
+                'INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at) VALUES (?,?,?,?,?)',
+                ('6b05279f0000000023010c01', '', 'Sylux.寻光', '藤蔓笔记1', '2026-11-24T12:01:00+08:00'),
+            ),
+            c.execute('INSERT INTO qianfan_products(note_id,product_id) VALUES (?,?)', ('6b05279f0000000023010c01', p2)),
+        )).result()
+
+        settings = {
+            'extension': 'a' * 32,
+            'binding': '1' * 32,
+            'edge': 'offline-edge.exe',
+            'profile': 'Default',
+            'store': 'Sylux.寻光的店',
+        }
+        lib.db.set('qianfan_edge', json.dumps(settings))
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+
+        # 1) Create a 托管plus package and a 全域推广 package; verify UI form cascades
+        ads.new_package()
+        ads.pkg_name.setText('Plus包')
+        ads.pkg_mode.setCurrentText('托管plus')
+        ads.pkg_bid.setText('4.0')
+        ads.save_current_package()
+
+        ads.new_package()
+        ads.pkg_name.setText('全域主力包')
+        ads.pkg_mode.setCurrentText(R2_DELIVERY_MODE)
+        assert ads.pkg_split_group.isHidden()
+        assert ads.pkg_target_group.isHidden()
+        assert ads.pkg_bid_label.text() == '目标整体ROI'
+        assert ads.pkg_budget_mode.currentText() == '不限'
+        assert not ads.pkg_fast_new.isChecked()
+        assert ads.pkg_delivery_speed.isHidden()
+
+        ads.pkg_bid.setText('4.44')
+        ads.pkg_budget_mode.setCurrentText('自定义预算')
+        ads.pkg_daily_budget.setText('400')
+        ads.pkg_fast_new.setChecked(True)
+        ads.save_current_package()
+        assert '已保存' in ads.pkg_status.text()
+
+        saved_r2 = next(p for p in QianfanAds(lib).list_packages() if p['name'] == '全域主力包')
+        assert saved_r2['config']['ad_mode'] == 'r2'
+        assert saved_r2['config']['daily_budget'] == '400'
+        assert saved_r2['config']['fast_new_customer'] is True
+
+        # 2) Publish 1 note under Plus -> 全域推广 still sees all 5 notes as unpromoted!
+        ads.run_package.setCurrentIndex(ads.run_package.findText('Plus包'))
+        assert '双击「计划名称 / 出价」' in ads.plan_box.title()
+        ads._selected_pairs = {(p1, '6b06974c000000002a00e001')}
+        ads.generate_checklist()
+        ads.start_execution(submit=True)
+        plus_job = ads._active_job
+        edge.write_json(edge.ad_result_path(mailbox, plus_job['id']), {'state': 'published', 'reason': 'ok'})
+        ads.poll()
+        assert ads.note_table.rowCount() == 4  # 5 seeded - 1 promoted in Plus
+
+        ads.run_package.setCurrentIndex(ads.run_package.findText('全域主力包'))
+        assert '双击「目标整体ROI」' in ads.plan_box.title()
+        assert '计划名称 / 出价' not in ads.plan_box.title()
+        assert ads.plus_split_box.isHidden()
+        assert ads.managed_split_box.isHidden()
+        assert ads.sync_plans_btn.text() == '同步乘风全域计划'
+        assert ads.note_table.rowCount() == 5
+        plus_cell = next(
+            ads.note_table.item(r, 7).text()
+            for r in range(ads.note_table.rowCount())
+            if ads.note_table.item(r, 2).text() == '6b06974c000000002a00e001'
+        )
+        assert plus_cell == 'Plus 1'
+
+        # 3) R2 create checklist + soft warning when remote R2 plan exists (without unchecking)
+        QianfanAds(lib).save_remote_plans([{
+            'remote_plan_id': '880001',
+            'plan_name': '全域_冰川魅蓝水晶耳钉',
+            'product_id': p1,
+            'delivery_mode': R2_DELIVERY_MODE,
+            'status': '有效',
+            'note_ids': ['6b06974c000000002a00e004'],
+            'note_count': 1,
+        }], scope=SYNC_SCOPE_R2)
+        QianfanAds(lib).save_remote_plans([{
+            'remote_plan_id': '238764762',
+            'plan_name': 'Plus标准计划',
+            'product_id': p1,
+            'delivery_mode': '托管plus',
+            'status': '有效',
+            'note_ids': ['6b06974c000000002a00e001'],
+            'note_count': 1,
+        }], scope=SYNC_SCOPE_STANDARD)
+
+        ads._selected_pairs = {(p1, '6b06974c000000002a00e001'), (p2, '6b05279f0000000023010c01')}
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 2
+        assert '已有线上在投全域计划' in ads.run_status.text()
+        assert ads.plan_table.item(0, 0).checkState() == Qt.Checked
+        assert not (ads.plan_table.item(0, 2).flags() & Qt.ItemIsEditable)
+        assert bool(ads.plan_table.item(0, 3).flags() & Qt.ItemIsEditable)
+
+        ads.plan_table.item(1, 0).setCheckState(Qt.Unchecked)
+        questions = []
+        monkeypatch.setattr(
+            QMessageBox, 'question',
+            lambda _parent, title, message: questions.append((title, message)) or QMessageBox.No,
+        )
+        ads.plan_table.item(0, 3).setText('1.5')
+        ads.start_execution(submit=False)
+        [(title, message)] = questions
+        assert title == '目标整体ROI偏低确认'
+        assert '目标整体ROI低于 2.0' in message
+        assert '（目标整体ROI 1.5）' in message
+        assert '核对任务清单中的目标整体ROI' in ads.run_status.text()
+        assert ads._active_job is None
+        ads.plan_table.item(0, 3).setText('4.88')
+        ads.start_execution(submit=False)
+        r2_job = ads._active_job
+        assert r2_job['config']['ad_mode'] == 'r2'
+        assert r2_job['bid'] == '4.88'
+        assert r2_job['submit'] is False
+        edge.write_json(edge.ad_result_path(mailbox, r2_job['id']), {'state': 'filled', 'reason': '已预填'})
+        ads.poll()
+        assert ads.plan_table.item(0, 6).text() == '已预填（未发布）'
+
+        # 4) Scoped R2 sync & R2 append keep standard remote plans untouched
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_APPEND))
+        assert '追加笔记任务清单' in ads.plan_box.title()
+        ads.start_sync_remote_plans()
+        sync_job = ads._active_sync_job
+        assert sync_job['scope'] == SYNC_SCOPE_R2
+        edge.write_json(edge.ad_result_path(mailbox, sync_job['id']), {
+            'state': 'synced',
+            'scope': 'r2',
+            'reason': '已同步 1 条全域推广计划。',
+            'plans': [{
+                'remote_plan_id': '880001',
+                'plan_name': '全域_冰川魅蓝水晶耳钉',
+                'product_id': p1,
+                'delivery_mode': R2_DELIVERY_MODE,
+                'status': '有效',
+                'note_ids': ['6b06974c000000002a00e004'],
+                'note_count': 1,
+                'edit_url': 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage',
+            }],
+        })
+        ads.poll()
+        assert len(QianfanAds(lib).list_remote_plans(delivery_mode='托管plus')) == 1
+        assert '已同步 1 条全域推广计划' in ads.sync_info_label.text()
+
+        ads._selected_pairs = {(p1, '6b06974c000000002a00e002'), (p1, '6b06974c000000002a00e004')}
+        ads.generate_checklist()
+        assert ads.plan_table.rowCount() == 1
+        assert ads._preview_plans[0]['items'][0]['note_ids'] == ['6b06974c000000002a00e002']
+        ads.start_execution(submit=True)
+        app_job = ads._active_job
+        assert app_job['delivery_mode'] == R2_DELIVERY_MODE
+        assert app_job['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage'
+        edge.write_json(edge.ad_result_path(mailbox, app_job['id']), {'state': 'published', 'reason': '已追加保存'})
+        ads.poll()
+        assert ads.plan_table.item(0, 6).text() == '已发布'
+
+        requested = [f'6b06974c000000002a02{i:04x}' for i in range(R2_MAX_NOTES_BATCH + 5)]
+        candidates = [
+            {
+                'remote_plan_id': rid,
+                'plan_name': f'全域_{rid}',
+                'product_id': p1,
+                'delivery_mode': R2_DELIVERY_MODE,
+                'status': '有效',
+                'note_ids': [requested[0]],
+            }
+            for rid in ('880001', '880002')
+        ]
+        ads._preview_plans = build_append_preview(
+            [{'product_id': p1, 'note_id': nid} for nid in requested],
+            candidates,
+            delivery_mode=R2_DELIVERY_MODE,
+        )['plans']
+        ads._render_append_table()
+        combo = ads.plan_table.cellWidget(0, 2)
+        combo.setCurrentIndex(-1)
+        task = ads._preview_plans[0]
+        assert task['remote_plan_id'] == ''
+        assert task['note_count'] == R2_MAX_NOTES_BATCH
+        assert task['items'][0]['note_ids'] == requested[:R2_MAX_NOTES_BATCH]
+        assert ads.plan_table.item(0, 0).checkState() == Qt.Unchecked
+        combo.setCurrentIndex(combo.findData('880002'))
+        assert task['items'][0]['note_ids'] == requested[1:R2_MAX_NOTES_BATCH + 1]
+        assert ads.plan_table.item(0, 0).checkState() == Qt.Checked
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()
+
+
+def test_package_edit_state_banner_save_as_new_and_overwrite_guard(tmp_path, monkeypatch):
+    if 'QT_QPA_PLATFORM' not in os.environ:
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+
+        # 1) Empty initial state / new_package shows 新建状态 & 保存为新计划包
+        ads.new_package()
+        assert '新建计划包' in ads.pkg_edit_banner.text()
+        assert ads.pkg_save_btn.text() == '保存为新计划包'
+        assert ads.pkg_save_as_new_btn.isHidden()
+
+        ads.pkg_name.setText('托管plus默认')
+        ads.pkg_mode.setCurrentText('托管plus')
+        ads.pkg_bid.setText('4.0')
+        ads.save_current_package()
+        assert len(QianfanAds(lib).list_packages()) == 1
+        assert '正在编辑「托管plus默认」' in ads.pkg_edit_banner.text()
+        assert ads.pkg_save_btn.text() == '保存修改'
+        assert not ads.pkg_save_as_new_btn.isHidden()
+
+        # 2) Modifying only bid updates in place without triggering overwrite guard
+        called_guard = []
+        monkeypatch.setattr(
+            ads,
+            '_confirm_package_save_target',
+            lambda *a, **kw: called_guard.append(a) or 'overwrite',
+        )
+        ads.pkg_bid.setText('4.5')
+        ads.save_current_package()
+        assert called_guard == []
+        pkgs = QianfanAds(lib).list_packages()
+        assert len(pkgs) == 1
+        assert pkgs[0]['config']['default_bid'] == '4.5'
+
+        bid_questions = []
+        monkeypatch.setattr(
+            QMessageBox, 'question',
+            lambda *args: bid_questions.append(args) or QMessageBox.Yes,
+        )
+        ads.pkg_name.setText('   ')
+        ads.pkg_mode.setCurrentText(R2_DELIVERY_MODE)
+        ads.pkg_bid.setText('1.5')
+        ads.save_current_package()
+        assert ads.pkg_status.text() == '请输入计划包名称。'
+        assert called_guard == []
+        assert bid_questions == []
+        assert QianfanAds(lib).list_packages() == pkgs
+
+        # 3) Explicit 另存为新计划包 (force_new=True) creates a second package without touching original
+        ads.pkg_name.setText('全域5')
+        ads.pkg_mode.setCurrentText(R2_DELIVERY_MODE)
+        ads.pkg_bid.setText('5')
+        ads.save_current_package(force_new=True)
+        assert '已保存为新计划包' in ads.pkg_status.text()
+        pkgs = {p['name']: p for p in QianfanAds(lib).list_packages()}
+        assert set(pkgs.keys()) == {'托管plus默认', '全域5'}
+        assert pkgs['托管plus默认']['config']['delivery_mode'] == '托管plus'
+        assert pkgs['全域5']['config']['delivery_mode'] == R2_DELIVERY_MODE
+
+        # 4) Changing name/mode while editing prompts guard:
+        #    a) 'cancel' makes no changes
+        ads._refresh_packages(select_id=pkgs['托管plus默认']['id'])
+        ads.pkg_name.setText('新托管包')
+        ads.pkg_mode.setCurrentText('托管')
+        monkeypatch.setattr(ads, '_confirm_package_save_target', lambda *a, **kw: 'cancel')
+        ads.save_current_package()
+        assert '已取消保存' in ads.pkg_status.text()
+        assert set(p['name'] for p in QianfanAds(lib).list_packages()) == {'托管plus默认', '全域5'}
+
+        #    b) 'new' creates a 3rd package and keeps original intact
+        monkeypatch.setattr(ads, '_confirm_package_save_target', lambda *a, **kw: 'new')
+        ads.save_current_package()
+        assert set(p['name'] for p in QianfanAds(lib).list_packages()) == {'托管plus默认', '全域5', '新托管包'}
+
+        #    c) 'overwrite' updates the selected package in place
+        ads._refresh_packages(select_id=pkgs['全域5']['id'])
+        ads.pkg_name.setText('全域5-改')
+        monkeypatch.setattr(ads, '_confirm_package_save_target', lambda *a, **kw: 'overwrite')
+        ads.save_current_package()
+        assert set(p['name'] for p in QianfanAds(lib).list_packages()) == {'托管plus默认', '全域5-改', '新托管包'}
 
         ads.shutdown()
         host.close()

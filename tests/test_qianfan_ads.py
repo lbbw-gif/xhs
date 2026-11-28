@@ -8,6 +8,8 @@ from xhs_assistant import qianfan_edge as edge
 from xhs_assistant.library import Library
 from xhs_assistant.qianfan import BEIJING
 from xhs_assistant.qianfan_ads import (
+    AD_MODE_R2,
+    AD_MODE_STANDARD,
     BATCH_ACTION_APPEND,
     BATCH_ACTION_CREATE,
     MANAGED_MAX_PRODUCTS,
@@ -16,16 +18,24 @@ from xhs_assistant.qianfan_ads import (
     MANAGED_STRATEGY_SINGLE_SPLIT,
     PLUS_STRATEGY_SINGLE,
     PLUS_STRATEGY_SPLIT,
+    R2_DELIVERY_MODE,
+    R2_MAX_NOTES_BATCH,
+    SYNC_SCOPE_R2,
+    SYNC_SCOPE_STANDARD,
     QianfanAds,
     build_append_preview,
     build_managed_plan_preview,
     build_plan_preview,
     build_plus_plan_preview,
+    build_r2_plan_preview,
+    default_r2_config,
     default_standard_config,
     format_plan_name,
     is_low_bid,
+    max_notes_for_mode,
     merge_append_tasks,
     normalize_remote_delivery_mode,
+    sanitize_ad_edit_url,
     validate_package_config,
 )
 from xhs_assistant.storage import Runtime
@@ -60,8 +70,11 @@ def _seed_ledger(lib):
 
 def test_validate_package_config_enforces_cascades_and_limits():
     cfg = validate_package_config(default_standard_config())
+    assert cfg['ad_mode'] == AD_MODE_STANDARD
     assert cfg['delivery_mode'] == '托管plus'
     assert cfg['max_products_per_plan'] == 1
+    with pytest.raises(ValueError, match='仅支持标准推广'):
+        validate_package_config({**cfg, 'ad_mode': 'unknown'})
 
     with pytest.raises(ValueError, match='托管plus'):
         validate_package_config({**cfg, 'delivery_mode': '托管plus', 'max_products_per_plan': 2})
@@ -1153,5 +1166,238 @@ def test_manual_select_caps_over_100_notes_and_save_remote_merges_local_fallback
         }])
         saved_plan = next(r for r in svc.list_remote_plans(delivery_mode='托管') if r['remote_plan_id'] == '900099')
         assert saved_plan['product_ids'] == [p1, p2, p3]
+    finally:
+        rt.close()
+
+
+def test_remote_sync_fallback_stays_in_delivery_mode_and_keeps_one_r2_product(tmp_path):
+    rt = Runtime(tmp_path / 'data')
+    try:
+        svc = QianfanAds(Library(rt))
+        standard_product, old_product, latest_product, exact_product = [
+            f'{i:024x}' for i in range(1, 5)
+        ]
+        standard = default_standard_config()
+        r2 = default_r2_config()
+        for config, rid, name, pid in (
+            (standard, '300001', '同名计划', standard_product),
+            (standard, '300003', '仅标准计划', standard_product),
+            (r2, '300001', '全域计划旧名称', exact_product),
+            (r2, '300011', '同名计划', old_product),
+            (r2, '300012', '同名计划', latest_product),
+            (r2, '300004', '仅全域计划', latest_product),
+        ):
+            _, ids = svc.create_append_batch(None, '历史计划包', config, [{
+                'remote_plan_id': rid,
+                'plan_name': name,
+                'items': [{'product_id': pid, 'note_ids': ['6b06974c000000002a00e001']}],
+            }])
+            svc.record_plan_result(ids[0], 'published')
+
+        svc.save_remote_plans([
+            {'remote_plan_id': rid, 'plan_name': name, 'detail_ok': False}
+            for rid, name in (
+                ('300001', '同名计划'), ('300002', '同名计划'), ('300003', '仅标准计划'),
+            )
+        ], scope=SYNC_SCOPE_R2)
+        r2_plans = {row['remote_plan_id']: row for row in svc.list_remote_plans(delivery_mode=R2_DELIVERY_MODE)}
+        assert r2_plans['300001']['product_id'] == exact_product
+        assert r2_plans['300001']['product_ids'] == [exact_product]
+        assert r2_plans['300002']['product_ids'] == [latest_product]
+        assert r2_plans['300003']['product_ids'] == []
+
+        svc.save_remote_plans([
+            {'remote_plan_id': rid, 'plan_name': name, 'detail_ok': False}
+            for rid, name in (('300004', '仅全域计划'), ('300005', '同名计划'))
+        ], scope=SYNC_SCOPE_STANDARD)
+        standard_plans = {row['remote_plan_id']: row for row in svc.list_remote_plans()}
+        assert standard_plans['300004']['product_ids'] == []
+        assert standard_plans['300005']['product_ids'] == [standard_product]
+    finally:
+        rt.close()
+
+
+def test_r2_config_preview_independent_unpromoted_counts_and_scoped_sync(tmp_path, monkeypatch):
+    rt = Runtime(tmp_path / 'data')
+    lib = Library(rt)
+    try:
+        p1, p2 = _seed_ledger(lib)
+        svc = QianfanAds(lib)
+
+        # 1) R2 config validation
+        r2_cfg = validate_package_config(default_r2_config())
+        assert r2_cfg['ad_mode'] == AD_MODE_R2
+        assert r2_cfg['delivery_mode'] == R2_DELIVERY_MODE
+        assert r2_cfg['budget_mode'] == '不限'
+        assert r2_cfg['daily_budget'] == ''
+        assert r2_cfg['fast_new_customer'] is False
+        assert r2_cfg['manual_notes'] is True
+        assert max_notes_for_mode(R2_DELIVERY_MODE) == R2_MAX_NOTES_BATCH == 200
+
+        custom_r2 = validate_package_config({
+            **default_r2_config(),
+            'default_bid': '4.44',
+            'budget_mode': '自定义预算',
+            'daily_budget': '500',
+            'fast_new_customer': True,
+        })
+        assert custom_r2['default_bid'] == '4.44'
+        assert custom_r2['daily_budget'] == '500'
+        assert custom_r2['fast_new_customer'] is True
+
+        with pytest.raises(ValueError, match='目标整体ROI'):
+            validate_package_config({**default_r2_config(), 'default_bid': ''})
+        with pytest.raises(ValueError, match='日预算'):
+            validate_package_config({**default_r2_config(), 'budget_mode': '自定义预算', 'daily_budget': ''})
+        assert validate_package_config({**custom_r2, 'default_bid': '100'})['default_bid'] == '100'
+        with pytest.raises(ValueError, match='目标整体ROI不能大于 100'):
+            validate_package_config({**custom_r2, 'default_bid': '100.01'})
+        for boundary in ('300', '999999'):
+            assert validate_package_config({**custom_r2, 'daily_budget': boundary})['daily_budget'] == boundary
+        for out_of_range in ('299.99', '999999.01'):
+            with pytest.raises(ValueError, match='日预算须在 300 到 999999 之间'):
+                validate_package_config({**custom_r2, 'daily_budget': out_of_range})
+
+        # 2) R2 preview: 1 plan per product, >200 truncation + overflow, soft warning without blocking
+        many_entries = [
+            {'product_id': p1, 'product_name': '冰川魅蓝水晶耳钉', 'note_id': f'6b06974c000000002a03{i:04x}'}
+            for i in range(205)
+        ] + [
+            {'product_id': p2, 'product_name': '简约藤蔓缠绕耳环', 'note_id': f'6b05279f0000000023010c0{i}'}
+            for i in range(1, 3)
+        ]
+        preview = build_r2_plan_preview(
+            '全域包',
+            custom_r2,
+            many_entries,
+            existing_r2_product_ids={p2},
+            remote_r2_plans=[{
+                'remote_plan_id': '880001',
+                'plan_name': '全域_冰川魅蓝水晶耳钉',
+                'product_id': p1,
+                'delivery_mode': R2_DELIVERY_MODE,
+                'status': '有效',
+                'note_ids': [],
+            }],
+        )
+        assert len(preview['plans']) == 2
+        assert preview['plans'][0]['note_count'] == 200
+        assert preview['plans'][1]['note_count'] == 2
+        assert len(preview['overflow']) == 1
+        assert len(preview['overflow'][0]['note_ids']) == 5
+        assert any('200 篇上限' in w for w in preview['warnings'])
+        assert any('已有线上在投全域计划' in w for w in preview['warnings'])
+        assert any('本地记录已发布过全域计划' in w for w in preview['warnings'])
+
+        # 3) Independent unpromoted tracking across 托管plus / 托管 / 全域推广
+        plus_pkg = svc.save_package('Plus包', default_standard_config())
+        managed_cfg = validate_package_config({**default_standard_config(), 'delivery_mode': '托管'})
+        managed_pkg = svc.save_package('托管包', managed_cfg)
+        r2_pkg = svc.save_package('全域包', custom_r2)
+
+        target_nid = '6b06974c000000002a00e001'
+        _, plus_ids = svc.create_batch(plus_pkg, 'Plus包', default_standard_config(), [{
+            'plan_name': 'plus-1',
+            'bid': '4.0',
+            'items': [{'product_id': p1, 'product_name': '耳钉', 'note_ids': [target_nid]}],
+        }])
+        svc.record_plan_result(plus_ids[0], 'published', message='ok')
+
+        assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode='托管plus')) == 9
+        assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode='托管')) == 10
+        assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode=R2_DELIVERY_MODE)) == 10
+
+        _, r2_ids = svc.create_batch(r2_pkg, '全域包', custom_r2, [{
+            'plan_name': '全域_耳钉',
+            'bid': '4.44',
+            'items': [{'product_id': p1, 'product_name': '耳钉', 'note_ids': [target_nid]}],
+        }])
+        svc.record_plan_result(r2_ids[0], 'published', message='ok')
+
+        assert p1 in svc.published_r2_product_ids()
+        assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode=R2_DELIVERY_MODE)) == 9
+        assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode='托管')) == 10
+        row_target = next(r for r in svc.ledger_entries() if r['note_id'] == target_nid)
+        assert row_target['promoted_by_mode'] == {'托管plus': 1, '托管': 0, R2_DELIVERY_MODE: 1}
+
+        # 4) Scoped remote plan sync never wipes the other scope
+        svc.save_remote_plans([{
+            'remote_plan_id': '238764762',
+            'plan_name': '标准Plus计划',
+            'product_id': p1,
+            'delivery_mode': '托管plus',
+            'status': '有效',
+            'note_ids': [target_nid],
+            'note_count': 1,
+        }], synced_at='2026-11-27T10:00:00+08:00', scope=SYNC_SCOPE_STANDARD)
+        svc.save_remote_plans([{
+            'remote_plan_id': '880001',
+            'plan_name': '全域_耳钉',
+            'product_id': p1,
+            'delivery_mode': R2_DELIVERY_MODE,
+            'status': '有效',
+            'note_ids': [target_nid],
+            'note_count': 1,
+        }], synced_at='2026-11-27T11:00:00+08:00', scope=SYNC_SCOPE_R2)
+
+        assert len(svc.list_remote_plans(delivery_mode='托管plus')) == 1
+        r2_remote = svc.list_remote_plans(delivery_mode=R2_DELIVERY_MODE)
+        assert len(r2_remote) == 1
+        assert r2_remote[0]['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage'
+        assert sanitize_ad_edit_url('', '880001', delivery_mode=R2_DELIVERY_MODE) == 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage'
+        assert svc.remote_plans_synced_at(scope=SYNC_SCOPE_STANDARD) == '2026-11-27T10:00:00+08:00'
+        assert svc.remote_plans_synced_at(scope=SYNC_SCOPE_R2) == '2026-11-27T11:00:00+08:00'
+
+        # Re-syncing standard with empty list keeps R2 plans intact
+        svc.save_remote_plans([], synced_at='2026-11-27T12:00:00+08:00', scope=SYNC_SCOPE_STANDARD)
+        assert len(svc.list_remote_plans(delivery_mode='托管plus')) == 0
+        assert len(svc.list_remote_plans(delivery_mode=R2_DELIVERY_MODE)) == 1
+
+        # 5) R2 append preview & 200-note batch validation + edge enqueue
+        append_prev = build_append_preview(many_entries[:205], r2_remote, delivery_mode=R2_DELIVERY_MODE)
+        assert len(append_prev['plans']) == 1
+        assert append_prev['plans'][0]['note_count'] == 200
+        assert any('200 篇' in w for w in append_prev['warnings'])
+        merged_r2 = merge_append_tasks(append_prev['plans'], delivery_mode=R2_DELIVERY_MODE)
+        assert merged_r2[0]['edit_url'].startswith('https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001')
+
+        _, r2_append_ids = svc.create_append_batch(r2_pkg, '全域包', custom_r2, merged_r2)
+        assert len(r2_append_ids) == 1
+        r2_plan = {
+            'plan_name': '全域_ROI边界',
+            'bid': '100',
+            'items': [{'product_id': p1, 'product_name': '耳钉', 'note_ids': [many_entries[0]['note_id']]}],
+        }
+        with pytest.raises(ValueError, match='第 2 条计划的目标整体ROI不能大于 100'):
+            svc.create_batch(r2_pkg, '全域包', custom_r2, [r2_plan, {**r2_plan, 'bid': '100.01'}])
+        _, boundary_ids = svc.create_batch(r2_pkg, '全域包', custom_r2, [r2_plan])
+        assert len(boundary_ids) == 1
+        with pytest.raises(ValueError, match='200'):
+            svc.create_batch(r2_pkg, '全域包', custom_r2, [{
+                'plan_name': '全域_超限',
+                'bid': '4.0',
+                'items': [{'product_id': p1, 'product_name': '耳钉', 'note_ids': [e['note_id'] for e in many_entries[:201]]}],
+            }])
+
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+        settings = {'extension': 'a' * 32, 'binding': '1' * 32, 'edge': 'edge.exe', 'profile': 'Default'}
+        sync_job = edge.enqueue_ad_sync(settings, scope='r2')
+        assert sync_job['scope'] == 'r2'
+        edge.release_ad_plan(sync_job)
+        app_job = edge.enqueue_ad_append({
+            'plan_id': r2_append_ids[0],
+            'remote_plan_id': '880001',
+            'plan_name': '全域_耳钉',
+            'delivery_mode': R2_DELIVERY_MODE,
+            'items': merged_r2[0]['items'],
+            'submit': False,
+        }, settings)
+        assert app_job['edit_url'] == 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage'
+        assert app_job['delivery_mode'] == R2_DELIVERY_MODE
+        edge.release_ad_plan(app_job)
     finally:
         rt.close()

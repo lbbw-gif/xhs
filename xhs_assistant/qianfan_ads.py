@@ -11,7 +11,9 @@ from uuid import uuid4
 from .library import encode, now, rows
 from .qianfan import BEIJING, NOTE_ID
 
-AD_MODES = ('standard',)
+AD_MODE_STANDARD = 'standard'
+AD_MODE_R2 = 'r2'
+AD_MODES = (AD_MODE_STANDARD, AD_MODE_R2)
 FIXED_MARKETING_GOAL = '商品推广'
 FIXED_MARKETING_SCENE = '日常销售'
 FIXED_AD_TYPE = '通投广告'
@@ -20,10 +22,12 @@ MARKETING_SCENES = (FIXED_MARKETING_SCENE,)
 AD_TYPES_BY_SCENE = {
     FIXED_MARKETING_SCENE: (FIXED_AD_TYPE,),
 }
-DELIVERY_MODES = ('托管plus', '托管')
+R2_DELIVERY_MODE = '全域推广'
+DELIVERY_MODES = ('托管plus', '托管', R2_DELIVERY_MODE)
 MAX_PRODUCTS_BY_MODE = {
     '托管plus': 1,
     '托管': 18,
+    R2_DELIVERY_MODE: 1,
 }
 DAILY_SALE_GOALS = (
     '7日总支付ROI',
@@ -51,6 +55,8 @@ EXPANSION_MODES = ('不开启', '开启')
 
 MAX_PLAN_NAME_LEN = 50
 MAX_NOTES_BATCH = 100
+R2_MAX_NOTES_BATCH = 200
+R2_MAX_PLANS_PER_PRODUCT = 1
 PLUS_MAX_PLANS_PER_PRODUCT = 5
 PLUS_STRATEGY_SPLIT = 'split_multi_plan'
 PLUS_STRATEGY_SINGLE = 'single_plan_all'
@@ -73,15 +79,39 @@ EXECUTION_MODES = ('auto_publish', 'fill_only')
 BATCH_ACTION_CREATE = 'create'
 BATCH_ACTION_APPEND = 'append_notes'
 BATCH_ACTIONS = (BATCH_ACTION_CREATE, BATCH_ACTION_APPEND)
+SYNC_SCOPE_STANDARD = 'standard'
+SYNC_SCOPE_R2 = 'r2'
+SYNC_SCOPES = (SYNC_SCOPE_STANDARD, SYNC_SCOPE_R2)
 AD_EDIT_URL_TEMPLATE = 'https://chengfeng.xiaohongshu.com/cf/ad/create/{campaign_id}?from=manage'
+R2_AD_EDIT_URL_TEMPLATE = 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/{campaign_id}?from=manage'
 REMOTE_PLAN_ID = re.compile(r'^\d{1,32}$')
 REMOTE_PLANS_SYNCED_AT_KEY = 'qianfan_ad_remote_plans_synced_at'
+R2_REMOTE_PLANS_SYNCED_AT_KEY = 'qianfan_ad_r2_remote_plans_synced_at'
 NON_APPENDABLE_REMOTE_STATUSES = ('已删除', '已结束', '投放结束', '已归档')
 
 
-def sanitize_ad_edit_url(edit_url, remote_plan_id):
+def is_r2_mode(mode_or_config):
+    if isinstance(mode_or_config, dict):
+        if mode_or_config.get('ad_mode') == AD_MODE_R2:
+            return True
+        return normalize_remote_delivery_mode(mode_or_config.get('delivery_mode')) == R2_DELIVERY_MODE
+    return normalize_remote_delivery_mode(mode_or_config) == R2_DELIVERY_MODE
+
+
+def max_notes_for_mode(mode):
+    return R2_MAX_NOTES_BATCH if is_r2_mode(mode) else MAX_NOTES_BATCH
+
+
+def sanitize_ad_edit_url(edit_url, remote_plan_id, *, delivery_mode='托管plus'):
     rid = str(remote_plan_id or '').strip()
     raw = str(edit_url or '').strip()
+    if is_r2_mode(delivery_mode):
+        if rid and raw and re.fullmatch(
+            rf'https://chengfeng\.xiaohongshu\.com/cf/ad/r2/create/{re.escape(rid)}(?:$|[/?#]).*',
+            raw,
+        ):
+            return raw
+        return R2_AD_EDIT_URL_TEMPLATE.format(campaign_id=rid)
     if rid and raw and re.fullmatch(
         rf'https://chengfeng\.xiaohongshu\.com/cf/ad/create/{re.escape(rid)}(?:$|[/?#]).*',
         raw,
@@ -248,6 +278,22 @@ def default_standard_config():
     }
 
 
+def default_r2_config():
+    return {
+        'ad_mode': AD_MODE_R2,
+        'marketing_goal': FIXED_MARKETING_GOAL,
+        'delivery_mode': R2_DELIVERY_MODE,
+        'default_bid': '4.0',
+        'budget_mode': '不限',
+        'daily_budget': '',
+        'fast_new_customer': False,
+        'manual_notes': True,
+        'max_products_per_plan': 1,
+        'max_notes_per_product': R2_MAX_NOTES_BATCH,
+        'max_notes_per_plan': R2_MAX_NOTES_BATCH,
+    }
+
+
 def ad_types_for_scene(scene):
     return AD_TYPES_BY_SCENE.get(scene, AD_TYPES_BY_SCENE['日常销售'])
 
@@ -265,6 +311,8 @@ def has_fast_bid(scene, ad_type):
 
 
 def has_bid_input(config):
+    if is_r2_mode(config):
+        return True
     if config.get('bidding_way') == '放量投放':
         return False
     if config.get('marketing_scene') == '笔记加热' and config.get('ad_type') == '搜索广告':
@@ -272,7 +320,7 @@ def has_bid_input(config):
     return True
 
 
-def _positive_number_str(value, field_label, *, allow_empty=False, max_decimals=None):
+def _positive_number_str(value, field_label, *, allow_empty=False, max_decimals=None, minimum=None, maximum=None):
     text = str(value if value is not None else '').strip()
     if not text:
         if allow_empty:
@@ -284,6 +332,14 @@ def _positive_number_str(value, field_label, *, allow_empty=False, max_decimals=
         raise ValueError(f'{field_label}必须是大于 0 的数字。') from exc
     if not amount.is_finite() or amount <= 0:
         raise ValueError(f'{field_label}必须大于 0。')
+    below_minimum = minimum is not None and amount < minimum
+    above_maximum = maximum is not None and amount > maximum
+    if below_minimum or above_maximum:
+        if minimum is not None and maximum is not None:
+            raise ValueError(f'{field_label}须在 {minimum} 到 {maximum} 之间。')
+        if below_minimum:
+            raise ValueError(f'{field_label}不能小于 {minimum}。')
+        raise ValueError(f'{field_label}不能大于 {maximum}。')
     normalized_dec = amount.normalize()
     exponent = normalized_dec.as_tuple().exponent
     if max_decimals is not None and isinstance(exponent, int) and -exponent > max_decimals:
@@ -318,11 +374,46 @@ def _int_in_range(value, minimum, maximum, field_label):
 def validate_package_config(raw):
     if not isinstance(raw, dict):
         raise ValueError('计划包配置格式无效。')
+    if raw.get('ad_mode') not in (None, *AD_MODES):
+        raise ValueError('当前仅支持标准推广（standard）或全域推广（r2）。')
+    if raw.get('delivery_mode') == R2_DELIVERY_MODE or (
+        raw.get('ad_mode') == AD_MODE_R2 and raw.get('delivery_mode') in (None, '', R2_DELIVERY_MODE)
+    ):
+        config = default_r2_config()
+        config.update(raw)
+        config['ad_mode'] = AD_MODE_R2
+        config['delivery_mode'] = R2_DELIVERY_MODE
+        config['marketing_goal'] = FIXED_MARKETING_GOAL
+        config['default_bid'] = _positive_number_str(
+            config.get('default_bid', ''),
+            '目标整体ROI',
+            allow_empty=False,
+            max_decimals=2,
+            maximum=Decimal('100'),
+        )
+        if config['budget_mode'] not in BUDGET_MODES:
+            raise ValueError('日预算模式无效。')
+        if config['budget_mode'] == '自定义预算':
+            config['daily_budget'] = _positive_number_str(
+                config.get('daily_budget', ''),
+                '日预算',
+                max_decimals=2,
+                minimum=Decimal('300'),
+                maximum=Decimal('999999'),
+            )
+        else:
+            config['daily_budget'] = ''
+        config['fast_new_customer'] = bool(config.get('fast_new_customer'))
+        config['manual_notes'] = True
+        config['max_products_per_plan'] = 1
+        config['max_notes_per_product'] = R2_MAX_NOTES_BATCH
+        config['max_notes_per_plan'] = R2_MAX_NOTES_BATCH
+        return config
+
     config = default_standard_config()
     config.update(raw)
+    config['ad_mode'] = AD_MODE_STANDARD
 
-    if config['ad_mode'] not in AD_MODES:
-        raise ValueError('当前仅支持标准推广（standard）。')
     # Fixed standard promotion baseline: always verified on the web page during execution.
     config['marketing_goal'] = FIXED_MARKETING_GOAL
     config['marketing_scene'] = FIXED_MARKETING_SCENE
@@ -716,13 +807,97 @@ def build_plus_plan_preview(
     }
 
 
+def build_r2_plan_preview(
+    package_name,
+    config,
+    entries,
+    *,
+    promoted_notes=None,
+    skip_promoted=False,
+    existing_r2_product_ids=None,
+    remote_r2_plans=None,
+    moment=None,
+):
+    """Build 全域推广 (R2) plans (strictly 1 product per plan, max 200 notes per plan)."""
+    validated = validate_package_config(config)
+    if validated['delivery_mode'] != R2_DELIVERY_MODE:
+        raise ValueError('仅「全域推广」计划包可使用全域推广拆分规则。')
+
+    grouped, product_names = _group_entries_by_product(
+        entries,
+        promoted_notes=promoted_notes,
+        skip_promoted=skip_promoted,
+    )
+    active_remote_products = set()
+    for raw_plan in remote_r2_plans or ():
+        if not is_remote_plan_appendable(raw_plan):
+            continue
+        norm = _normalize_remote_plan_entry(raw_plan)
+        if norm and norm['delivery_mode'] == R2_DELIVERY_MODE:
+            active_remote_products.update(norm['product_ids'])
+    local_r2_products = {
+        str(pid).strip() for pid in (existing_r2_product_ids or ()) if NOTE_ID.fullmatch(str(pid).strip())
+    }
+
+    plans = []
+    warnings = []
+    overflow = []
+    position = 0
+    for product_id, note_ids in grouped.items():
+        product_name = product_names.get(product_id, '')
+        label = product_name or product_id[-6:]
+        selected_notes = note_ids[:R2_MAX_NOTES_BATCH]
+        leftover = note_ids[R2_MAX_NOTES_BATCH:]
+        if leftover:
+            overflow.append({
+                'product_id': product_id,
+                'product_name': product_name,
+                'note_ids': list(leftover),
+            })
+            warnings.append(
+                f'商品「{label}」超过全域单计划 {R2_MAX_NOTES_BATCH} 篇上限，剩余 {len(leftover)} 篇未排入（已保留勾选）'
+            )
+
+        if product_id in active_remote_products:
+            warnings.append(
+                f'提醒：商品「{label}」已有线上在投全域计划，全域同商品仅允许 1 条在投计划，建议改用「已有计划加笔记」（如线上已删旧计划可忽略）'
+            )
+        elif product_id in local_r2_products:
+            warnings.append(
+                f'提醒：商品「{label}」本地记录已发布过全域计划，全域同商品仅允许 1 条在投计划（如线上已删旧计划可忽略）'
+            )
+
+        position += 1
+        items = [{
+            'product_id': product_id,
+            'product_name': product_name,
+            'note_ids': list(selected_notes),
+        }]
+        plans.append({
+            'position': position,
+            'plan_name': sanitize_plan_name(f'全域_{label}'),
+            'bid': validated['default_bid'],
+            'items': deepcopy(items),
+            'product_count': 1,
+            'note_count': len(selected_notes),
+        })
+
+    return {
+        'plans': plans,
+        'warnings': warnings,
+        'overflow': overflow,
+    }
+
+
 def normalize_remote_delivery_mode(value):
-    """Normalize Chengfeng delivery mode strings to '托管plus', '托管', or ''."""
+    """Normalize Chengfeng delivery mode strings to '托管plus', '托管', '全域推广', or ''."""
     compact_val = re.sub(r'\s+', '', str(value or '')).lower()
     if compact_val == '托管plus':
         return '托管plus'
     if compact_val == '托管':
         return '托管'
+    if compact_val in ('全域推广', '全域', 'r2', '简单投', '全站推广'):
+        return R2_DELIVERY_MODE
     return ''
 
 
@@ -949,7 +1124,7 @@ def _normalize_remote_plan_entry(raw_plan):
         'status': str(raw_plan.get('status') or '').strip(),
         'note_ids': existing_ids,
         'note_count': note_count,
-        'edit_url': sanitize_ad_edit_url(raw_plan.get('edit_url'), rid),
+        'edit_url': sanitize_ad_edit_url(raw_plan.get('edit_url'), rid, delivery_mode=mode),
         'created_at': str(raw_plan.get('created_at') or '').strip(),
     }
 
@@ -964,6 +1139,7 @@ def build_append_preview(
 ):
     """Match selected product-bound notes to synced remote plans filtered by delivery_mode."""
     target_mode = normalize_remote_delivery_mode(delivery_mode) or '托管plus'
+    note_limit = max_notes_for_mode(target_mode)
     grouped, product_names = _group_entries_by_product(
         entries,
         promoted_notes=promoted_notes,
@@ -1000,7 +1176,7 @@ def build_append_preview(
         candidates = candidates_by_product.get(product_id, [])
         if not candidates:
             if target_mode == '托管' and expandable_plans:
-                capped_notes = note_ids[:MAX_NOTES_BATCH]
+                capped_notes = note_ids[:note_limit]
                 position += 1
                 tasks.append({
                     'position': position,
@@ -1029,9 +1205,9 @@ def build_append_preview(
                 warnings.append(
                     f'商品「{label}」未命中已有托管计划，可在下拉框手动选择未满 {MANAGED_MAX_PRODUCTS} 品的托管计划加入'
                 )
-                if len(note_ids) > MAX_NOTES_BATCH:
+                if len(note_ids) > note_limit:
                     warnings.append(
-                        f'商品「{label}」本次待加笔记超过单次上限 {MAX_NOTES_BATCH} 篇，已自动截断为前 {MAX_NOTES_BATCH} 篇（剩余 {len(note_ids) - MAX_NOTES_BATCH} 篇保留勾选供下次追加）'
+                        f'商品「{label}」本次待加笔记超过单次上限 {note_limit} 篇，已自动截断为前 {note_limit} 篇（剩余 {len(note_ids) - note_limit} 篇保留勾选供下次追加）'
                     )
                 continue
 
@@ -1079,15 +1255,15 @@ def build_append_preview(
                 f'商品「{label}」有 {skipped_existing} 篇笔记已在线上计划「{selected["plan_name"]}」中，已自动去重'
             )
 
-        capped_notes = fresh_notes[:MAX_NOTES_BATCH]
-        if len(fresh_notes) > MAX_NOTES_BATCH:
+        capped_notes = fresh_notes[:note_limit]
+        if len(fresh_notes) > note_limit:
             warnings.append(
-                f'商品「{label}」本次待加笔记超过单次上限 {MAX_NOTES_BATCH} 篇，已自动截断为前 {MAX_NOTES_BATCH} 篇（剩余 {len(fresh_notes) - MAX_NOTES_BATCH} 篇保留勾选供下次追加）'
+                f'商品「{label}」本次待加笔记超过单次上限 {note_limit} 篇，已自动截断为前 {note_limit} 篇（剩余 {len(fresh_notes) - note_limit} 篇保留勾选供下次追加）'
             )
 
-        if selected['note_count'] + len(capped_notes) > MAX_NOTES_BATCH:
+        if selected['note_count'] + len(capped_notes) > note_limit:
             warnings.append(
-                f'提醒：商品「{label}」线上计划已有 {selected["note_count"]} 篇笔记，本次再加 {len(capped_notes)} 篇可能超过单计划 {MAX_NOTES_BATCH} 篇上限'
+                f'提醒：商品「{label}」线上计划已有 {selected["note_count"]} 篇笔记，本次再加 {len(capped_notes)} 篇可能超过单计划 {note_limit} 篇上限'
             )
 
         position += 1
@@ -1125,6 +1301,7 @@ def build_append_preview(
 def merge_append_tasks(tasks, *, delivery_mode='托管plus', remote_plans_by_id=None):
     """Group checked per-product append tasks by target remote_plan_id and enforce mode limits."""
     mode = normalize_remote_delivery_mode(delivery_mode) or '托管plus'
+    note_limit = max_notes_for_mode(mode)
     remote_map = dict(remote_plans_by_id or {})
     grouped = {}
     order = []
@@ -1138,7 +1315,7 @@ def merge_append_tasks(tasks, *, delivery_mode='托管plus', remote_plans_by_id=
             entry = {
                 'remote_plan_id': rid,
                 'plan_name': _clean_plan_text(task.get('plan_name') or '') or f'计划 {rid}',
-                'edit_url': sanitize_ad_edit_url(task.get('edit_url'), rid),
+                'edit_url': sanitize_ad_edit_url(task.get('edit_url'), rid, delivery_mode=mode),
                 'items_by_pid': {},
                 'existing_product_ids': set(
                     str(p).strip()
@@ -1196,11 +1373,11 @@ def merge_append_tasks(tasks, *, delivery_mode='托管plus', remote_plans_by_id=
         existing_pids = remote_pids or entry['existing_product_ids']
 
         new_pids = [it['product_id'] for it in items if it['product_id'] not in existing_pids]
-        if mode == '托管plus':
+        if mode in ('托管plus', R2_DELIVERY_MODE):
             if len(items) != 1:
-                raise ValueError(f'托管plus计划「{entry["plan_name"]}」仅支持单商品追加。')
+                raise ValueError(f'{mode}计划「{entry["plan_name"]}」仅支持单商品追加。')
             if existing_pids and new_pids:
-                raise ValueError(f'托管plus计划「{entry["plan_name"]}」不支持追加新商品。')
+                raise ValueError(f'{mode}计划「{entry["plan_name"]}」不支持追加新商品。')
         else:
             total_after = len(existing_pids) + len(new_pids)
             if total_after > MANAGED_MAX_PRODUCTS:
@@ -1210,9 +1387,9 @@ def merge_append_tasks(tasks, *, delivery_mode='托管plus', remote_plans_by_id=
                 )
 
         total_notes = sum(len(it['note_ids']) for it in items)
-        if total_notes > MAX_NOTES_BATCH:
+        if total_notes > note_limit:
             raise ValueError(
-                f'线上计划「{entry["plan_name"]}」本次合并后待追加笔记共 {total_notes} 篇，超出单次上限 {MAX_NOTES_BATCH} 篇。'
+                f'线上计划「{entry["plan_name"]}」本次合并后待追加笔记共 {total_notes} 篇，超出单次上限 {note_limit} 篇。'
             )
 
         deduped_rows = list(dict.fromkeys(entry['row_indices']))
@@ -1303,15 +1480,61 @@ class QianfanAds:
 
         self.db.submit(remove).result()
 
-    def promoted_note_counts(self):
+    def promoted_note_counts_by_mode(self):
         records = self.library.query(
-            '''SELECT pn.product_id, pn.note_id, COUNT(DISTINCT pn.plan_id) AS cnt
+            '''SELECT pn.product_id, pn.note_id, pn.plan_id, b.package_snapshot
                FROM qianfan_ad_plan_notes pn
                JOIN qianfan_ad_plans p ON p.id = pn.plan_id
-               WHERE p.state = 'published'
-               GROUP BY pn.product_id, pn.note_id'''
+               JOIN qianfan_ad_batches b ON b.id = p.batch_id
+               WHERE p.state = 'published' '''
         )
-        return {(row['product_id'], row['note_id']): int(row['cnt']) for row in records}
+        seen_by_mode = {}
+        for row in records:
+            try:
+                snap = json.loads(row['package_snapshot'] or '{}')
+            except ValueError:
+                snap = {}
+            mode = normalize_remote_delivery_mode(snap.get('delivery_mode')) or '托管plus'
+            key = (row['product_id'], row['note_id'])
+            bucket = seen_by_mode.setdefault(key, {'托管plus': set(), '托管': set(), R2_DELIVERY_MODE: set()})
+            bucket[mode].add(row['plan_id'])
+        return {
+            key: {mode: len(plan_ids) for mode, plan_ids in bucket.items()}
+            for key, bucket in seen_by_mode.items()
+        }
+
+    def promoted_note_counts(self, *, delivery_mode=None):
+        by_mode = self.promoted_note_counts_by_mode()
+        if delivery_mode is None:
+            return {
+                key: total
+                for key, counts in by_mode.items()
+                if (total := sum(counts.values())) > 0
+            }
+        mode_key = normalize_remote_delivery_mode(delivery_mode) or '托管plus'
+        return {
+            key: cnt
+            for key, counts in by_mode.items()
+            if (cnt := counts.get(mode_key, 0)) > 0
+        }
+
+    def published_r2_product_ids(self):
+        records = self.library.query(
+            '''SELECT DISTINCT pn.product_id, b.package_snapshot
+               FROM qianfan_ad_plan_notes pn
+               JOIN qianfan_ad_plans p ON p.id = pn.plan_id
+               JOIN qianfan_ad_batches b ON b.id = p.batch_id
+               WHERE p.state = 'published' AND COALESCE(b.action_type, 'create') = 'create' '''
+        )
+        product_ids = set()
+        for row in records:
+            try:
+                snap = json.loads(row['package_snapshot'] or '{}')
+            except ValueError:
+                snap = {}
+            if normalize_remote_delivery_mode(snap.get('delivery_mode')) == R2_DELIVERY_MODE:
+                product_ids.add(row['product_id'])
+        return product_ids
 
     def published_plus_plan_counts(self):
         records = self.library.query(
@@ -1332,7 +1555,13 @@ class QianfanAds:
                 counts[pid] = counts.get(pid, 0) + 1
         return counts
 
-    def save_remote_plans(self, plans, *, synced_at=None):
+    def save_remote_plans(self, plans, *, synced_at=None, scope=SYNC_SCOPE_STANDARD):
+        if scope not in SYNC_SCOPES:
+            raise ValueError(f'不支持的同步范围：{scope}')
+        target_modes = (R2_DELIVERY_MODE,) if scope == SYNC_SCOPE_R2 else ('托管plus', '托管')
+        default_raw_mode = R2_DELIVERY_MODE if scope == SYNC_SCOPE_R2 else '托管plus'
+        sync_key = R2_REMOTE_PLANS_SYNCED_AT_KEY if scope == SYNC_SCOPE_R2 else REMOTE_PLANS_SYNCED_AT_KEY
+        placeholders = ','.join('?' for _ in target_modes)
         stamp = synced_at or now()
         cleaned = []
         seen_ids = set()
@@ -1340,8 +1569,8 @@ class QianfanAds:
             if not isinstance(raw, dict):
                 continue
             rid = str(raw.get('remote_plan_id') or '').strip()
-            mode = normalize_remote_delivery_mode(raw.get('delivery_mode') or '托管plus')
-            if not REMOTE_PLAN_ID.fullmatch(rid) or rid in seen_ids or not mode:
+            mode = normalize_remote_delivery_mode(raw.get('delivery_mode') or default_raw_mode)
+            if not REMOTE_PLAN_ID.fullmatch(rid) or rid in seen_ids or mode not in target_modes:
                 continue
             seen_ids.add(rid)
             plan_name = _clean_plan_text(raw.get('plan_name') or '') or f'计划 {rid}'
@@ -1387,7 +1616,7 @@ class QianfanAds:
             except (TypeError, ValueError):
                 reported_count = 0
             note_count = max(len(note_ids), max(0, reported_count))
-            edit_url = sanitize_ad_edit_url(raw.get('edit_url'), rid)
+            edit_url = sanitize_ad_edit_url(raw.get('edit_url'), rid, delivery_mode=mode)
             cleaned.append({
                 'remote_plan_id': rid,
                 'plan_name': plan_name,
@@ -1406,18 +1635,27 @@ class QianfanAds:
 
         def save(c):
             c.execute('BEGIN IMMEDIATE')
-            # Build local fallback maps from published plans (merge create + append rows chronologically)
+            # Standard modes merge published rows in order. R2 keeps the latest product per key.
+            single_product_fallback = scope == SYNC_SCOPE_R2
             local_by_remote_id = {}
             local_by_name = {}
             for row in c.execute(
-                "SELECT remote_plan_id, plan_name, items_json FROM qianfan_ad_plans WHERE state = 'published' ORDER BY updated ASC, id ASC"
+                '''SELECT p.remote_plan_id, p.plan_name, p.items_json, b.package_snapshot
+                   FROM qianfan_ad_plans p
+                   JOIN qianfan_ad_batches b ON b.id = p.batch_id
+                   WHERE p.state = 'published'
+                   ORDER BY p.updated ASC, (COALESCE(b.action_type, 'create') = 'append_notes') ASC, p.rowid ASC'''
             ):
                 rid_key = str(row[0] or '').strip()
                 pname = _clean_plan_text(row[1] or '')
                 try:
+                    snapshot = json.loads(row[3] or '{}')
                     items = json.loads(row[2] or '[]')
                 except ValueError:
-                    items = []
+                    continue
+                mode = normalize_remote_delivery_mode(snapshot.get('delivery_mode')) if isinstance(snapshot, dict) else ''
+                if mode not in target_modes:
+                    continue
                 item_pids = [
                     str(it.get('product_id') or '').strip()
                     for it in items
@@ -1425,13 +1663,13 @@ class QianfanAds:
                 ]
                 if not item_pids:
                     continue
-                if rid_key:
-                    bucket = local_by_remote_id.setdefault(rid_key, [])
-                    for pid_item in item_pids:
-                        if pid_item not in bucket:
-                            bucket.append(pid_item)
-                if pname:
-                    bucket = local_by_name.setdefault(pname, [])
+                for mapping, key in ((local_by_remote_id, rid_key), (local_by_name, pname)):
+                    if not key:
+                        continue
+                    if single_product_fallback:
+                        mapping[key] = item_pids[:1]
+                        continue
+                    bucket = mapping.setdefault(key, [])
                     for pid_item in item_pids:
                         if pid_item not in bucket:
                             bucket.append(pid_item)
@@ -1442,9 +1680,10 @@ class QianfanAds:
             }
             previous = {}
             for row in c.execute(
-                '''SELECT remote_plan_id, product_id, product_name, note_ids_json, note_count,
-                          product_ids_json, product_notes_json
-                   FROM qianfan_ad_remote_plans'''
+                f'''SELECT remote_plan_id, product_id, product_name, note_ids_json, note_count,
+                           product_ids_json, product_notes_json
+                    FROM qianfan_ad_remote_plans WHERE delivery_mode IN ({placeholders})''',
+                target_modes,
             ):
                 try:
                     prev_notes = [
@@ -1474,14 +1713,16 @@ class QianfanAds:
                     if NOTE_ID.fullmatch(str(p).strip())
                 }
                 previous[row[0]] = (row[1] or '', row[2] or '', prev_notes, int(row[4] or 0), prev_pids, prev_pnotes)
-            c.execute('DELETE FROM qianfan_ad_remote_plans')
+            c.execute(f'DELETE FROM qianfan_ad_remote_plans WHERE delivery_mode IN ({placeholders})', target_modes)
             for plan in cleaned:
                 prev = previous.get(plan['remote_plan_id'])
                 use_prev = prev is not None and plan['raw'].get('detail_ok') is False
-                fallback_pids = list(dict.fromkeys([
-                    *local_by_name.get(plan['plan_name'], ()),
-                    *local_by_remote_id.get(plan['remote_plan_id'], ()),
-                ]))
+                name_matches = local_by_name.get(plan['plan_name'], ())
+                id_matches = local_by_remote_id.get(plan['remote_plan_id'], ())
+                if single_product_fallback:
+                    fallback_pids = list(id_matches or name_matches)
+                else:
+                    fallback_pids = list(dict.fromkeys([*name_matches, *id_matches]))
                 pids = (
                     list(plan['product_ids'])
                     or (list(prev[4]) if use_prev else [])
@@ -1530,7 +1771,7 @@ class QianfanAds:
                 )
             c.execute(
                 'INSERT INTO app_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                (REMOTE_PLANS_SYNCED_AT_KEY, stamp),
+                (sync_key, stamp),
             )
             return len(cleaned)
 
@@ -1591,11 +1832,17 @@ class QianfanAds:
                 rec['raw'] = {}
         return records
 
-    def remote_plans_synced_at(self):
-        ts = self.db.get(REMOTE_PLANS_SYNCED_AT_KEY, '')
+    def remote_plans_synced_at(self, *, scope=SYNC_SCOPE_STANDARD):
+        sync_key = R2_REMOTE_PLANS_SYNCED_AT_KEY if scope == SYNC_SCOPE_R2 else REMOTE_PLANS_SYNCED_AT_KEY
+        ts = self.db.get(sync_key, '')
         if ts:
             return ts
-        rows_res = self.library.query('SELECT MAX(synced_at) AS ts FROM qianfan_ad_remote_plans')
+        target_modes = (R2_DELIVERY_MODE,) if scope == SYNC_SCOPE_R2 else ('托管plus', '托管')
+        placeholders = ','.join('?' for _ in target_modes)
+        rows_res = self.library.query(
+            f'SELECT MAX(synced_at) AS ts FROM qianfan_ad_remote_plans WHERE delivery_mode IN ({placeholders})',
+            target_modes,
+        )
         return (rows_res[0]['ts'] or '') if rows_res else ''
 
     def mark_remote_plan_notes_appended(self, remote_plan_id, note_ids, *, items=None):
@@ -1663,7 +1910,7 @@ class QianfanAds:
 
         self.db.submit(update).result()
 
-    def ledger_entries(self, *, search='', product_id=None, account_name=None, only_unpromoted=False):
+    def ledger_entries(self, *, search='', product_id=None, account_name=None, only_unpromoted=False, delivery_mode=None):
         records = self.library.query(
             '''SELECT n.id AS note_id, n.title, n.account_name, n.published_at,
                       qp.product_id, COALESCE(pr.name, '') AS product_name
@@ -1672,11 +1919,14 @@ class QianfanAds:
                LEFT JOIN products pr ON pr.external_id = qp.product_id
                ORDER BY n.published_at DESC, n.id, qp.product_id'''
         )
-        promoted = self.promoted_note_counts()
+        by_mode = self.promoted_note_counts_by_mode()
+        mode_key = normalize_remote_delivery_mode(delivery_mode) if delivery_mode else ''
         terms = str(search or '').strip().casefold().split()
         result = []
         for row in records:
-            count = promoted.get((row['product_id'], row['note_id']), 0)
+            counts_map = by_mode.get((row['product_id'], row['note_id']), {'托管plus': 0, '托管': 0, R2_DELIVERY_MODE: 0})
+            row['promoted_by_mode'] = dict(counts_map)
+            count = counts_map.get(mode_key, 0) if mode_key else sum(counts_map.values())
             row['promoted_count'] = count
             if only_unpromoted and count > 0:
                 continue
@@ -1701,6 +1951,7 @@ class QianfanAds:
             raise ValueError('请至少勾选一条待搭建的推广计划。')
         validated = validate_package_config(config)
         bid_required = has_bid_input(validated)
+        r2 = is_r2_mode(validated)
         cleaned_plans = []
         for idx, plan in enumerate(plans, 1):
             plan_name = sanitize_plan_name(plan.get('plan_name', ''))
@@ -1709,9 +1960,10 @@ class QianfanAds:
             if bid_required:
                 bid_text = _positive_number_str(
                     plan.get('bid', ''),
-                    f'第 {idx} 条计划的出价',
+                    f'第 {idx} 条计划的目标整体ROI' if r2 else f'第 {idx} 条计划的出价',
                     allow_empty=False,
                     max_decimals=2,
+                    maximum=Decimal('100') if r2 else None,
                 )
             else:
                 bid_text = ''
@@ -1737,8 +1989,8 @@ class QianfanAds:
                     'product_name': str(item.get('product_name') or '').strip(),
                     'note_ids': note_ids,
                 })
-            if total_notes > MAX_NOTES_BATCH:
-                raise ValueError(f'第 {idx} 条计划的笔记总数超过单次上限 {MAX_NOTES_BATCH}。')
+            if total_notes > max_notes_for_mode(validated['delivery_mode']):
+                raise ValueError(f"第 {idx} 条计划的笔记总数超过单次上限 {max_notes_for_mode(validated['delivery_mode'])}。")
             cleaned_plans.append({
                 'position': idx,
                 'plan_name': plan_name,
@@ -1817,9 +2069,15 @@ class QianfanAds:
                     'product_name': str(item.get('product_name') or '').strip(),
                     'note_ids': note_ids,
                 })
-            if total_notes > MAX_NOTES_BATCH:
-                raise ValueError(f'第 {idx} 条追加任务的笔记总数超过单次上限 {MAX_NOTES_BATCH}。')
-            edit_url = sanitize_ad_edit_url(task.get('edit_url'), remote_plan_id)
+            if total_notes > max_notes_for_mode(validated['delivery_mode']):
+                raise ValueError(
+                    f"第 {idx} 条追加任务的笔记总数超过单次上限 {max_notes_for_mode(validated['delivery_mode'])}。"
+                )
+            edit_url = sanitize_ad_edit_url(
+                task.get('edit_url'),
+                remote_plan_id,
+                delivery_mode=validated['delivery_mode'],
+            )
             cleaned_tasks.append({
                 'position': idx,
                 'remote_plan_id': remote_plan_id,
