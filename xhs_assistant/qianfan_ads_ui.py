@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
+import sqlite3
 
 from PySide6.QtCore import QRegularExpression, Qt, QSignalBlocker, QTimer
 from PySide6.QtGui import QRegularExpressionValidator
@@ -15,12 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import qianfan_edge as edge
-from .qianfan import BEIJING
+from .qianfan import BEIJING, beijing_time
 from .qianfan_ads import (
     AGE_GROUPS,
     AGE_MODES,
     BATCH_ACTION_APPEND,
     BATCH_ACTION_CREATE,
+    BATCH_ACTION_SMART,
     BUDGET_MODES,
     DAILY_SALE_GOALS,
     DELIVERY_MODES,
@@ -50,6 +52,8 @@ from .qianfan_ads import (
     build_managed_plan_preview,
     build_plus_plan_preview,
     build_r2_plan_preview,
+    build_smart_plan_preview,
+    classify_entries_by_remote_plans,
     default_r2_config,
     default_standard_config,
     extract_missing_note_pairs,
@@ -118,6 +122,10 @@ R2_CREATE_PLAN_HEADERS = [
 APPEND_PLAN_HEADERS = [
     '跑', '序号', '目标线上计划（多条可下拉切换）', '线上状态', '商品（已有篇数）', '本次新增笔记', '状态', '结果说明',
 ]
+SMART_PLAN_HEADERS = [
+    '跑', '序号', '动作', '目标计划 / 计划名称', '出价 / 线上状态',
+    '商品（已有篇数）', '本次笔记', '状态', '结果说明',
+]
 
 
 def _plain_label(text=''):
@@ -153,10 +161,12 @@ class QianfanAdsWidget(QWidget):
         self._ledger_rows = []
         self._selected_pairs = set()
         self._preview_plans = []
-        self._preview_mode = BATCH_ACTION_CREATE
+        self._preview_mode = BATCH_ACTION_SMART
         self._all_remote_plans = []
         self._remote_plans = []
+        self._last_sync_failed_scopes = set()
         self._active_batch_id = None
+        self._active_batch_ids = []
         self._active_action_type = BATCH_ACTION_CREATE
         self._active_queue = []
         self._active_plan_id = None
@@ -164,6 +174,7 @@ class QianfanAdsWidget(QWidget):
         self._active_sync_job = None
         self._active_submit = True
         self._active_from_history = False
+        self._created_plans_published = False
         self._stop_requested = False
         self._active_library = None
         self._recovered_library = None
@@ -179,6 +190,7 @@ class QianfanAdsWidget(QWidget):
         self._build_runner_tab()
         self._build_packages_tab()
         self._build_history_tab()
+        self._on_run_action_mode_changed()
 
         self.timer = QTimer(self, interval=1500)
         self.timer.timeout.connect(self.poll)
@@ -207,25 +219,24 @@ class QianfanAdsWidget(QWidget):
         layout.addLayout(top)
         top.addWidget(QLabel('操作'))
         self.run_action_mode = NoWheelComboBox()
+        self.run_action_mode.addItem('智能分流（已有追加 + 新建）', BATCH_ACTION_SMART)
         self.run_action_mode.addItem('新建推广计划', BATCH_ACTION_CREATE)
         self.run_action_mode.addItem('已有计划加笔记', BATCH_ACTION_APPEND)
         self.run_action_mode.currentIndexChanged.connect(self._on_run_action_mode_changed)
         top.addWidget(self.run_action_mode)
 
-        top.addSpacing(6)
         top.addWidget(QLabel('计划包'))
         self.run_package = NoWheelComboBox()
-        self.run_package.setMinimumWidth(190)
+        self.run_package.setMinimumWidth(120)
+        self.run_package.setMaximumWidth(190)
+        self.run_package.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.run_package.currentIndexChanged.connect(self._on_run_package_changed)
-        top.addWidget(self.run_package)
+        top.addWidget(self.run_package, 1)
 
         manage_btn = QPushButton('管理计划包')
         manage_btn.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
         top.addWidget(manage_btn)
 
-        top.addSpacing(8)
-
-        # 已有计划加笔记：同步乘风在投计划控件
         self.append_bar_box = QWidget()
         append_bar_layout = QHBoxLayout(self.append_bar_box)
         append_bar_layout.setContentsMargins(0, 0, 0, 0)
@@ -235,10 +246,11 @@ class QianfanAdsWidget(QWidget):
         append_bar_layout.addWidget(self.sync_plans_btn)
         self.sync_info_label = _plain_label('尚未同步线上计划')
         self.sync_info_label.setObjectName('muted')
-        append_bar_layout.addWidget(self.sync_info_label)
-        self.append_bar_box.hide()
-        top.addWidget(self.append_bar_box)
+        append_bar_layout.addWidget(self.sync_info_label, 1)
 
+        self.strategy_box = QWidget()
+        strategy_layout = QHBoxLayout(self.strategy_box)
+        strategy_layout.setContentsMargins(0, 0, 0, 0)
         # 托管plus专属现场搭建方式控件
         self.plus_split_box = QWidget()
         plus_split_layout = QHBoxLayout(self.plus_split_box)
@@ -264,7 +276,7 @@ class QianfanAdsWidget(QWidget):
         self.run_plus_max_plans.setRange(1, PLUS_MAX_PLANS_PER_PRODUCT)
         self.run_plus_max_plans.setValue(PLUS_MAX_PLANS_PER_PRODUCT)
         plus_split_layout.addWidget(self.run_plus_max_plans)
-        top.addWidget(self.plus_split_box)
+        strategy_layout.addWidget(self.plus_split_box)
 
         # 普通「托管」模式现场搭建方式控件
         self.managed_split_box = QWidget()
@@ -303,12 +315,15 @@ class QianfanAdsWidget(QWidget):
 
         self._sync_run_managed_controls()
         self.managed_split_box.hide()
-        top.addWidget(self.managed_split_box)
+        strategy_layout.addWidget(self.managed_split_box)
+        strategy_layout.addStretch()
 
         self.generate_btn = QPushButton('生成任务清单')
         self.generate_btn.clicked.connect(self.generate_checklist)
         top.addWidget(self.generate_btn)
-        top.addStretch()
+        top.addSpacing(4)
+        top.addWidget(self.append_bar_box, 2)
+        layout.addWidget(self.strategy_box)
 
         self.package_summary = _plain_label('')
         self.package_summary.setObjectName('muted')
@@ -328,12 +343,14 @@ class QianfanAdsWidget(QWidget):
         filters.addWidget(self.note_search, 1)
 
         self.note_product_filter = NoWheelComboBox()
-        self.note_product_filter.setMinimumWidth(160)
+        self.note_product_filter.setMinimumWidth(145)
+        self.note_product_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.note_product_filter.currentIndexChanged.connect(self._refresh_note_table)
         filters.addWidget(self.note_product_filter)
 
         self.note_account_filter = NoWheelComboBox()
-        self.note_account_filter.setMinimumWidth(120)
+        self.note_account_filter.setMinimumWidth(106)
+        self.note_account_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.note_account_filter.currentIndexChanged.connect(self._refresh_note_table)
         filters.addWidget(self.note_account_filter)
 
@@ -341,6 +358,14 @@ class QianfanAdsWidget(QWidget):
         self.only_unpromoted.setChecked(True)
         self.only_unpromoted.toggled.connect(self._refresh_note_table)
         filters.addWidget(self.only_unpromoted)
+
+        self.note_remote_filter = NoWheelComboBox()
+        self.note_remote_filter.setAccessibleName('线上计划状态筛选')
+        self.note_remote_filter.addItem('全部线上状态', None)
+        self.note_remote_filter.addItem('已有线上计划（可追加）', 'has_remote')
+        self.note_remote_filter.addItem('暂无线上计划（需新建）', 'no_remote')
+        self.note_remote_filter.currentIndexChanged.connect(self._refresh_note_table)
+        filters.addWidget(self.note_remote_filter)
 
         sel_all_btn = QPushButton('全选可见')
         sel_all_btn.clicked.connect(lambda: self._check_visible_notes(True))
@@ -355,16 +380,12 @@ class QianfanAdsWidget(QWidget):
         filters.addWidget(refresh_notes_btn)
 
         self.note_table = _styled_table(
-            ['选', '标题', '笔记 ID', '关联商品', '商品 ID', '发布账号', '发布时间', '推广次数']
+            ['选', '标题', '笔记 ID', '关联商品', '商品 ID', '发布账号', '发布时间', '推广次数', '线上计划']
         )
         self.note_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.note_table.setColumnWidth(0, 42)
-        self.note_table.setColumnWidth(1, 240)
-        self.note_table.setColumnWidth(2, 200)
-        self.note_table.setColumnWidth(3, 180)
-        self.note_table.setColumnWidth(4, 200)
-        self.note_table.setColumnWidth(5, 110)
-        self.note_table.setColumnWidth(6, 150)
+        for col, width in enumerate((110, 110, 104, 110, 87, 114, 69, 89), 1):
+            self.note_table.setColumnWidth(col, width)
         self.note_table.itemChanged.connect(self._on_note_item_changed)
         note_layout.addWidget(self.note_table, 1)
 
@@ -406,14 +427,9 @@ class QianfanAdsWidget(QWidget):
         self.run_status = _plain_label('选择计划包与商品笔记，点击「生成任务清单」开始。')
         plan_layout.addWidget(self.run_status)
 
-        self.plan_table = _styled_table(CREATE_PLAN_HEADERS)
+        self.plan_table = _styled_table(SMART_PLAN_HEADERS)
         self.plan_table.setColumnWidth(0, 42)
         self.plan_table.setColumnWidth(1, 52)
-        self.plan_table.setColumnWidth(2, 260)
-        self.plan_table.setColumnWidth(3, 120)
-        self.plan_table.setColumnWidth(4, 220)
-        self.plan_table.setColumnWidth(5, 220)
-        self.plan_table.setColumnWidth(6, 110)
         plan_layout.addWidget(self.plan_table, 1)
         splitter.addWidget(self.plan_box)
         splitter.setSizes([320, 320])
@@ -697,13 +713,13 @@ class QianfanAdsWidget(QWidget):
             self._service().recover_interrupted()
             self._recovered_library = self.host.service
         self._refresh_packages()
-        self._refresh_remote_plans_summary()
         self._refresh_filter_choices()
         self._refresh_note_table()
         self._refresh_history()
 
     def reset_for_library(self):
         """Clear in-memory selections, checklist, and active state after switching data directory."""
+        self._cancel_active_batches()
         if self._active_job:
             edge.release_ad_plan(self._active_job)
             self._active_job = None
@@ -719,25 +735,27 @@ class QianfanAdsWidget(QWidget):
         self._ledger_rows = []
         self._selected_pairs.clear()
         self._preview_plans = []
-        self._preview_mode = BATCH_ACTION_CREATE
+        self._preview_mode = BATCH_ACTION_SMART
         self._all_remote_plans = []
         self._remote_plans = []
+        self._last_sync_failed_scopes.clear()
         self._history_batches = []
         self._active_batch_id = None
+        self._active_batch_ids.clear()
         self._active_action_type = BATCH_ACTION_CREATE
         self._active_queue = []
         self._active_plan_id = None
         self._active_from_history = False
+        self._created_plans_published = False
         self._stop_requested = False
         self._active_library = None
         self._recovered_library = None
         with QSignalBlocker(self.note_search):
             self.note_search.clear()
         with QSignalBlocker(self.run_action_mode):
-            create_idx = self.run_action_mode.findData(BATCH_ACTION_CREATE)
-            if create_idx >= 0:
-                self.run_action_mode.setCurrentIndex(create_idx)
-        self.plan_table.setRowCount(0)
+            self.run_action_mode.setCurrentIndex(self.run_action_mode.findData(BATCH_ACTION_SMART))
+        with QSignalBlocker(self.note_remote_filter):
+            self.note_remote_filter.setCurrentIndex(0)
         self.batch_table.setRowCount(0)
         self.batch_detail_table.setRowCount(0)
         self.history_status.setText('')
@@ -750,6 +768,8 @@ class QianfanAdsWidget(QWidget):
         self._selected_pairs.update(pairs)
         with QSignalBlocker(self.only_unpromoted):
             self.only_unpromoted.setChecked(False)
+        with QSignalBlocker(self.note_remote_filter):
+            self.note_remote_filter.setCurrentIndex(0)
         self.tabs.setCurrentIndex(0)
         if already_refreshed:
             self._refresh_note_table()
@@ -1084,8 +1104,9 @@ class QianfanAdsWidget(QWidget):
         ):
             self._preview_plans = []
             self._checklist_package_id = None
-            self.plan_table.setRowCount(0)
-            self.run_status.setText('计划包配置已更新，请重新点击「生成任务清单」。')
+            with QSignalBlocker(self.plan_table):
+                self._reset_plan_table(self._checklist_headers(self._preview_mode, self._current_target_delivery_mode()))
+            self.run_status.setText(f'计划包配置已更新，请重新点击「{self.generate_btn.text()}」。')
         self.pkg_status.setText('已保存为新计划包。' if target_pkg_id is None else '已保存修改。')
 
     def duplicate_package(self):
@@ -1117,7 +1138,7 @@ class QianfanAdsWidget(QWidget):
     # Runner: Note Filtering & Plan Checklist
     # ------------------------------------------------------------------
     def _run_action_mode(self):
-        return self.run_action_mode.currentData() or BATCH_ACTION_CREATE
+        return self.run_action_mode.currentData() or BATCH_ACTION_SMART
 
     def _selected_run_package(self):
         pkg_id = self.run_package.currentData()
@@ -1139,7 +1160,12 @@ class QianfanAdsWidget(QWidget):
         scope = self._current_sync_scope()
         self._remote_plans = [p for p in self._all_remote_plans if p.get('delivery_mode') == target_mode]
         synced_at = service.remote_plans_synced_at(scope=scope)
-        ts = synced_at[:16].replace('T', ' ') if synced_at else ''
+        ts = ''
+        if synced_at:
+            try:
+                ts = beijing_time(synced_at).strftime('%Y-%m-%d %H:%M')
+            except ValueError:
+                ts = synced_at[:16].replace('T', ' ')
         suffix = f' · {ts}' if ts else ''
         if scope == SYNC_SCOPE_R2:
             self.sync_plans_btn.setText('同步乘风全域计划')
@@ -1160,18 +1186,50 @@ class QianfanAdsWidget(QWidget):
                 self.sync_info_label.setText(f'上次同步无在投托管计划{suffix}')
             else:
                 self.sync_info_label.setText('尚未同步线上标准计划')
+        if scope in self._last_sync_failed_scopes:
+            self.sync_info_label.setText(f'{self.sync_info_label.text()} · 本次同步失败')
+
+    def _plan_table_columns(self, mode=None):
+        offset = int((mode or self._preview_mode) == BATCH_ACTION_SMART)
+        return {
+            'action': 2 if offset else None,
+            'target': 2 + offset,
+            'bid': 3 + offset,
+            'product': 4 + offset,
+            'notes': 5 + offset,
+            'state': 6 + offset,
+            'message': 7 + offset,
+        }
+
+    def _reset_plan_table(self, headers, row_count=0):
+        for row in range(self.plan_table.rowCount()):
+            for col in (2, 3):
+                self.plan_table.removeCellWidget(row, col)
+        self.plan_table.setRowCount(0)
+        self.plan_table.setColumnCount(len(headers))
+        self.plan_table.setHorizontalHeaderLabels(headers)
+        if headers == SMART_PLAN_HEADERS:
+            widths = (76, 180, 100, 115, 94, 68, 105)
+        else:
+            widths = (260, 120, 220, 220, 110)
+        for col, width in enumerate(widths, 2):
+            self.plan_table.setColumnWidth(col, width)
+        self.plan_table.setRowCount(row_count)
+
+    def _checklist_headers(self, mode, target_mode):
+        if mode == BATCH_ACTION_SMART:
+            return SMART_PLAN_HEADERS
+        if mode == BATCH_ACTION_APPEND:
+            return APPEND_PLAN_HEADERS
+        return R2_CREATE_PLAN_HEADERS if target_mode == R2_DELIVERY_MODE else CREATE_PLAN_HEADERS
 
     def _on_run_action_mode_changed(self, *_):
-        is_append = self._run_action_mode() == BATCH_ACTION_APPEND
-        is_r2 = self._current_target_delivery_mode() == R2_DELIVERY_MODE
+        action = self._run_action_mode()
+        is_append = action == BATCH_ACTION_APPEND
         if not self.running:
             self._preview_plans = []
-            self._preview_mode = self._run_action_mode()
+            self._preview_mode = action
             self._checklist_package_id = None
-            self.plan_table.setRowCount(0)
-            self.plan_table.setHorizontalHeaderLabels(
-                APPEND_PLAN_HEADERS if is_append else (R2_CREATE_PLAN_HEADERS if is_r2 else CREATE_PLAN_HEADERS)
-            )
             self.run_status.setText(
                 '同步线上在投计划并勾选未推广商品笔记，点击「生成追加清单」开始。'
                 if is_append
@@ -1180,6 +1238,9 @@ class QianfanAdsWidget(QWidget):
         self.generate_btn.setText('生成追加清单' if is_append else '生成任务清单')
         self.start_btn.setText('开始追加并保存' if is_append else '开始搭建并发布')
         self.dry_run_btn.setText('试填选中 1 条（不点保存）' if is_append else '试填选中 1 条（不点发布）')
+        if action == BATCH_ACTION_SMART:
+            self.start_btn.setText('开始执行（先追加后新建）')
+            self.dry_run_btn.setText('试填选中 1 条（不点发布/保存）')
         self._on_run_package_changed()
 
     def _sync_run_plus_controls(self, *_):
@@ -1210,7 +1271,9 @@ class QianfanAdsWidget(QWidget):
 
     def _on_run_package_changed(self, *_):
         pkg = self._selected_run_package()
-        is_append = self._run_action_mode() == BATCH_ACTION_APPEND
+        action = self._run_action_mode()
+        is_append = action == BATCH_ACTION_APPEND
+        is_smart = action == BATCH_ACTION_SMART
         target_mode = self._current_target_delivery_mode()
         editable_fields = '目标整体ROI' if target_mode == R2_DELIVERY_MODE else '计划名称 / 出价'
         self.plan_box.setTitle(
@@ -1220,33 +1283,26 @@ class QianfanAdsWidget(QWidget):
         )
         mode_changed = target_mode != getattr(self, '_active_note_filter_mode', None)
         self._active_note_filter_mode = target_mode
-        if mode_changed and hasattr(self, 'note_table'):
+        self.append_bar_box.setVisible(True)
+        self.strategy_box.setVisible(not is_append and target_mode != R2_DELIVERY_MODE)
+        self._refresh_remote_plans_summary()
+        if mode_changed:
             self._refresh_note_table()
-        if hasattr(self, 'sync_plans_btn'):
-            self._refresh_remote_plans_summary()
         if (
-            not is_append
-            and self._preview_plans
+            self._preview_plans
             and not self.running
-            and (not pkg or pkg['id'] != self._checklist_package_id)
+            and (
+                self._checklist_delivery_mode != target_mode
+                or (not is_append and (not pkg or pkg['id'] != self._checklist_package_id))
+            )
         ):
             self._preview_plans = []
             self._checklist_package_id = None
-            self.plan_table.setRowCount(0)
-            self.run_status.setText('已切换计划包，请重新点击「生成任务清单」。')
+            self.run_status.setText(f'已切换计划包，请重新点击「{self.generate_btn.text()}」。')
+        if not self._preview_plans and not self.running:
+            with QSignalBlocker(self.plan_table):
+                self._reset_plan_table(self._checklist_headers(action, target_mode))
         if is_append:
-            self._remote_plans = [p for p in self._all_remote_plans if p.get('delivery_mode') == target_mode]
-            if (
-                self._preview_plans
-                and self._preview_mode == BATCH_ACTION_APPEND
-                and not self.running
-                and self._checklist_delivery_mode != target_mode
-            ):
-                self._preview_plans = []
-                self._checklist_package_id = None
-                self.plan_table.setRowCount(0)
-                self.run_status.setText(f'已切换为「{target_mode}」计划包，请重新点击「生成追加清单」。')
-            self.append_bar_box.setVisible(True)
             self.plus_split_box.setVisible(False)
             self.managed_split_box.setVisible(False)
             if target_mode == R2_DELIVERY_MODE:
@@ -1263,7 +1319,6 @@ class QianfanAdsWidget(QWidget):
                     '追加模式（默认仅匹配「托管plus」计划） · 未选择计划包时默认不勾选新增创意「置顶评论区」；原计划预算、出价、人群定向保持不变。'
                 )
             return
-        self.append_bar_box.setVisible(False)
         if not pkg:
             self.plus_split_box.setVisible(True)
             self.managed_split_box.setVisible(False)
@@ -1275,10 +1330,14 @@ class QianfanAdsWidget(QWidget):
         is_plus = cfg['delivery_mode'] == '托管plus'
         self.plus_split_box.setVisible(is_plus)
         self.managed_split_box.setVisible(not is_plus and not is_r2)
-        if not self._preview_plans:
-            self.plan_table.setHorizontalHeaderLabels(R2_CREATE_PLAN_HEADERS if is_r2 else CREATE_PLAN_HEADERS)
+        budget_desc = f"日预算 {cfg['daily_budget']}元" if cfg['budget_mode'] == '自定义预算' else '日预算不限'
         if is_r2:
-            budget_desc = f"日预算 {cfg['daily_budget']}元" if cfg['budget_mode'] == '自定义预算' else '日预算不限'
+            if is_smart:
+                self.package_summary.setText(
+                    f"智能分流：已有「全域推广」计划的商品自动追加手动笔记。"
+                    f"无计划的商品按「{pkg['name']}」新建（目标整体ROI {cfg['default_bid']} · {budget_desc}）。"
+                )
+                return
             fast_new_desc = ' · 新客快投' if cfg.get('fast_new_customer') else ''
             self.package_summary.setText(
                 f"当前计划包：全域推广 · 商品推广 · 目标整体ROI {cfg['default_bid']} · {budget_desc}{fast_new_desc} · 手动上传笔记（单品 1 条，≤200 篇）"
@@ -1288,8 +1347,14 @@ class QianfanAdsWidget(QWidget):
             self._sync_run_plus_controls()
         else:
             self._sync_run_managed_controls()
-        budget_desc = f"日预算 {cfg['daily_budget']}元" if cfg['budget_mode'] == '自定义预算' else '日预算不限'
         bid_desc = f"出价 {cfg['default_bid']}" if cfg.get('default_bid') else cfg['bidding_way']
+        if is_smart:
+            pin_state = '开启' if cfg.get('pin_comment_component') else '关闭'
+            self.package_summary.setText(
+                f"智能分流：已有「{target_mode}」计划的商品自动追加（置顶评论区：{pin_state}）。"
+                f"无计划的商品按「{pkg['name']}」和所选搭建方式新建（{bid_desc} · {budget_desc}）。"
+            )
+            return
         pin_desc = ' · 置顶评论区' if cfg.get('pin_comment_component') else ''
         self.package_summary.setText(
             f"当前计划包：{cfg['marketing_scene']} · {cfg['ad_type']} · {cfg['delivery_mode']} · "
@@ -1330,13 +1395,27 @@ class QianfanAdsWidget(QWidget):
 
     def _refresh_note_table(self, *_):
         active_mode = self._current_target_delivery_mode()
-        rows = self._service().ledger_entries(
+        service = self._service()
+        rows = service.ledger_entries(
             search=self.note_search.text(),
             product_id=self.note_product_filter.currentData(),
             account_name=self.note_account_filter.currentData(),
             only_unpromoted=self.only_unpromoted.isChecked(),
             delivery_mode=active_mode,
         )
+        remote_by_product = classify_entries_by_remote_plans(
+            (), self._remote_plans, delivery_mode=active_mode,
+        )['remote_by_product']
+        unsynced = not self._remote_plans and not service.remote_plans_synced_at(scope=self._current_sync_scope())
+        remote_filter = self.note_remote_filter.currentData()
+        self._remote_filter_needs_sync = bool(unsynced and remote_filter)
+        if self._remote_filter_needs_sync:
+            rows = []
+        elif remote_filter:
+            rows = [
+                row for row in rows
+                if (row['product_id'] in remote_by_product) == (remote_filter == 'has_remote')
+            ]
         self._ledger_rows = rows
         with QSignalBlocker(self.note_table):
             self.note_table.setRowCount(len(rows))
@@ -1359,6 +1438,8 @@ class QianfanAdsWidget(QWidget):
                 if r2_cnt:
                     parts.append(f'全域 {r2_cnt}')
                 promo_text = ' / '.join(parts) if parts else '未推广'
+                candidates = remote_by_product.get(row['product_id'], ())
+                remote_text = f'已有 {len(candidates)} 条' if candidates else ('未同步' if unsynced else '暂无计划')
                 values = (
                     row['title'],
                     row['note_id'],
@@ -1367,12 +1448,20 @@ class QianfanAdsWidget(QWidget):
                     row['account_name'],
                     row['published_at'],
                     promo_text,
+                    remote_text,
                 )
                 for col, text in enumerate(values, 1):
                     item = QTableWidgetItem(str(text))
                     item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     if col == 7:
                         item.setToolTip(f'托管plus：{plus_cnt} 次\n托管：{managed_cnt} 次\n全域推广：{r2_cnt} 次')
+                    elif col == 8 and candidates:
+                        item.setToolTip('\n'.join(
+                            f"{plan['plan_name']} (ID:{plan['remote_plan_id']}) · {plan['status'] or '—'} · {plan['note_count']} 篇"
+                            for plan in candidates
+                        ))
+                    elif col < 7:
+                        item.setToolTip(str(text))
                     self.note_table.setItem(idx, col, item)
         self._update_note_count()
 
@@ -1408,13 +1497,40 @@ class QianfanAdsWidget(QWidget):
         visible_pairs = {(row['product_id'], row['note_id']) for row in self._ledger_rows}
         hidden_selected = len(self._selected_pairs - visible_pairs)
         suffix = f'（含当前筛选外 {hidden_selected} 条）' if hidden_selected else ''
+        if getattr(self, '_remote_filter_needs_sync', False):
+            suffix += ' · 尚未同步线上计划，请先同步后再按线上状态筛选。'
         self.note_count_label.setText(
             f'当前显示 {len(self._ledger_rows)} 条商品笔记 · 已勾选 {len(self._selected_pairs)} 条{suffix}'
         )
 
+    def _confirm_smart_sync_status(self):
+        scope = self._current_sync_scope()
+        sync_failed = scope in self._last_sync_failed_scopes
+        if not sync_failed and self._service().remote_plans_synced_at(scope=scope):
+            return True
+        reason = '上次同步线上计划失败。' if sync_failed else '当前尚未同步线上计划。'
+        dialog = QMessageBox(QMessageBox.Warning, '请确认线上计划同步状态', (
+            f'{reason} 继续生成时，缓存中没有匹配计划的商品会视为新商品。'
+            '如果缓存为空，所有商品都会按新商品处理，可能重复新建计划。'
+        ), parent=self)
+        sync_button = dialog.addButton('先去同步', QMessageBox.ActionRole)
+        generate_button = dialog.addButton('仍按现有缓存生成', QMessageBox.AcceptRole)
+        cancel_button = dialog.addButton('取消', QMessageBox.RejectRole)
+        dialog.setDefaultButton(sync_button)
+        dialog.setEscapeButton(cancel_button)
+        dialog.exec()
+        if dialog.clickedButton() is sync_button:
+            self.start_sync_remote_plans()
+        return dialog.clickedButton() is generate_button
+
     def generate_checklist(self):
         if self.running:
             self.run_status.setText('当前有推广任务正在执行，请等待完成或先点击「停止后续」。')
+            return
+        action = self._run_action_mode()
+        pkg = self._selected_run_package()
+        if action != BATCH_ACTION_APPEND and not pkg:
+            self.run_status.setText('请先在「计划包管理」中创建并保存至少一个计划包。')
             return
         only_unpromoted = self.only_unpromoted.isChecked()
         target_mode = self._current_target_delivery_mode()
@@ -1433,7 +1549,7 @@ class QianfanAdsWidget(QWidget):
             self.run_status.setText('请先在上方勾选要推广的商品关联笔记。')
             return
 
-        if self._run_action_mode() == BATCH_ACTION_APPEND:
+        if action == BATCH_ACTION_APPEND:
             self._refresh_remote_plans_summary()
             target_mode = self._current_target_delivery_mode()
             result = build_append_preview(chosen, self._remote_plans, delivery_mode=target_mode)
@@ -1442,7 +1558,6 @@ class QianfanAdsWidget(QWidget):
             self._preview_plans = tasks
             self._preview_mode = BATCH_ACTION_APPEND
             self._checklist_delivery_mode = target_mode
-            pkg = self._selected_run_package()
             self._checklist_package_id = pkg['id'] if pkg else None
             self._render_append_table()
             matched_count = sum(
@@ -1469,9 +1584,40 @@ class QianfanAdsWidget(QWidget):
             self.run_status.setText(summary)
             return
 
-        pkg = self._selected_run_package()
-        if not pkg:
-            self.run_status.setText('请先在「计划包管理」中创建并保存至少一个计划包。')
+        if action == BATCH_ACTION_SMART:
+            self._refresh_remote_plans_summary()
+            if not self._confirm_smart_sync_status():
+                return
+            try:
+                result = build_smart_plan_preview(
+                    pkg['name'], pkg['config'], chosen, self._remote_plans,
+                    plus_strategy=self.run_plus_strategy.currentData(),
+                    plus_notes_per_plan=self.run_plus_notes_per_plan.value(),
+                    plus_max_plans=self.run_plus_max_plans.value(),
+                    managed_strategy=self.run_managed_strategy.currentData(),
+                    managed_notes_per_plan=self.run_managed_notes_per_plan.value(),
+                    managed_max_products=self.run_managed_max_products.value(),
+                    managed_notes_per_product=self.run_managed_notes_per_product.value(),
+                    existing_plus_plan_counts=self._service().published_plus_plan_counts() if target_mode == '托管plus' else None,
+                    existing_r2_product_ids=self._service().published_r2_product_ids() if target_mode == R2_DELIVERY_MODE else None,
+                )
+            except ValueError as exc:
+                self.run_status.setText(str(exc))
+                return
+            self._preview_plans = result['plans']
+            self._preview_mode = action
+            self._checklist_package_id = pkg['id']
+            self._checklist_delivery_mode = target_mode
+            self._render_smart_table(bid_editable=has_bid_input(pkg['config']), is_r2=is_r2_mode(pkg['config']))
+            summary = f"已生成智能分流清单：追加 {result['append_count']} 条、新建 {result['create_count']} 条。"
+            switchable = sum(
+                plan.get('match_status') == 'multiple' and plan['note_count'] == 0 for plan in self._preview_plans
+            )
+            if switchable:
+                summary += f'有 {switchable} 条追加项的首选计划已包含全部所选笔记，可在「目标计划」下拉框切换候选计划。'
+            if result['append_count'] or result['create_count']:
+                summary += '核对后点击「开始执行（先追加后新建）」即可连续跑完。'
+            self.run_status.setText(' '.join([summary, *result['warnings']]))
             return
         warnings = []
         is_r2 = pkg['config']['delivery_mode'] == R2_DELIVERY_MODE
@@ -1527,79 +1673,28 @@ class QianfanAdsWidget(QWidget):
         self.run_status.setText(summary)
 
     def _render_plan_table(self, *, bid_editable=True, is_r2=False):
-        self.plan_table.setHorizontalHeaderLabels(R2_CREATE_PLAN_HEADERS if is_r2 else CREATE_PLAN_HEADERS)
-        with QSignalBlocker(self.plan_table):
-            self.plan_table.setRowCount(len(self._preview_plans))
-            for idx, plan in enumerate(self._preview_plans):
-                self.plan_table.removeCellWidget(idx, 2)
-                chk = QTableWidgetItem('')
-                chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
-                chk.setCheckState(Qt.Checked)
-                chk.setData(Qt.UserRole, idx)
-                self.plan_table.setItem(idx, 0, chk)
-
-                pos_item = QTableWidgetItem(str(plan['position']))
-                pos_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                self.plan_table.setItem(idx, 1, pos_item)
-
-                name_item = QTableWidgetItem(plan['plan_name'])
-                if is_r2:
-                    name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    name_item.setToolTip('全域推广网页无计划名称输入框，此处仅作本地展示辨识')
-                else:
-                    name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
-                self.plan_table.setItem(idx, 2, name_item)
-
-                if bid_editable:
-                    bid_item = QTableWidgetItem(str(plan['bid']))
-                    bid_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
-                else:
-                    bid_item = QTableWidgetItem('')
-                    bid_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    bid_item.setToolTip('放量投放无需设置出价')
-                self.plan_table.setItem(idx, 3, bid_item)
-
-                prod_summary = '；'.join(
-                    f"{item['product_name'] or item['product_id'][-6:]}({len(item['note_ids'])}篇)"
-                    for item in plan['items']
-                )
-                prod_item = QTableWidgetItem(f"{plan['product_count']}品：{prod_summary}")
-                prod_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                prod_item.setToolTip('\n'.join(f"{it['product_id']} · {it['product_name']}" for it in plan['items']))
-                self.plan_table.setItem(idx, 4, prod_item)
-
-                all_notes = [nid for item in plan['items'] for nid in item['note_ids']]
-                note_item = QTableWidgetItem(f"{plan['note_count']}篇：" + ', '.join(all_notes[:2]) + ('…' if len(all_notes) > 2 else ''))
-                note_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                note_item.setToolTip('\n'.join(all_notes))
-                self.plan_table.setItem(idx, 5, note_item)
-
-                state_item = QTableWidgetItem(PLAN_STATE_LABELS.get(plan.get('state', 'queued'), '待搭建'))
-                state_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                self.plan_table.setItem(idx, 6, state_item)
-
-                msg_item = QTableWidgetItem(plan.get('message', ''))
-                msg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                self.plan_table.setItem(idx, 7, msg_item)
+        self._render_checklist(
+            R2_CREATE_PLAN_HEADERS if is_r2 else CREATE_PLAN_HEADERS,
+            bid_editable=bid_editable,
+            is_r2=is_r2,
+        )
 
     def _render_append_table(self):
-        self.plan_table.setHorizontalHeaderLabels(APPEND_PLAN_HEADERS)
+        self._render_checklist(APPEND_PLAN_HEADERS)
+
+    def _render_smart_table(self, *, bid_editable, is_r2):
+        self._render_checklist(SMART_PLAN_HEADERS, bid_editable=bid_editable, is_r2=is_r2)
+
+    def _render_checklist(self, headers, *, bid_editable=True, is_r2=False):
+        columns = self._plan_table_columns()
         with QSignalBlocker(self.plan_table):
-            self.plan_table.setRowCount(len(self._preview_plans))
+            self._reset_plan_table(headers, len(self._preview_plans))
             for idx, task in enumerate(self._preview_plans):
-                self.plan_table.removeCellWidget(idx, 2)
-                is_manual = task['match_status'] == 'manual_select'
-                can_run = (
-                    task['match_status'] != 'missing'
-                    and bool(task.get('remote_plan_id'))
-                    and task['note_count'] > 0
-                )
+                is_append = task.get('task_action', self._preview_mode) == BATCH_ACTION_APPEND
+                can_run = not is_append or bool(task.get('remote_plan_id') and task['note_count'])
                 chk = QTableWidgetItem('')
-                chk.setFlags(
-                    (Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
-                    if can_run
-                    else Qt.ItemIsSelectable
-                )
+                chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable
+                             if can_run else Qt.ItemIsSelectable)
                 chk.setCheckState(Qt.Checked if can_run else Qt.Unchecked)
                 chk.setData(Qt.UserRole, idx)
                 self.plan_table.setItem(idx, 0, chk)
@@ -1607,43 +1702,96 @@ class QianfanAdsWidget(QWidget):
                 pos_item = QTableWidgetItem(str(task['position']))
                 pos_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.plan_table.setItem(idx, 1, pos_item)
-
-                candidates = task.get('candidate_plans') or []
-                if is_manual or len(candidates) > 1:
-                    combo = NoWheelComboBox()
-                    if is_manual:
-                        combo.addItem('（未匹配，可手动选托管计划加入）', '')
-                    for cand in candidates:
-                        status_tag = f"·{cand['status']}" if cand.get('status') else ''
-                        prod_tag = (
-                            f"·{cand.get('product_count', 1)}/{MANAGED_MAX_PRODUCTS}品"
-                            if cand.get('delivery_mode') == '托管'
-                            else ''
-                        )
-                        label = f"{cand['plan_name']} (ID:{cand['remote_plan_id']}{status_tag}{prod_tag}·{cand['note_count']}篇)"
-                        combo.addItem(label, cand['remote_plan_id'])
-                    sel_idx = combo.findData(task.get('remote_plan_id', ''))
-                    if sel_idx >= 0:
-                        combo.setCurrentIndex(sel_idx)
-                    combo.currentIndexChanged.connect(lambda _=0, r=idx, cb=combo: self._on_append_candidate_changed(r, cb))
-                    self.plan_table.setCellWidget(idx, 2, combo)
-                    placeholder = QTableWidgetItem(task.get('plan_name', ''))
-                    placeholder.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    self.plan_table.setItem(idx, 2, placeholder)
+                if columns['action'] is not None:
+                    action_item = QTableWidgetItem('追加计划' if is_append else '新建计划')
+                    action_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self.plan_table.setItem(idx, columns['action'], action_item)
+                if is_append:
+                    self._render_append_target(idx, task, columns)
                 else:
-                    mode_label = task.get('delivery_mode') or '托管plus'
-                    target_text = (
-                        f"{task['plan_name']} (ID:{task['remote_plan_id']})"
-                        if task.get('remote_plan_id')
-                        else f'（未找到线上{mode_label}计划）'
-                    )
-                    target_item = QTableWidgetItem(target_text)
-                    target_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    self.plan_table.setItem(idx, 2, target_item)
+                    self._render_create_row(idx, task, columns, bid_editable=bid_editable, is_r2=is_r2)
 
-                self._refresh_append_row_cells(idx, task)
+    def _render_create_row(self, idx, plan, columns, *, bid_editable, is_r2):
+        name_item = QTableWidgetItem(plan['plan_name'])
+        if is_r2:
+            name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            name_item.setToolTip('全域推广网页无计划名称输入框，此处仅作本地展示辨识')
+        else:
+            name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
+        self.plan_table.setItem(idx, columns['target'], name_item)
+
+        if bid_editable:
+            bid_item = QTableWidgetItem(str(plan['bid']))
+            bid_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
+        else:
+            bid_item = QTableWidgetItem('')
+            bid_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            bid_item.setToolTip('放量投放无需设置出价')
+        self.plan_table.setItem(idx, columns['bid'], bid_item)
+
+        prod_summary = '；'.join(
+            f"{item['product_name'] or item['product_id'][-6:]}({len(item['note_ids'])}篇)"
+            for item in plan['items']
+        )
+        prod_item = QTableWidgetItem(f"{plan['product_count']}品：{prod_summary}")
+        prod_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        prod_item.setToolTip('\n'.join(f"{it['product_id']} · {it['product_name']}" for it in plan['items']))
+        self.plan_table.setItem(idx, columns['product'], prod_item)
+
+        all_notes = [nid for item in plan['items'] for nid in item['note_ids']]
+        note_item = QTableWidgetItem(f"{plan['note_count']}篇：" + ', '.join(all_notes[:2]) + ('…' if len(all_notes) > 2 else ''))
+        note_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        note_item.setToolTip('\n'.join(all_notes))
+        self.plan_table.setItem(idx, columns['notes'], note_item)
+
+        state_item = QTableWidgetItem(PLAN_STATE_LABELS.get(plan.get('state', 'queued'), '待搭建'))
+        state_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        self.plan_table.setItem(idx, columns['state'], state_item)
+
+        msg_item = QTableWidgetItem(plan.get('message', ''))
+        msg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        self.plan_table.setItem(idx, columns['message'], msg_item)
+
+    def _render_append_target(self, idx, task, columns):
+        is_manual = task['match_status'] == 'manual_select'
+        candidates = task.get('candidate_plans') or []
+        if is_manual or len(candidates) > 1:
+            combo = NoWheelComboBox()
+            combo.setAccessibleName(f"第 {task['position']} 条任务的目标线上计划")
+            if is_manual:
+                combo.addItem('（未匹配，可手动选托管计划加入）', '')
+            for cand in candidates:
+                status_tag = f"·{cand['status']}" if cand.get('status') else ''
+                prod_tag = (
+                    f"·{cand.get('product_count', 1)}/{MANAGED_MAX_PRODUCTS}品"
+                    if cand.get('delivery_mode') == '托管'
+                    else ''
+                )
+                label = f"{cand['plan_name']} (ID:{cand['remote_plan_id']}{status_tag}{prod_tag}·{cand['note_count']}篇)"
+                combo.addItem(label, cand['remote_plan_id'])
+            sel_idx = combo.findData(task.get('remote_plan_id', ''))
+            if sel_idx >= 0:
+                combo.setCurrentIndex(sel_idx)
+            combo.currentIndexChanged.connect(lambda _=0, r=idx, cb=combo: self._on_append_candidate_changed(r, cb))
+            self.plan_table.setCellWidget(idx, columns['target'], combo)
+            placeholder = QTableWidgetItem(task.get('plan_name', ''))
+            placeholder.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.plan_table.setItem(idx, columns['target'], placeholder)
+        else:
+            mode_label = task.get('delivery_mode') or '托管plus'
+            target_text = (
+                f"{task['plan_name']} (ID:{task['remote_plan_id']})"
+                if task.get('remote_plan_id')
+                else f'（未找到线上{mode_label}计划）'
+            )
+            target_item = QTableWidgetItem(target_text)
+            target_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.plan_table.setItem(idx, columns['target'], target_item)
+
+        self._refresh_append_row_cells(idx, task)
 
     def _refresh_append_row_cells(self, idx, task):
+        columns = self._plan_table_columns()
         is_missing = task['match_status'] == 'missing'
         unselected_manual = task['match_status'] == 'manual_select' and not task.get('remote_plan_id')
         status_text = (
@@ -1653,7 +1801,7 @@ class QianfanAdsWidget(QWidget):
         )
         status_item = QTableWidgetItem(status_text)
         status_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-        self.plan_table.setItem(idx, 3, status_item)
+        self.plan_table.setItem(idx, columns['bid'], status_item)
 
         item = task['items'][0]
         prod_label = item['product_name'] or item['product_id'][-6:]
@@ -1673,7 +1821,7 @@ class QianfanAdsWidget(QWidget):
         prod_item = QTableWidgetItem(prod_text)
         prod_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         prod_item.setToolTip(f"{item['product_id']} · {item['product_name']}")
-        self.plan_table.setItem(idx, 4, prod_item)
+        self.plan_table.setItem(idx, columns['product'], prod_item)
 
         notes = item['note_ids']
         note_text = (
@@ -1684,7 +1832,7 @@ class QianfanAdsWidget(QWidget):
         note_item = QTableWidgetItem(note_text)
         note_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         note_item.setToolTip('\n'.join(notes))
-        self.plan_table.setItem(idx, 5, note_item)
+        self.plan_table.setItem(idx, columns['notes'], note_item)
 
         if is_missing:
             state_label = '未匹配'
@@ -1696,22 +1844,25 @@ class QianfanAdsWidget(QWidget):
             state_label = PLAN_STATE_LABELS.get(task.get('state'), task.get('state'))
         state_item = QTableWidgetItem(state_label)
         state_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-        self.plan_table.setItem(idx, 6, state_item)
+        self.plan_table.setItem(idx, columns['state'], state_item)
 
         if is_missing:
             default_msg = '请先同步在投计划或切回新建'
         elif unselected_manual:
-            default_msg = '请先从第3列下拉框选择目标托管计划'
+            default_msg = f"请先从第{columns['target'] + 1}列下拉框选择目标托管计划"
         elif not notes:
             default_msg = '所选笔记已全部在该计划中'
         else:
             default_msg = task.get('message', '')
         msg_item = QTableWidgetItem(default_msg)
         msg_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-        self.plan_table.setItem(idx, 7, msg_item)
+        self.plan_table.setItem(idx, columns['message'], msg_item)
 
     def _on_append_candidate_changed(self, row_idx, combo):
         if self.running or not 0 <= row_idx < len(self._preview_plans):
+            return
+        target_col = self._plan_table_columns()['target']
+        if self.plan_table.cellWidget(row_idx, target_col) is not combo:
             return
         task = self._preview_plans[row_idx]
         target_rid = combo.currentData() or ''
@@ -1730,7 +1881,7 @@ class QianfanAdsWidget(QWidget):
             task['items'][0]['note_ids'] = list(requested[:note_limit])
             task['note_count'] = len(task['items'][0]['note_ids'])
             task['message'] = ''
-            target_item = self.plan_table.item(row_idx, 2)
+            target_item = self.plan_table.item(row_idx, target_col)
             if target_item:
                 target_item.setText('')
             chk = self.plan_table.item(row_idx, 0)
@@ -1770,7 +1921,7 @@ class QianfanAdsWidget(QWidget):
         task['message'] = '；'.join(notes_msgs)
         if notes_msgs:
             self.run_status.setText(f'提示：{task["plan_name"]} — ' + '；'.join(notes_msgs))
-        target_item = self.plan_table.item(row_idx, 2)
+        target_item = self.plan_table.item(row_idx, target_col)
         if target_item:
             target_item.setText(cand['plan_name'])
         chk = self.plan_table.item(row_idx, 0)
@@ -1802,12 +1953,14 @@ class QianfanAdsWidget(QWidget):
             return
         settings = self._edge_settings()
         if not settings.get('extension') or not edge.valid_binding(settings.get('binding')):
-            self.run_status.setText('请先在「商品笔记 → 配置 / 暂停采集」中完成 Edge 扩展 ID 与绑定码设置。')
+            self.run_status.setText('请先在「商品笔记 → 配置 Edge」中完成 Edge 扩展 ID 与绑定码设置。')
             return
         scope = self._current_sync_scope()
         try:
             job = edge.enqueue_ad_sync(settings, scope=scope)
         except (OSError, ValueError) as exc:
+            self._last_sync_failed_scopes.add(scope)
+            self._refresh_remote_plans_summary()
             self.run_status.setText(str(exc))
             return
         self._active_sync_job = job
@@ -1824,51 +1977,51 @@ class QianfanAdsWidget(QWidget):
 
     def _collect_checked_plans(self, *, single_only=False):
         checked = []
+        mode = self._preview_mode
+        columns = self._plan_table_columns()
         selected_row = self.plan_table.currentRow()
         for row_idx in range(self.plan_table.rowCount()):
             chk = self.plan_table.item(row_idx, 0)
             if not chk or chk.checkState() != Qt.Checked:
                 continue
             base = self._preview_plans[row_idx]
-            if self._preview_mode == BATCH_ACTION_APPEND:
-                if base.get('match_status') == 'missing' or not base.get('remote_plan_id') or not base.get('note_count'):
+            action = base.get('task_action', mode)
+            plan = {'row_index': row_idx, 'items': base['items'], 'task_action': action}
+            if action == BATCH_ACTION_APPEND:
+                if not base.get('remote_plan_id') or not base.get('note_count'):
                     continue
-                plan = {
-                    'row_index': row_idx,
-                    'remote_plan_id': base['remote_plan_id'],
-                    'plan_name': base['plan_name'],
-                    'edit_url': base.get('edit_url', ''),
-                    'existing_product_ids': list(base.get('existing_product_ids') or ()),
-                    'items': base['items'],
-                }
+                plan.update(
+                    remote_plan_id=base['remote_plan_id'],
+                    plan_name=base['plan_name'],
+                    edit_url=base.get('edit_url', ''),
+                    existing_product_ids=list(base.get('existing_product_ids') or ()),
+                )
             else:
-                plan = {
-                    'row_index': row_idx,
-                    'plan_name': self.plan_table.item(row_idx, 2).text().strip(),
-                    'bid': self.plan_table.item(row_idx, 3).text().strip(),
-                    'items': base['items'],
-                }
+                plan.update(
+                    plan_name=self.plan_table.item(row_idx, columns['target']).text().strip(),
+                    bid=self.plan_table.item(row_idx, columns['bid']).text().strip(),
+                )
             checked.append(plan)
-        if self._preview_mode == BATCH_ACTION_APPEND:
-            if not checked:
-                return []
-            target_mode = self._checklist_delivery_mode or self._current_target_delivery_mode()
-            remote_by_id = {p['remote_plan_id']: p for p in self._all_remote_plans}
-            merged = merge_append_tasks(
-                checked,
-                delivery_mode=target_mode,
-                remote_plans_by_id=remote_by_id,
+
+        selected = None
+        if single_only and checked:
+            selected = next((plan for plan in checked if plan['row_index'] == selected_row), checked[0])
+        if selected and selected['task_action'] == BATCH_ACTION_CREATE:
+            return [selected]
+        append = [plan for plan in checked if plan['task_action'] == BATCH_ACTION_APPEND]
+        create = [plan for plan in checked if plan['task_action'] == BATCH_ACTION_CREATE]
+        if selected:
+            append = [plan for plan in append if plan['remote_plan_id'] == selected['remote_plan_id']]
+            create = []
+        if append:
+            append = merge_append_tasks(
+                append,
+                delivery_mode=self._checklist_delivery_mode,
+                remote_plans_by_id={p['remote_plan_id']: p for p in self._all_remote_plans},
             )
-            if single_only:
-                matched = next((plan for plan in merged if selected_row in (plan.get('row_indices') or ())), None)
-                return [matched] if matched is not None else merged[:1]
-            return merged
-        if single_only:
-            matched = next((plan for plan in checked if plan['row_index'] == selected_row), None)
-            if matched is not None:
-                return [matched]
-            return checked[:1]
-        return checked
+            for plan in append:
+                plan['task_action'] = BATCH_ACTION_APPEND
+        return append + create
 
     def start_execution(self, *, submit=True):
         if self.running:
@@ -1879,7 +2032,7 @@ class QianfanAdsWidget(QWidget):
             return
         settings = self._edge_settings()
         if not settings.get('extension') or not edge.valid_binding(settings.get('binding')):
-            self.run_status.setText('请先在「商品笔记 → 配置 / 暂停采集」中完成 Edge 扩展 ID 与绑定码设置。')
+            self.run_status.setText('请先在「商品笔记 → 配置 Edge」中完成 Edge 扩展 ID 与绑定码设置。')
             return
 
         is_append = self._preview_mode == BATCH_ACTION_APPEND
@@ -1901,12 +2054,14 @@ class QianfanAdsWidget(QWidget):
             )
             return
 
-        if not is_append:
+        append_chosen = [item for item in chosen if item['task_action'] == BATCH_ACTION_APPEND]
+        create_chosen = [item for item in chosen if item['task_action'] == BATCH_ACTION_CREATE]
+        if create_chosen:
             is_r2 = pkg['config']['delivery_mode'] == R2_DELIVERY_MODE
             bid_label = '目标整体ROI' if is_r2 else '出价'
             low_bids = [
                 f"{item['plan_name']}（{bid_label} {item['bid']}）"
-                for item in chosen
+                for item in create_chosen
                 if is_low_bid(item.get('bid'))
             ]
             if low_bids:
@@ -1925,40 +2080,33 @@ class QianfanAdsWidget(QWidget):
                     self.run_status.setText(f'已取消执行，请核对任务清单中的{bid_label}。')
                     return
 
+        if pkg:
+            pkg_args = (pkg['id'], pkg['name'], pkg['config'])
+        else:
+            default_config = default_r2_config if self._checklist_delivery_mode == R2_DELIVERY_MODE else default_standard_config
+            pkg_args = (None, '已有计划加笔记', default_config())
+        service = self._service()
+        execution_mode = 'auto_publish' if submit else 'fill_only'
         try:
-            if is_append:
-                pkg_id = pkg['id'] if pkg else None
-                pkg_name = pkg['name'] if pkg else '已有计划加笔记'
-                if pkg:
-                    pkg_cfg = pkg['config']
-                elif self._checklist_delivery_mode == R2_DELIVERY_MODE:
-                    pkg_cfg = default_r2_config()
-                else:
-                    pkg_cfg = default_standard_config()
-                batch_id, plan_ids = self._service().create_append_batch(
-                    pkg_id,
-                    pkg_name,
-                    pkg_cfg,
-                    chosen,
-                    execution_mode='auto_publish' if submit else 'fill_only',
+            if append_chosen and create_chosen:
+                batches = service.create_smart_batches(
+                    *pkg_args, append_chosen, create_chosen, execution_mode=execution_mode,
                 )
+            elif append_chosen:
+                batches = [service.create_append_batch(*pkg_args, append_chosen, execution_mode=execution_mode)]
             else:
-                batch_id, plan_ids = self._service().create_batch(
-                    pkg['id'],
-                    pkg['name'],
-                    pkg['config'],
-                    chosen,
-                    execution_mode='auto_publish' if submit else 'fill_only',
-                )
-        except ValueError as exc:
+                batches = [service.create_batch(*pkg_args, create_chosen, execution_mode=execution_mode)]
+        except (ValueError, sqlite3.Error) as exc:
             self.run_status.setText(str(exc))
             return
 
-        self._active_batch_id = batch_id
-        self._active_action_type = BATCH_ACTION_APPEND if is_append else BATCH_ACTION_CREATE
+        self._active_batch_ids = [batch_id for batch_id, _ in batches]
+        self._active_batch_id = self._active_batch_ids[0]
+        plan_ids = [plan_id for _, ids in batches for plan_id in ids]
         self._active_library = self.host.service
         self._active_submit = bool(submit)
         self._active_from_history = False
+        self._created_plans_published = False
         self._stop_requested = False
         self._active_queue = [
             {
@@ -1979,6 +2127,7 @@ class QianfanAdsWidget(QWidget):
         self.dry_run_btn.setEnabled(not active)
         self.generate_btn.setEnabled(not active)
         self.run_action_mode.setEnabled(not active)
+        self.run_package.setEnabled(not active)
         self.sync_plans_btn.setEnabled(not active)
         self.stop_btn.setEnabled(active)
         if not active:
@@ -1986,24 +2135,32 @@ class QianfanAdsWidget(QWidget):
         self.retry_btn.setEnabled(not active)
         self.history_stop_btn.setEnabled(active)
         for row_idx in range(self.plan_table.rowCount()):
-            widget = self.plan_table.cellWidget(row_idx, 2)
-            if widget is not None:
-                widget.setEnabled(not active)
+            for col in (2, 3):
+                widget = self.plan_table.cellWidget(row_idx, col)
+                if widget is not None:
+                    widget.setEnabled(not active)
 
     def _update_row_status(self, row_ref, state, message):
+        columns = self._plan_table_columns()
         indices = row_ref if isinstance(row_ref, (list, tuple)) else [row_ref]
         for row_index in indices:
             if row_index is None or not 0 <= row_index < self.plan_table.rowCount():
                 continue
-            self.plan_table.item(row_index, 6).setText(PLAN_STATE_LABELS.get(state, state))
-            self.plan_table.item(row_index, 7).setText(message)
+            self.plan_table.item(row_index, columns['state']).setText(PLAN_STATE_LABELS.get(state, state))
+            self.plan_table.item(row_index, columns['message']).setText(message)
+
+    def _cancel_active_batches(self):
+        if self._active_batch_ids and self._active_library is self.host.service:
+            service = self._service()
+            for batch_id in self._active_batch_ids:
+                service.cancel_batch(batch_id)
 
     def _dispatch_next(self):
         if self._stop_requested or not self._active_queue:
             was_stopped = self._stop_requested
             from_history = self._active_from_history
-            if was_stopped and self._active_batch_id:
-                self._service().cancel_batch(self._active_batch_id)
+            if was_stopped and self._active_queue:
+                self._cancel_active_batches()
                 for pending in self._active_queue:
                     self._update_row_status(
                         pending.get('row_indices') or pending.get('row_index'),
@@ -2012,6 +2169,8 @@ class QianfanAdsWidget(QWidget):
                     )
             self._active_queue = []
             self._active_batch_id = None
+            self._active_batch_ids.clear()
+            self._active_library = None
             self._active_action_type = BATCH_ACTION_CREATE
             self._active_plan_id = None
             self._active_job = None
@@ -2024,8 +2183,11 @@ class QianfanAdsWidget(QWidget):
             done_msg = (
                 '已停止后续计划任务（当前计划已返回最终结果）。'
                 if was_stopped
-                else '本批推广任务清单已全部执行完毕。'
+                else '本次推广任务清单已全部执行完毕。'
             )
+            if self._created_plans_published:
+                done_msg += ' 再次同步乘风计划后，刚发布的新计划即可用于匹配追加任务。'
+            self._created_plans_published = False
             self.run_status.setText(done_msg)
             if from_history:
                 self.history_status.setText(
@@ -2102,6 +2264,7 @@ class QianfanAdsWidget(QWidget):
                 self._set_running_ui(False)
                 return
             job = self._active_sync_job
+            scope = job.get('scope') or SYNC_SCOPE_STANDARD
             result_file = edge.ad_result_path(edge.mailbox(), job['id'])
             if not result_file.exists() and datetime.now(BEIJING) < datetime.fromisoformat(job['expires']):
                 return
@@ -2110,27 +2273,38 @@ class QianfanAdsWidget(QWidget):
                     result = json.loads(result_file.read_text(encoding='utf-8'))
                 else:
                     result = {'state': 'failed', 'reason': '等待 Edge 同步线上计划超时，请检查 Edge 登录状态后重试。'}
+                if not isinstance(result, dict):
+                    raise ValueError('同步结果格式无效。')
                 if result.get('state') == 'synced':
-                    scope = job.get('scope') or result.get('scope') or SYNC_SCOPE_STANDARD
                     saved = self._service().save_remote_plans(result.get('plans') or [], scope=scope)
+                    self._last_sync_failed_scopes.discard(scope)
                     self._refresh_remote_plans_summary()
+                    self._refresh_note_table()
                     base_msg = result.get('reason') or f'已同步 {saved} 条线上计划。'
-                    if self._preview_plans and self._preview_mode == BATCH_ACTION_APPEND:
+                    if (
+                        self._preview_plans
+                        and self._preview_mode in (BATCH_ACTION_APPEND, BATCH_ACTION_SMART)
+                        and scope == self._current_sync_scope()
+                    ):
                         self._preview_plans = []
                         self._checklist_package_id = None
-                        self.plan_table.setRowCount(0)
-                        base_msg += ' 线上计划已更新，请重新点击「生成追加清单」。'
+                        with QSignalBlocker(self.plan_table):
+                            self._reset_plan_table(self._checklist_headers(self._preview_mode, self._checklist_delivery_mode))
+                        base_msg += f' 线上计划已更新，请重新点击「{self.generate_btn.text()}」。'
                     self.run_status.setText(base_msg)
                 else:
+                    self._last_sync_failed_scopes.add(scope)
                     self._refresh_remote_plans_summary()
                     self.run_status.setText(result.get('reason') or '同步乘风在投计划失败。')
-            except (OSError, ValueError, KeyError, TypeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+                self._last_sync_failed_scopes.add(scope)
                 self._refresh_remote_plans_summary()
                 self.run_status.setText(f'同步线上计划出错：{exc}')
             finally:
                 edge.release_ad_plan(job)
                 result_file.unlink(missing_ok=True)
                 self._active_sync_job = None
+                self._active_library = None
                 self._set_running_ui(False)
             return
 
@@ -2166,6 +2340,8 @@ class QianfanAdsWidget(QWidget):
                 evidence=evidence_payload,
             )
             if state == 'published':
+                if self._active_action_type == BATCH_ACTION_CREATE:
+                    self._created_plans_published = True
                 published_plan = self._service().get_plan(entry['plan_id'])
                 if published_plan:
                     missing_pairs = extract_missing_note_pairs(evidence_payload)
@@ -2188,6 +2364,8 @@ class QianfanAdsWidget(QWidget):
                             appended_notes,
                             items=appended_items,
                         )
+                        self._refresh_remote_plans_summary()
+                    self._refresh_note_table()
             self._update_row_status(entry_rows, state, message)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             fail_evidence = {'edit_url': job['edit_url']} if job.get('edit_url') else None
@@ -2218,8 +2396,8 @@ class QianfanAdsWidget(QWidget):
         if self._active_job:
             pending_rest = self._active_queue[1:]
             self._active_queue = self._active_queue[:1]
-            if self._active_batch_id:
-                self._service().cancel_batch(self._active_batch_id)
+            if pending_rest:
+                self._cancel_active_batches()
             for pending in pending_rest:
                 self._update_row_status(
                     pending.get('row_indices') or pending.get('row_index'),
@@ -2235,6 +2413,7 @@ class QianfanAdsWidget(QWidget):
 
     def shutdown(self):
         self.timer.stop()
+        self._cancel_active_batches()
         if self._active_job:
             edge.release_ad_plan(self._active_job)
             self._active_job = None
@@ -2242,10 +2421,13 @@ class QianfanAdsWidget(QWidget):
             edge.release_ad_plan(self._active_sync_job)
             self._active_sync_job = None
         self._active_batch_id = None
+        self._active_batch_ids.clear()
+        self._active_library = None
         self._active_action_type = BATCH_ACTION_CREATE
         self._active_queue = []
         self._active_plan_id = None
         self._active_from_history = False
+        self._created_plans_published = False
         self._stop_requested = False
 
     # ------------------------------------------------------------------
@@ -2341,9 +2523,11 @@ class QianfanAdsWidget(QWidget):
         for plan in plans:
             self._service().reset_plan_for_retry(plan['id'])
         self._active_batch_id = batch['id']
+        self._active_batch_ids = [batch['id']]
         self._active_library = self.host.service
         self._active_submit = batch['execution_mode'] == 'auto_publish'
         self._active_from_history = True
+        self._created_plans_published = False
         self._stop_requested = False
         self._active_queue = [{'plan_id': p['id'], 'row_index': None} for p in plans]
         self._set_running_ui(True)

@@ -74,6 +74,30 @@ class CodexJobs:
     def choices(self, key):
         return self.library.query('SELECT * FROM codex_image_choices WHERE batch_id=?', (key,))
 
+    def image_guidance(self, draft):
+        found = self.library.query('SELECT value FROM app_meta WHERE key=?', ('image_guidance:' + draft,))
+        return json.loads(found[0]['value']) if found else {}
+
+    def save_image_guidance(self, draft, slot, guidance):
+        key = 'image_guidance:' + draft
+        guidance = guidance.strip()
+
+        def save(c):
+            self.production._slot(c, draft, slot)
+            found = c.execute('SELECT value FROM app_meta WHERE key=?', (key,)).fetchone()
+            values = json.loads(found[0]) if found else {}
+            if guidance:
+                values[slot] = guidance
+            else:
+                values.pop(slot, None)
+            if values:
+                c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)', (key, encode(values)))
+            else:
+                c.execute('DELETE FROM app_meta WHERE key=?', (key,))
+
+        with self.library.lock:
+            self.db.submit(save).result()
+
     def copies(self, key):
         return self.library.query('SELECT * FROM codex_copy_candidates WHERE batch_id=? ORDER BY rowid DESC', (key,))
 
@@ -254,6 +278,11 @@ class CodexJobs:
                 product=request['product'], references=request['references'], target=target,
                 instructions=request['instructions'], prompts=request['prompts'], manual=request['manual'])
             payload['product_size'] = request['product_size']
+            if (kind == 'image' and not active[slot]['adopted_version_id']
+                    and not any(image['slot_id'] == slot for image in self.images(key))):
+                guidance = self.image_guidance(batch['draft_id']).get(slot)
+                if guidance:
+                    payload['image_guidance'] = guidance
             if request.get('reference_candidates'):
                 from .qianfan_products import selected
                 chosen = selected(self.library, batch['product_id'])

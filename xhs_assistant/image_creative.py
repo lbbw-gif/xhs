@@ -13,6 +13,7 @@ from .skill_jobs import safe_path, verify_image
 
 KEY = 'image_creative:'
 LEVELS_KEY = 'image_creative_levels'
+PERSON_KEY = 'image_creative_person'
 # Keep persisted medium and high values stable for notes created by older builds.
 LEVELS = {0: '不变', 2: '中幅', 3: '大幅'}
 PEOPLE = {
@@ -26,14 +27,24 @@ DEFAULT = dict(camera=0, background=0, person='keep', model_asset=None)
 def preferences(library, draft):
     note_key = KEY + draft
     values = {row['key']: json.loads(row['value']) for row in library.query(
-        'SELECT key,value FROM app_meta WHERE key IN (?,?)', (LEVELS_KEY, note_key)
+        'SELECT key,value FROM app_meta WHERE key IN (?,?,?)', (LEVELS_KEY, PERSON_KEY, note_key)
     )}
     levels = values.get(LEVELS_KEY, {})
-    person = values.get(note_key, {})
+    note = values.get(note_key, {})
+    global_person = values.get(PERSON_KEY)
+    note_person = note.get('person')
+    if note_person == 'uploaded' or (note_person is None and note.get('model_asset')):
+        # Older records stored the uploaded model without a per-note mode.
+        person = 'uploaded'
+    elif global_person in ('keep', 'new'):
+        person = global_person
+    else:
+        person = note_person or DEFAULT['person']
     return normalize({
         **DEFAULT,
         **{key: levels[key] for key in ('camera', 'background') if key in levels},
-        **{key: person[key] for key in ('person', 'model_asset') if key in person},
+        'person': person,
+        'model_asset': note.get('model_asset'),
     })
 
 
@@ -68,8 +79,12 @@ def save(library, track, draft, value, upload=None):
                 raise ValueError('笔记已不存在或不属于当前赛道。')
             if asset:
                 library.register(c, [asset])
-            person = {key: value[key] for key in ('person', 'model_asset')}
-            c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)', (KEY + draft, encode(person)))
+            changes = [(KEY + draft, encode({
+                'person': value['person'], 'model_asset': value['model_asset'],
+            }))]
+            if value['person'] != 'uploaded':
+                changes.append((PERSON_KEY, encode(value['person'])))
+            c.executemany('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)', changes)
 
         library.db.submit(persist).result()
 

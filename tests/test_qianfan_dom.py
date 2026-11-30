@@ -152,3 +152,120 @@ def test_qianfan_reads_author_without_opening_account_popup(page, author_role):
     assert 'account_id' not in result['entries'][0]
     assert result['entries'][0]['id'] == note
     assert page.locator('#popup').is_hidden()
+
+
+def _build_paginated_goods_html(total, *, with_arrows=True, next_disabled=False):
+    headers = ''.join([
+        '<div class="d-th" style="grid-row:1;grid-column:1">笔记信息</div>',
+        '<div class="d-th" style="grid-row:1;grid-column:2">关联商品</div>',
+        '<div class="d-th" style="grid-row:1;grid-column:3">发布时间</div>',
+    ])
+    arrows_before = (
+        '<div class="d-pagination-page disabled"><span class="d-icon"><svg></svg></span></div>'
+        '<div class="d-pagination-page"><span class="d-pagination-page-content">1</span></div>'
+        '<div class="d-pagination-page"><span class="d-pagination-page-content">2</span></div>'
+        f'<div id="next-btn" class="d-pagination-page{" d-pagination-page-disabled" if next_disabled else ""}">'
+        '<span class="d-icon"><svg></svg></span></div>'
+        if with_arrows else ''
+    )
+    return f"""
+        <base href="http://127.0.0.1/">
+        <div><span>统计时间</span><span>2026-11-27</span></div>
+        <div>全部自营账号</div>
+        <section id="notes">
+          <div>商品笔记列表</div>
+          <div>发布时间 近1日</div>
+          <div class="d-table" style="display:grid">{headers}<div id="rows"></div></div>
+          <div class="d-pagination" style="display:none">
+            <button title="下一页" disabled>隐藏的分页器</button>
+          </div>
+          <div class="d-pagination">
+            <div>共 {total} 条，2 页</div>
+            <div>{arrows_before}</div>
+            <div>跳至</div>
+            <div class="d-pagination-goto"><div class="d-input"><div class="d-input-number-main">
+              <input id="goto-input" type="text">
+            </div></div></div>
+            <div>页</div>
+          </div>
+        </section>
+    """
+
+
+def _install_paginated_rows_script(page, total, *, next_disabled=False):
+    page.evaluate("""({total, nextDisabled}) => {
+        const timer = window.setTimeout.bind(window);
+        window.setTimeout = (callback, _delay) => timer(callback, 0);
+        window.chrome.runtime = {onMessage: {addListener() {}}};
+
+        const table = document.querySelector('.d-table');
+        const headers = [...table.querySelectorAll('.d-th')].map(el => el.outerHTML).join('');
+        const productId = 'c'.repeat(24);
+        const renderPage = (startIdx, count) => {
+            const cells = [];
+            for (let i = 0; i < count; i++) {
+                const idx = startIdx + i;
+                const row = i + 2;
+                const noteId = idx.toString(16).padStart(24, '0');
+                cells.push(
+                    `<div class="d-td" style="grid-row:${row};grid-column:1">` +
+                    `<a href="/discovery/item/${noteId}">标题${idx}<br>作者${idx}<br>笔记ID：${noteId}</a></div>` +
+                    `<div class="d-td" style="grid-row:${row};grid-column:2">` +
+                    `<a href="/app-datacenter/good-data/detail/${productId}/goods/holder">商品</a></div>` +
+                    `<div class="d-td" style="grid-row:${row};grid-column:3">2026-11-27 12:00:00</div>`
+                );
+            }
+            table.innerHTML = headers + cells.join('');
+        };
+        renderPage(1, Math.min(10, total));
+
+        const nextBtn = document.querySelector('#next-btn');
+        if (nextBtn && !nextDisabled) {
+            nextBtn.onclick = () => {
+                renderPage(11, total - 10);
+                nextBtn.classList.add('disabled');
+            };
+        }
+        const gotoInput = document.querySelector('#goto-input');
+        if (gotoInput) {
+            gotoInput.addEventListener('keydown', event => {
+                if (event.key === 'Enter' && gotoInput.value === '2') {
+                    renderPage(11, total - 10);
+                }
+            });
+        }
+    }""", {'total': total, 'nextDisabled': next_disabled})
+
+
+def test_daily_collection_paginates_delight_next_button(page):
+    page.set_content(_build_paginated_goods_html(12, with_arrows=True))
+    _install_paginated_rows_script(page, 12)
+    page.add_script_tag(content=(Path(__file__).parents[1] / 'edge-qianfan/goods.js').read_text(encoding='utf-8'))
+    result = page.evaluate("""() => {
+        check = () => {};
+        return collect({target: '2026-11-27'});
+    }""")
+    assert result['verified'] is True
+    assert result['actual'] == '2026-11-27'
+    assert len(result['entries']) == 12
+    assert len({entry['id'] for entry in result['entries']}) == 12
+
+
+@pytest.mark.parametrize('with_arrows, next_disabled, expected_ok', [
+    (False, False, True),
+    (True, True, False),
+])
+def test_daily_collection_paginates_delight_goto_input_and_respects_disabled(page, with_arrows, next_disabled, expected_ok):
+    page.set_content(_build_paginated_goods_html(12, with_arrows=with_arrows, next_disabled=next_disabled))
+    _install_paginated_rows_script(page, 12, next_disabled=next_disabled)
+    page.add_script_tag(content=(Path(__file__).parents[1] / 'edge-qianfan/goods.js').read_text(encoding='utf-8'))
+    result = page.evaluate("""() => {
+        check = () => {};
+        return collect({target: '2026-11-27'});
+    }""")
+    if expected_ok:
+        assert result['verified'] is True
+        assert len(result['entries']) == 12
+        assert len({entry['id'] for entry in result['entries']}) == 12
+    else:
+        assert result['reason'] == '找不到可用的分页控件。'

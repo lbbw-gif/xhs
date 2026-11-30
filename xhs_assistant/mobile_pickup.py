@@ -13,7 +13,7 @@ PICKUP_SECONDS = 60 * 60
 NATAPP_PICKUP_PORT = 18765
 
 
-def receive_page(pickup, nonce):
+def receive_page(pickup, nonce, *, today_dispatch_count=0):
     copy = '\n\n'.join(part for part in (pickup.title, pickup.body) if part)
     product = ''
     if pickup.product_id:
@@ -35,6 +35,9 @@ body {{ background: #f2f5f3; color: #172b24; font: 16px/1.55 system-ui, sans-ser
   max-width: 580px; padding: 20px 16px 32px; margin: auto; }}
 h1 {{ font-size: 1.4rem; overflow-wrap: anywhere; }}
 section, figure {{ margin: 0 0 12px; padding: 12px; border-radius: 10px; background: white; }}
+.recipient {{ border: 1px solid #b5cfc3; background: #e9f3ee; }}
+.recipient dl {{ display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; }}
+.recipient dd {{ margin: 0; font-weight: 700; overflow-wrap: anywhere; }}
 label, textarea, input {{ display: block; }}
 textarea, input {{ box-sizing: border-box; width: 100%; padding: 8px; font: inherit;
   border: 1px solid #687b71; border-radius: 6px; }}
@@ -46,6 +49,13 @@ button:disabled {{ background: #50625a; }}
 img {{ display: block; width: 100%; aspect-ratio: 3 / 4; object-fit: contain; }}
 </style></head><body>
 <h1>{escape(pickup.title) or '领取笔记'}</h1>
+<section class="recipient" aria-label="领取对象">
+<dl>
+<dt>目标手机</dt><dd>{escape(pickup.account_name)}</dd>
+<dt>小红书账号</dt><dd>{escape(pickup.platform_label)}</dd>
+<dt>今日分发</dt><dd>{today_dispatch_count:d} 篇</dd>
+</dl>
+</section>
 <button id="downloadAll" type="button">一键下载全部 · {len(pickup.files)} 张</button>
 <p id="downloadStatus" role="status">浏览器若询问是否允许下载多个文件，请选择允许。</p>
 <div class="images">{images}</div>
@@ -108,7 +118,7 @@ class _PickupHTTPServer(ThreadingHTTPServer):
 
 
 class PickupServer:
-    def __init__(self, pickup, is_current, *, clock=monotonic, lifetime=PICKUP_SECONDS, port=0):
+    def __init__(self, pickup, is_current, *, dispatch_counts=None, clock=monotonic, lifetime=PICKUP_SECONDS, port=0):
         self.clock = clock
         self.deadline = clock() + lifetime
         self.reason = ''
@@ -118,7 +128,6 @@ class PickupServer:
         self.probe_path = '/probe/' + token_urlsafe(24)
         self.probe_value = token_urlsafe(24).encode('ascii')
         nonce = token_urlsafe(18)
-        page = receive_page(pickup, nonce)
         routes = {}
         for index, path in enumerate(pickup.files, 1):
             routes[self.prefix + f'preview/{index}'] = (path, False)
@@ -157,12 +166,16 @@ class PickupServer:
                     if self.remaining() <= 0:
                         self.revoke('领取链接已过期。')
                     if not self.stopped.is_set() and not is_current():
-                        self.revoke('成稿或手机实况格式已变化，请重新生成二维码。')
+                        self.revoke('成稿或目标手机设置已变化，请重新生成二维码。')
+                    count = 0
+                    if entry is None and dispatch_counts is not None and not self.stopped.is_set():
+                        count = dispatch_counts().get(pickup.account_id, 0)
                     with self.lock:
                         if self.stopped.is_set():
                             handler.send_error(410)
                             return
-                        data = page if entry is None else entry[0].read_bytes()
+                        data = (receive_page(pickup, nonce, today_dispatch_count=count)
+                                if entry is None else entry[0].read_bytes())
                 except Exception:
                     self.revoke('领取内容已无法校验，请重新生成二维码。')
                     handler.send_error(410)

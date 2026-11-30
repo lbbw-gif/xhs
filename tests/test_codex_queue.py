@@ -4,7 +4,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from xhs_assistant import codex_sessions
+from xhs_assistant import codex_sessions, image_creative
 from xhs_assistant.codex_queue import CodexQueue
 from xhs_assistant.codex_runtime import CodexRuntime
 from xhs_assistant.content_progress import ContentProgress
@@ -62,6 +62,11 @@ def test_two_sessions_reuse_more_than_five_and_keep_image_affinity(sample, tmp_p
         assert sorted(list(original.values()).count(s) for s in set(original.values())) == [2, 3]
         for item in queue.items:
             jobs.adopt_copy(item['batch'], jobs.copies(item['batch'])[0]['id'])
+        guided_draft = records[0]['id']
+        slot = jobs.production.detail(track, guided_draft)['slots'][0]['id']
+        jobs.save_image_guidance(guided_draft, slot, '稍微拉近主体')
+        image_creative.save(library, track, guided_draft, dict(image_creative.DEFAULT, person='uploaded'),
+                            tmp_path / 'product.png')
         clock[0] = '2026-11-22'
         queue.submit(records, 'image', [])
         queue.dispatch()
@@ -71,6 +76,11 @@ def test_two_sessions_reuse_more_than_five_and_keep_image_affinity(sample, tmp_p
             assert item['state'] == 'succeeded'
             assert jobs.batch(item['batch'])['session_id'] == original[item['draft']]
             assert len(jobs.images(item['batch'])) == 1
+            request = json.loads(jobs.rounds(item['batch'])[-1]['request'])
+            assert request.get('image_guidance') == ('稍微拉近主体' if item['draft'] == guided_draft else None)
+            assert request.get('image_creative', {}).get('person', 'keep') == (
+                'uploaded' if item['draft'] == guided_draft else 'keep'
+            )
         assert json.loads(library.db.get(codex_sessions.KEY))['launches'] == {'2026-11-21': 2}
 
         clock[0] = '2026-11-21'

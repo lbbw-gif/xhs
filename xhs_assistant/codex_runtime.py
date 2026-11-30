@@ -90,6 +90,10 @@ def attached_images(payload):
 
 
 _IMAGE_ROLES = {'product':'商品参考图','wearing':'佩戴参考图','model':'指定模特图（仅人物外观）'}
+_IMAGE_GUIDANCE_RULE = ('image_guidance 是用户为本轮 target 预先填写的指导，只用于这张图。'
+                        '按指导做明确要求的局部调整，其余部分沿用本轮创作设置和默认保留规则。'
+                        '保持商品参考的准确性及原图的人脸露出范围。与本轮重做意见 feedback 冲突时，以 feedback 为准。'
+                        '把实际要做的调整写入本轮图像工具指令。')
 _IMAGE_ROUND_FLOW = '''看完本轮附图，把商品替换、保留项和获准的变化直接写入同一次图像工具调用。
 以当前 target 原图为准，保留人脸露出范围，原图被遮挡或在画外的脸部继续遮挡或留在画外。原图未露五官就保持不露脸；只露半脸、侧脸或局部时，只呈现原图可见的部位，不补全另一侧或缺失的五官。全脸可见时，按本轮人物选项保留或替换可见外观。
 拍摄档位允许调整姿势、朝向、机位或景别时，也要维持这个露出范围。不要为了沿用身份、换模特、展示耳饰或匹配上传照而让人物转向镜头、移开遮挡或扩大取景来露出更多人脸。上传模特图只提供原图可见部位的外观，不提供露脸角度或构图。把本轮原图具体可见和需继续遮住的部位写进图像工具指令。
@@ -186,6 +190,8 @@ def prompt(payload, root):
             from .content_policies import IMAGE_POLICY, creative_image_policy
             options=payload.get('image_creative')
             policy+='\n'+(creative_image_policy(options,payload['source_display_size']) if options else IMAGE_POLICY)+'\n'
+        if payload.get('image_guidance'):
+            policy+='\n'+_IMAGE_GUIDANCE_RULE+'\n'
         policy+='\n'+_IMAGE_ROUND_FLOW
         policy += '\n'.join(str(root/item['path']) for item in payload['references']+[payload['target']])
     return policy+'\n本轮输入：\n'+json.dumps(payload,ensure_ascii=False,indent=2)
@@ -199,6 +205,7 @@ def session_prompt(payload,root,include_rules,limit=5):
         for kind in ('copy','image'):
             sample={**payload,'kind':kind,'fields':['title','body','topics']}
             sample.pop('image_creative',None)
+            sample.pop('image_guidance',None)
             rules=prompt(sample,root).split('\n本轮输入：\n',1)[0]
             # Attachment counts, IDs and file paths belong only to this round's message.
             rules='\n'.join(line for line in rules.splitlines() if not (
@@ -211,7 +218,8 @@ def session_prompt(payload,root,include_rules,limit=5):
                 +'\n\n'.join(sections)+'\n共用字段改写要求：\n'+json.dumps(payload['prompts'],ensure_ascii=False,indent=2)+'\n\n')
     current={k:v for k,v in payload.items() if k!='prompts'}
     phase=('本轮只改 fields 指定文案字段，禁止出图。' if payload['kind']=='copy' else
-           '本轮只编辑指定 target 一张图，文案逐字保留；使用最初原图，不在历史成品上累计修改；原生图像工具最多调用一次，不重试。image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。')
+           '本轮只编辑指定 target 一张图，文案逐字保留；使用最初原图，不在历史成品上累计修改；原生图像工具最多调用一次，不重试。image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。'
+           '逐图指导只读取本轮的 image_guidance，缺少该字段时沿用本轮常规规则。')
     if payload['kind']=='copy':
         from .content_policies import COPY_POLICY
         phase+='\n'+COPY_POLICY
@@ -222,6 +230,8 @@ def session_prompt(payload,root,include_rules,limit=5):
             phase+='\n'+creative_image_policy(options,payload['source_display_size'])
         else:
             phase+='\n本轮按商品和佩戴参考确认替换位置后直接编辑，仅处理商品、必要衔接和可见标识清理。原图人物、姿态、背景、取景和光线保持，历史轮次创作设置不适用于本轮。'
+    if payload['kind']=='image' and payload.get('image_guidance'):
+        phase+='\n'+_IMAGE_GUIDANCE_RULE
     if payload['kind']=='image' and not include_rules:
         phase+='\n'+_IMAGE_ROUND_FLOW
     note=('继续本会话的共用规则。现在只处理下面这个任务包与轮次；相同 batch_id 为反馈/后续轮次，'

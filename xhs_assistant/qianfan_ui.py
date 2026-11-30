@@ -21,6 +21,11 @@ from .qianfan import (BEIJING, START, Qianfan, beijing_time, collected_accounts,
 from . import qianfan_edge as edge
 
 
+def _is_edge_configured(settings):
+    return bool(settings.get('accepted') and settings.get('extension')
+                and edge.valid_binding(settings.get('binding')))
+
+
 class QianfanWidget(QWidget):
     def __init__(self, host):
         super().__init__(host)
@@ -34,8 +39,14 @@ class QianfanWidget(QWidget):
         controls.addWidget(self.search, 1)
         for label, action in [('查询', self.refresh), ('复制笔记 ID 和商品 ID', self.copy_ids),
                               ('导出 Excel', self.export_excel), ('新建标准推广', self.send_to_ads),
-                              ('确认关联成稿', self.associate), ('配置 / 暂停采集', self.configure),
-                              ('立即采集', lambda: self.start(yesterday())), ('补采指定日期', self.backfill)]:
+                              ('确认关联成稿', self.associate), ('配置 Edge', self.configure)]:
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            controls.addWidget(button)
+        self.auto_toggle_btn = QPushButton('开启自动采集')
+        self.auto_toggle_btn.clicked.connect(self.toggle_auto_collect)
+        controls.addWidget(self.auto_toggle_btn)
+        for label, action in [('立即采集', lambda: self.start(yesterday())), ('补采指定日期', self.backfill)]:
             button = QPushButton(label)
             button.clicked.connect(action)
             controls.addWidget(button)
@@ -50,22 +61,32 @@ class QianfanWidget(QWidget):
         layout.addWidget(self.table, 1)
         self.job = None
         self.auto_retry_after = None
+        self._sync_auto_collect_button()
         self.timer = QTimer(self, interval=5000)
         self.timer.timeout.connect(self.poll)
         self.timer.timeout.connect(self.poll_products)
         self.timer.start()
 
     def settings(self):
-        return json.loads(self.host.service.db.get('qianfan_edge', '{}'))
+        db = getattr(getattr(self.host, 'service', None), 'db', None)
+        if db is None or not hasattr(db, 'get'):
+            return {}
+        raw = db.get('qianfan_edge', '{}')
+        return json.loads(raw) if raw else {}
+
+    def _sync_auto_collect_button(self, settings=None):
+        settings = self.settings() if settings is None else settings
+        configured = _is_edge_configured(settings)
+        if configured and settings.get('enabled'):
+            self.auto_toggle_btn.setText('暂停自动采集')
+        elif configured:
+            self.auto_toggle_btn.setText('恢复自动采集')
+        else:
+            self.auto_toggle_btn.setText('开启自动采集')
 
     def configure(self):
         settings = self.settings()
-        if settings.get('enabled') and edge.valid_binding(settings.get('binding')):
-            settings['enabled'] = False
-            self.host.service.db.set('qianfan_edge', json.dumps(settings))
-            self.cancel()
-            self.status.setText('自动采集已暂停。')
-            return
+        was_paused = bool(settings.get('accepted')) and settings.get('enabled') is False
         fields = [
             ('edge', 'Edge 可执行文件完整路径', r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'),
             ('profile', '个人配置目录名（从 edge://version 的配置文件路径末尾获取）', 'Default'),
@@ -78,7 +99,6 @@ class QianfanWidget(QWidget):
             if not ok:
                 return
             settings[name] = value.strip()
-        from pathlib import Path
         if not Path(settings['edge']).is_file() or Path(settings['edge']).name.lower() != 'msedge.exe' or not settings['profile']:
             self.status.setText('Edge 路径或配置目录名无效。')
             return
@@ -90,10 +110,49 @@ class QianfanWidget(QWidget):
         except (OSError, ValueError) as exc:
             self.status.setText(str(exc))
             return
-        settings['enabled'] = True
+        settings['enabled'] = not was_paused
         settings['accepted'] = True
         self.host.service.db.set('qianfan_edge', json.dumps(settings))
-        self.status.setText('昨日自动采集已启用。北京时间 12:00 起检查，午后启动时立即检查。')
+        self._sync_auto_collect_button(settings)
+        self.status.setText(
+            'Edge 配置已更新。自动采集仍处于暂停状态，点击「恢复自动采集」可重新开启。'
+            if was_paused else '昨日自动采集已启用。北京时间 12:00 起检查，午后启动时立即检查。'
+        )
+
+    def toggle_auto_collect(self):
+        settings = self.settings()
+        if not _is_edge_configured(settings):
+            self.configure()
+            return
+        if settings.get('enabled'):
+            reply = QMessageBox.question(
+                self,
+                '暂停自动采集',
+                '暂停后每天 12:00 将不再自动采集昨日商品笔记。\n\n确定要暂停自动采集吗？',
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            settings['enabled'] = False
+            self.host.service.db.set('qianfan_edge', json.dumps(settings))
+            self.cancel()
+            self._sync_auto_collect_button(settings)
+            self.status.setText('自动采集已暂停。需要恢复时点击「恢复自动采集」。')
+            return
+        edge_path = Path(settings.get('edge', ''))
+        if not edge_path.is_file() or edge_path.name.lower() != 'msedge.exe' or not settings.get('profile'):
+            self.configure()
+            return
+        try:
+            edge.register(settings['extension'])
+        except (OSError, ValueError) as exc:
+            self.status.setText(str(exc))
+            return
+        settings['enabled'] = True
+        self.host.service.db.set('qianfan_edge', json.dumps(settings))
+        self._sync_auto_collect_button(settings)
+        self.status.setText('自动采集已恢复。北京时间 12:00 起检查，午后启动时立即检查。')
 
     def backfill(self):
         value, ok = QInputDialog.getText(self, '补采指定日期', '统计日期（YYYY-MM-DD）',
@@ -163,7 +222,7 @@ class QianfanWidget(QWidget):
             return
         settings = self.settings()
         if settings.get('accepted') and settings.get('enabled'):
-            if not edge.valid_binding(settings.get('binding')):
+            if not _is_edge_configured(settings):
                 self.status.setText('千帆自动采集等待重新配置 Edge 用户目录绑定码。')
                 return
             moment = datetime.now(BEIJING)
@@ -275,8 +334,17 @@ class QianfanWidget(QWidget):
         for index, row in enumerate(ledger):
             for col, key in enumerate(('title', 'id', 'account_name', 'products', 'published_at', 'draft_id')):
                 self.table.setItem(index, col, QTableWidgetItem(str(row[key] or '')))
-        self.status.setText(f'{len(ledger)} 篇 · 欠采 {len(absent)} 天' +
-                            (f' · 最早欠采 {absent[0]}' if absent else ''))
+        settings = self.settings()
+        self._sync_auto_collect_button(settings)
+        parts = [f'{len(ledger)} 篇', f'欠采 {len(absent)} 天']
+        if absent:
+            parts.append(f'最早欠采 {absent[0]}')
+        if settings.get('accepted'):
+            if not _is_edge_configured(settings):
+                parts.append('自动采集待重绑 Edge')
+            elif not settings.get('enabled'):
+                parts.append('自动采集已暂停')
+        self.status.setText(' · '.join(parts))
 
     def export_excel(self):
         table = self.table

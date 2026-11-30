@@ -411,7 +411,7 @@ def _enqueue_ad_mailbox_job(kind, body, settings, *, timeout_seconds):
     extension = settings.get('extension', '')
     binding = settings.get('binding')
     if not valid_binding(binding):
-        raise ValueError('请在「商品笔记 → 配置 / 暂停采集」中先配置 Edge 扩展绑定码。')
+        raise ValueError('请在「商品笔记 → 配置 Edge」中先配置 Edge 扩展绑定码。')
     if not re.fullmatch('[a-p]{32}', extension):
         raise ValueError('请输入 Edge 扩展管理页显示的扩展 ID。')
     moment = datetime.now(BEIJING)
@@ -440,7 +440,7 @@ def _enqueue_ad_mailbox_job(kind, body, settings, *, timeout_seconds):
             edge_exe = str(settings.get('edge') or '').strip()
             profile = str(settings.get('profile') or '').strip()
             if not edge_exe or not profile:
-                raise ValueError('请在「商品笔记 → 配置 / 暂停采集」中先配置 Edge 路径与配置文件。')
+                raise ValueError('请在「商品笔记 → 配置 Edge」中先配置 Edge 路径与配置文件。')
             subprocess.Popen([edge_exe, '--profile-directory=' + profile], shell=False)
     except (OSError, ValueError):
         release_ad_plan(job)

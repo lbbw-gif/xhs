@@ -3,6 +3,8 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from PySide6.QtCore import QItemSelectionModel, QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
@@ -13,6 +15,7 @@ from xhs_assistant.qianfan import BEIJING
 from xhs_assistant.qianfan_ads import (
     BATCH_ACTION_APPEND,
     BATCH_ACTION_CREATE,
+    BATCH_ACTION_SMART,
     MANAGED_STRATEGY_MULTI,
     MANAGED_STRATEGY_SINGLE_ALL,
     MANAGED_STRATEGY_SINGLE_SPLIT,
@@ -24,6 +27,8 @@ from xhs_assistant.qianfan_ads import (
     SYNC_SCOPE_STANDARD,
     QianfanAds,
     build_append_preview,
+    default_r2_config,
+    default_standard_config,
 )
 from xhs_assistant.qianfan_ads_ui import QianfanAdsWidget
 from xhs_assistant.qianfan_ui import QianfanWidget
@@ -46,6 +51,233 @@ def _seed(lib):
 
     lib.db.submit(insert).result()
     return p1
+
+
+@pytest.fixture
+def smart_runner(tmp_path, monkeypatch):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    monkeypatch.setenv('XHS_ENABLE_SOURCE_BRIDGE', '0')
+    monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    host = QWidget()
+    ads = None
+    try:
+        lib = Library(rt)
+        old_product = _seed(lib)
+        other_products = ('b' * 24, 'c' * 24)
+
+        def insert(c):
+            for product_id in other_products:
+                for i in range(1, 5):
+                    note_id = f'{product_id[0]}{i:023x}'
+                    c.execute(
+                        'INSERT INTO qianfan_notes(id,account_id,account_name,title,published_at) VALUES (?,?,?,?,?)',
+                        (note_id, '', '测试账号', f'新品笔记{i}', '2026-11-25T11:00:00+08:00'),
+                    )
+                    c.execute('INSERT INTO qianfan_products(note_id,product_id) VALUES (?,?)', (note_id, product_id))
+
+        lib.db.submit(insert).result()
+        lib.db.set('qianfan_edge', json.dumps({
+            'extension': 'a' * 32, 'binding': '1' * 32, 'edge': 'offline-edge.exe', 'profile': 'Default',
+        }))
+        mailbox = tmp_path / 'mailbox'
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+        service = QianfanAds(lib)
+        service.save_package('智能分流测试包', default_standard_config())
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+        ads.refresh()
+
+        def finish_job(state, **result):
+            job = ads._active_sync_job or ads._active_job
+            edge.write_json(edge.ad_result_path(mailbox, job['id']), {'state': state, **result})
+            ads.poll()
+
+        plans = [
+            {
+                'remote_plan_id': rid, 'plan_name': name, 'product_id': old_product,
+                'delivery_mode': '托管plus', 'status': status, 'note_ids': [], 'detail_ok': True,
+            }
+            for rid, name, status in (('100', '首选计划', '有效'), ('200', '备用计划', '暂停'))
+        ]
+        yield ads, service, plans, other_products, finish_job
+    finally:
+        if ads is not None:
+            ads.shutdown()
+        host.close()
+        app.processEvents()
+        rt.close()
+
+
+def test_smart_runner_remote_status_column_scope_and_filters(smart_runner):
+    ads, service, plans, _, finish_job = smart_runner
+    assert ads._run_action_mode() == BATCH_ACTION_SMART
+    assert ads.plan_table.columnCount() == 9
+    assert ads.note_table.horizontalHeaderItem(8).text() == '线上计划'
+    assert {ads.note_table.item(row, 8).text() for row in range(12)} == {'未同步'}
+    for filter_key in ('no_remote', 'has_remote'):
+        ads.note_remote_filter.setCurrentIndex(ads.note_remote_filter.findData(filter_key))
+        assert ads.note_table.rowCount() == 0
+        assert '尚未同步线上计划' in ads.note_count_label.text()
+    ads.import_selection([])
+    assert ads.note_remote_filter.currentIndex() == 0
+    assert ads.note_table.rowCount() == 12
+    for action, width in ((BATCH_ACTION_CREATE, 8), (BATCH_ACTION_APPEND, 8), (BATCH_ACTION_SMART, 9)):
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(action))
+        assert not ads.append_bar_box.isHidden()
+        assert ads.plan_table.columnCount() == width
+
+    service.save_remote_plans([], scope=SYNC_SCOPE_R2)
+    r2_id = service.save_package('全域测试包', default_r2_config())
+    ads.refresh()
+    ads.start_sync_remote_plans()
+    finish_job('synced', plans=plans)
+    assert '已同步 2 条托管plus' in ads.sync_info_label.text()
+    for filter_key, state, count in (('has_remote', '已有 2 条', 4), ('no_remote', '暂无计划', 8)):
+        ads.note_remote_filter.setCurrentIndex(ads.note_remote_filter.findData(filter_key))
+        assert ads.note_table.rowCount() == count
+        assert {ads.note_table.item(row, 8).text() for row in range(count)} == {state}
+        if filter_key == 'has_remote':
+            tooltip = ads.note_table.item(0, 8).toolTip()
+            assert '首选计划 (ID:100) · 有效 · 0 篇' in tooltip
+            assert '备用计划 (ID:200) · 暂停 · 0 篇' in tooltip
+    ads.run_package.setCurrentIndex(ads.run_package.findData(r2_id))
+    assert ads.note_table.rowCount() == 12
+    assert ads.note_table.item(0, 8).text() == '暂无计划'
+
+
+def test_smart_runner_unsynced_and_failed_sync_guard(smart_runner, monkeypatch):
+    ads, service, plans, _, finish_job = smart_runner
+    ads._check_visible_notes(True)
+    clicks = []
+
+    def choose(button_text):
+        def exec_dialog(dialog):
+            assert '可能重复新建计划' in dialog.text()
+            clicks.append(dialog.text())
+            next(button for button in dialog.buttons() if button.text() == button_text).click()
+        monkeypatch.setattr(QMessageBox, 'exec', exec_dialog)
+
+    choose('取消')
+    ads.generate_checklist()
+    assert '尚未同步' in clicks[-1] and ads.plan_table.rowCount() == 0
+
+    choose('先去同步')
+    ads.generate_checklist()
+    assert ads._active_sync_job['kind'] == 'ad_sync_plans'
+    finish_job('failed', reason='离线模拟同步失败')
+    ads.refresh()
+    assert '本次同步失败' in ads.sync_info_label.text()
+
+    service.save_remote_plans(plans)
+    choose('仍按现有缓存生成')
+    ads.generate_checklist()
+    assert '上次同步线上计划失败' in clicks[-1]
+    assert ads.plan_table.item(0, 2).text() == '追加计划'
+    ads.start_sync_remote_plans()
+    finish_job('synced', plans=plans)
+    assert '本次同步失败' not in ads.sync_info_label.text()
+    assert ads.plan_table.rowCount() == 0
+    ads.generate_checklist()
+    assert len(clicks) == 3 and ads.plan_table.rowCount() == 5
+
+
+def test_smart_runner_offers_alternative_when_preferred_plan_has_all_notes(smart_runner):
+    ads, service, plans, _, _ = smart_runner
+    product = plans[0]['product_id']
+    notes = [row['note_id'] for row in service.ledger_entries(product_id=product)]
+    plans[0]['note_ids'] = notes
+    service.save_remote_plans(plans)
+    ads.refresh()
+    ads.import_selection([(product, note) for note in notes])
+    ads.generate_checklist()
+
+    assert '追加 0 条、新建 0 条' in ads.run_status.text()
+    assert '切换候选计划' in ads.run_status.text()
+    assert ads._collect_checked_plans() == []
+    selector = ads.plan_table.cellWidget(0, 3)
+    selector.setCurrentIndex(selector.findData('200'))
+    assert [plan['remote_plan_id'] for plan in ads._collect_checked_plans()] == ['200']
+
+
+@pytest.mark.parametrize('stop_early, second_append', [(False, False), (True, True), (True, False)])
+def test_smart_runner_mixed_checklist_execution(smart_runner, monkeypatch, stop_early, second_append):
+    ads, service, plans, other_products, finish_job = smart_runner
+    if second_append:
+        plans.append({**plans[0], 'remote_plan_id': '300', 'product_id': other_products[0]})
+    service.save_remote_plans(plans)
+    ads.refresh()
+    ads._check_visible_notes(True)
+    assert len(ads._selected_pairs) == 12
+    ads.generate_checklist()
+    table = ads.plan_table
+    append_count, create_count = (2, 2) if second_append else (1, 4)
+    assert [table.item(row, 2).text() for row in range(table.rowCount())] == (
+        ['追加计划'] * append_count + ['新建计划'] * create_count
+    )
+    combo = table.cellWidget(0, 3)
+    combo.setCurrentIndex(combo.findData('200'))
+    assert table.item(0, 4).text() == '暂停'
+    table.item(append_count, 3).setText('已编辑的计划')
+
+    # An invalid new row rolls back the append batch as well.
+    table.item(append_count, 4).setText('invalid')
+    ads.start_execution()
+    assert not ads.running and not service.list_batches()
+
+    table.item(append_count, 4).setText('1.5')
+    low_bid_prompts = []
+
+    def confirm_low_bid(_parent, title, message):
+        low_bid_prompts.append((title, message))
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(QMessageBox, 'question', confirm_low_bid)
+    table.selectRow(append_count)
+    ads.start_execution(submit=False)
+    assert ads._active_job['kind'] == 'ad_plan'
+    assert ads._active_job['submit'] is False
+    assert ads._active_job['plan_name'] == '已编辑的计划'
+    assert ads._active_job['bid'] == '1.5'
+    finish_job('filled', reason='试填完成')
+    assert not ads.running and table.item(append_count, 7).text() == '已预填（未发布）'
+
+    ads.start_execution()
+    assert len(low_bid_prompts) == 2 and '1.5' in low_bid_prompts[-1][1]
+    assert ads._active_job['kind'] == 'ad_append_notes'
+    assert ads._active_job['remote_plan_id'] == '200'
+    assert not combo.isEnabled()
+    append_id, create_id = ads._active_batch_ids
+    if stop_early:
+        ads.stop_running()
+        assert [p['state'] for p in service.batch_plans(append_id)] == (
+            ['running', 'cancelled'] if second_append else ['running']
+        )
+        assert [p['state'] for p in service.batch_plans(create_id)] == ['cancelled'] * create_count
+    finish_job('published', reason='追加成功')
+    assert (table.item(0, 7).text(), table.item(0, 8).text()) == ('已发布', '追加成功')
+
+    if stop_early:
+        assert [table.item(row, 7).text() for row in range(1, table.rowCount())] == ['已停止'] * (table.rowCount() - 1)
+    else:
+        for row in range(append_count, table.rowCount()):
+            assert ads._active_job['kind'] == 'ad_plan'
+            assert ads._active_job['submit'] is True
+            finish_job('published', reason='新建成功')
+            assert (table.item(row, 7).text(), table.item(row, 8).text()) == ('已发布', '新建成功')
+        cached = {plan['remote_plan_id']: plan for plan in service.list_remote_plans()}
+        assert cached['200']['note_count'] == 4
+        assert '再次同步乘风计划' in ads.run_status.text()
+
+    assert not ads.running and not ads._active_batch_ids
+    history = {batch['id']: batch for batch in service.list_batches()}
+    assert history[append_id]['action_type'] == BATCH_ACTION_APPEND
+    assert history[create_id]['action_type'] == BATCH_ACTION_CREATE
+    assert history[append_id]['state'] == ('cancelled' if second_append else 'completed')
+    assert history[create_id]['state'] == ('cancelled' if stop_early else 'completed')
 
 
 def test_qianfan_ads_ui_package_checklist_and_offline_batch_execution(tmp_path, monkeypatch):
@@ -76,6 +308,7 @@ def test_qianfan_ads_ui_package_checklist_and_offline_batch_execution(tmp_path, 
         allow_nav = {'ok': True}
         host.navigate = lambda name: (navigated.append(name) or True) if allow_nav['ok'] else False
         ads = QianfanAdsWidget(host)
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_CREATE))
         ads.timer.stop()
         host.qianfan_ads = ads
         ledger = QianfanWidget(host)
@@ -554,10 +787,10 @@ def test_qianfan_ads_ui_sync_and_append_notes_workflow(tmp_path, monkeypatch):
         ads.poll()
         assert '上次同步无在投托管计划' in ads.sync_info_label.text()
 
-        # 8) reset_for_library from append mode resets run_action_mode back to create
+        # 8) reset_for_library from append mode resets run_action_mode back to smart
         ads.reset_for_library()
-        assert ads._run_action_mode() == BATCH_ACTION_CREATE
-        assert ads.append_bar_box.isHidden()
+        assert ads._run_action_mode() == BATCH_ACTION_SMART
+        assert not ads.append_bar_box.isHidden()
 
         ads.shutdown()
         host.close()
@@ -610,6 +843,7 @@ def test_qianfan_ads_ui_managed_create_sync_and_merged_append_workflow(tmp_path,
         host = QWidget()
         host.service = lib
         ads = QianfanAdsWidget(host)
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_CREATE))
         ads.timer.stop()
 
         # Save a 托管 package and verify runner managed controls switch cleanly
@@ -901,6 +1135,7 @@ def test_r2_ui_package_independent_unpromoted_create_sync_and_append(tmp_path, m
         host = QWidget()
         host.service = lib
         ads = QianfanAdsWidget(host)
+        ads.run_action_mode.setCurrentIndex(ads.run_action_mode.findData(BATCH_ACTION_CREATE))
         ads.timer.stop()
 
         # 1) Create a 托管plus package and a 全域推广 package; verify UI form cascades
@@ -1169,6 +1404,69 @@ def test_package_edit_state_banner_save_as_new_and_overwrite_guard(tmp_path, mon
         monkeypatch.setattr(ads, '_confirm_package_save_target', lambda *a, **kw: 'overwrite')
         ads.save_current_package()
         assert set(p['name'] for p in QianfanAds(lib).list_packages()) == {'托管plus默认', '全域5-改', '新托管包'}
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()
+
+
+def test_sync_summary_formats_beijing_time_and_marks_sync_failure(tmp_path, monkeypatch):
+    if 'QT_QPA_PLATFORM' not in os.environ:
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    monkeypatch.delenv('XHS_OFFLINE_SERVICES', raising=False)
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    try:
+        lib = Library(rt)
+        lib.db.set('qianfan_edge', json.dumps({
+            'edge': r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+            'profile': 'Default',
+            'store': 'Sylux.寻光的店',
+            'extension': 'a' * 32,
+            'binding': 'b' * 32,
+            'enabled': True,
+            'accepted': True,
+        }))
+        service = QianfanAds(lib)
+        service.save_remote_plans([{
+            'remote_plan_id': '238796429',
+            'plan_name': '托管plus_test',
+            'product_id': 'a' * 24,
+            'delivery_mode': '托管plus',
+            'status': '有效',
+            'note_ids': ['1' * 24],
+            'note_count': 1,
+            'detail_ok': True,
+            'edit_url': 'https://chengfeng.xiaohongshu.com/cf/ad/create/238796429?from=manage',
+        }])
+        lib.db.set('qianfan_ad_remote_plans_synced_at', '2026-11-27T04:23:26.242236+00:00')
+
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        monkeypatch.setattr(edge.subprocess, 'Popen', lambda *a, **kw: None)
+
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+        ads._refresh_remote_plans_summary()
+
+        assert '2026-11-27 12:23' in ads.sync_info_label.text()
+
+        ads.start_sync_remote_plans()
+        job = ads._active_sync_job
+        assert job is not None
+        edge.ad_result_path(mailbox, job['id']).write_text(
+            json.dumps({'state': 'failed', 'reason': '乘风计划列表分页未完整加载'}),
+            encoding='utf-8',
+        )
+        ads.poll()
+        assert '本次同步失败' in ads.sync_info_label.text()
+        assert '2026-11-27 12:23' in ads.sync_info_label.text()
+        assert '分页未完整加载' in ads.run_status.text()
 
         ads.shutdown()
         host.close()

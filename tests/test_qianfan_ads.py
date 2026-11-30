@@ -28,6 +28,8 @@ from xhs_assistant.qianfan_ads import (
     build_plan_preview,
     build_plus_plan_preview,
     build_r2_plan_preview,
+    build_smart_plan_preview,
+    classify_entries_by_remote_plans,
     default_r2_config,
     default_standard_config,
     format_plan_name,
@@ -39,6 +41,74 @@ from xhs_assistant.qianfan_ads import (
     validate_package_config,
 )
 from xhs_assistant.storage import Runtime
+
+
+@pytest.fixture
+def smart_preview_entries():
+    return [
+        {'product_id': product * 24, 'product_name': f'商品{product}', 'note_id': f'{product}{i:023x}'}
+        for product in 'abc'
+        for i in range(1, 5)
+    ]
+
+
+def test_classify_entries_and_smart_plan_preview_plus(smart_preview_entries):
+    plans = [
+        {'remote_plan_id': '10', 'product_id': 'a' * 24, 'delivery_mode': '托管plus', 'status': '有效'},
+        {'remote_plan_id': '20', 'product_id': 'a' * 24, 'delivery_mode': '托管plus', 'status': '暂停'},
+        {'remote_plan_id': '30', 'product_id': 'b' * 24, 'delivery_mode': '托管plus', 'status': '已删除'},
+        {'remote_plan_id': '40', 'product_id': 'c' * 24, 'delivery_mode': '托管', 'status': '有效'},
+    ]
+    entries = [*smart_preview_entries, smart_preview_entries[0], {'product_id': 'invalid', 'note_id': 'invalid'}]
+    split = classify_entries_by_remote_plans(entries, plans, delivery_mode='托管 PLUS')
+    assert split['append_entries'] == smart_preview_entries[:4]
+    assert split['create_entries'] == smart_preview_entries[4:]
+    assert [p['remote_plan_id'] for p in split['remote_by_product']['a' * 24]] == ['10', '20']
+
+    result = build_smart_plan_preview('包', default_standard_config(), entries, plans)
+    assert (result['append_count'], result['create_count']) == (1, 4)
+    assert [p['task_action'] for p in result['plans']] == [BATCH_ACTION_APPEND] + [BATCH_ACTION_CREATE] * 4
+    assert [p['position'] for p in result['plans']] == [1, 2, 3, 4, 5]
+    assert [p['note_count'] for p in result['plans']] == [4, 3, 1, 3, 1]
+
+
+@pytest.mark.parametrize('mode', ['托管', R2_DELIVERY_MODE])
+def test_smart_plan_preview_managed_and_r2(smart_preview_entries, mode):
+    config = default_r2_config() if mode == R2_DELIVERY_MODE else {
+        **default_standard_config(), 'delivery_mode': '托管',
+    }
+    plans = [{
+        'remote_plan_id': '10', 'product_id': 'a' * 24, 'delivery_mode': mode, 'status': '有效',
+    }]
+    result = build_smart_plan_preview('包', config, smart_preview_entries, plans)
+    append, *create = result['plans']
+    assert append['task_action'] == BATCH_ACTION_APPEND
+    assert append['remote_plan_id'] == '10'
+    assert append['delivery_mode'] == mode
+    assert append['note_count'] == 4
+    assert all(p['task_action'] == BATCH_ACTION_CREATE for p in create)
+    assert [p['product_count'] for p in create] == ([2] if mode == '托管' else [1, 1])
+    assert [item['product_id'] for p in create for item in p['items']] == ['b' * 24, 'c' * 24]
+
+
+def test_smart_plan_preview_skips_fully_duplicated_append_without_blocking_creates(smart_preview_entries):
+    plans = [{
+        'remote_plan_id': rid, 'product_id': 'a' * 24, 'delivery_mode': '托管plus', 'status': '有效',
+        'note_ids': [entry['note_id'] for entry in smart_preview_entries[:4]],
+    } for rid in ('10', '20')]
+    result = build_smart_plan_preview(
+        '包', default_standard_config(), smart_preview_entries, plans, plus_strategy=PLUS_STRATEGY_SINGLE,
+    )
+    assert (result['append_count'], result['create_count']) == (0, 2)
+    assert [p['task_action'] for p in result['plans']] == [BATCH_ACTION_CREATE] * 2
+    assert any('已自动跳过' in warning for warning in result['warnings'])
+
+    plans[0]['note_ids'] = []
+    result = build_smart_plan_preview('包', default_standard_config(), smart_preview_entries, plans)
+    append = result['plans'][0]
+    assert append['remote_plan_id'] == '20' and append['note_count'] == 0
+    assert result['append_count'] == 0
+    assert [p['remote_plan_id'] for p in append['candidate_plans']] == ['20', '10']
 
 
 def _seed_ledger(lib):
@@ -1301,7 +1371,12 @@ def test_r2_config_preview_independent_unpromoted_counts_and_scoped_sync(tmp_pat
             'bid': '4.0',
             'items': [{'product_id': p1, 'product_name': '耳钉', 'note_ids': [target_nid]}],
         }])
-        svc.record_plan_result(plus_ids[0], 'published', message='ok')
+        svc.record_plan_result(plus_ids[0], 'published', message='ok', evidence={'remote_plan_id': '10001'})
+        _, plus_append = svc.create_append_batch(plus_pkg, 'Plus包', default_standard_config(), [{
+            'remote_plan_id': '10001',
+            'items': [{'product_id': p1, 'note_ids': [target_nid]}],
+        }])
+        svc.record_plan_result(plus_append[0], 'published', evidence={'remote_plan_id': '10002'})
 
         assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode='托管plus')) == 9
         assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode='托管')) == 10
@@ -1312,13 +1387,20 @@ def test_r2_config_preview_independent_unpromoted_counts_and_scoped_sync(tmp_pat
             'bid': '4.44',
             'items': [{'product_id': p1, 'product_name': '耳钉', 'note_ids': [target_nid]}],
         }])
-        svc.record_plan_result(r2_ids[0], 'published', message='ok')
+        svc.record_plan_result(r2_ids[0], 'published', message='ok', evidence={'remote_plan_id': '880001'})
 
         assert p1 in svc.published_r2_product_ids()
         assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode=R2_DELIVERY_MODE)) == 9
         assert len(svc.ledger_entries(only_unpromoted=True, delivery_mode='托管')) == 10
         row_target = next(r for r in svc.ledger_entries() if r['note_id'] == target_nid)
         assert row_target['promoted_by_mode'] == {'托管plus': 1, '托管': 0, R2_DELIVERY_MODE: 1}
+
+        _, repeated_ids = svc.create_append_batch(r2_pkg, '全域包', custom_r2, [{
+            'remote_plan_id': '880001',
+            'items': [{'product_id': p1, 'note_ids': [target_nid]}],
+        }])
+        svc.record_plan_result(repeated_ids[0], 'published', message='线上已存在，无需重复追加')
+        assert svc.promoted_note_counts(delivery_mode=R2_DELIVERY_MODE)[(p1, target_nid)] == 1
 
         # 4) Scoped remote plan sync never wipes the other scope
         svc.save_remote_plans([{

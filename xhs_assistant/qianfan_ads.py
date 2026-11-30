@@ -78,6 +78,7 @@ PLAN_STATES = ('queued', 'running', 'filled', 'published', 'failed', 'uncertain'
 EXECUTION_MODES = ('auto_publish', 'fill_only')
 BATCH_ACTION_CREATE = 'create'
 BATCH_ACTION_APPEND = 'append_notes'
+BATCH_ACTION_SMART = 'smart'
 BATCH_ACTIONS = (BATCH_ACTION_CREATE, BATCH_ACTION_APPEND)
 SYNC_SCOPE_STANDARD = 'standard'
 SYNC_SCOPE_R2 = 'r2'
@@ -1129,6 +1130,44 @@ def _normalize_remote_plan_entry(raw_plan):
     }
 
 
+def _appendable_remote_plans(remote_plans, target_mode):
+    plans = {}
+    for raw_plan in remote_plans or ():
+        if not raw_plan or not is_remote_plan_appendable(raw_plan):
+            continue
+        plan = _normalize_remote_plan_entry(raw_plan)
+        if plan and plan['delivery_mode'] == target_mode and plan['product_ids']:
+            plans[plan['remote_plan_id']] = plan
+    return _rank_candidate_plans(plans.values())
+
+
+def _index_remote_plans_by_product(plans):
+    by_product = {}
+    for plan in plans:
+        for product_id in plan['product_ids']:
+            by_product.setdefault(product_id, []).append(plan)
+    return by_product
+
+
+def classify_entries_by_remote_plans(entries, remote_plans, *, delivery_mode='托管plus'):
+    target_mode = normalize_remote_delivery_mode(delivery_mode) or '托管plus'
+    remote_by_product = _index_remote_plans_by_product(_appendable_remote_plans(remote_plans, target_mode))
+    grouped, product_names = _group_entries_by_product(entries)
+    append_entries = []
+    create_entries = []
+    for product_id, note_ids in grouped.items():
+        destination = append_entries if product_id in remote_by_product else create_entries
+        destination.extend(
+            {'product_id': product_id, 'product_name': product_names[product_id], 'note_id': note_id}
+            for note_id in note_ids
+        )
+    return {
+        'append_entries': append_entries,
+        'create_entries': create_entries,
+        'remote_by_product': remote_by_product,
+    }
+
+
 def build_append_preview(
     entries,
     remote_plans,
@@ -1146,29 +1185,18 @@ def build_append_preview(
         skip_promoted=skip_promoted,
     )
 
-    normalized_plans = []
-    candidates_by_product = {}
-    for raw_plan in remote_plans or ():
-        if not is_remote_plan_appendable(raw_plan):
-            continue
-        norm = _normalize_remote_plan_entry(raw_plan)
-        if not norm or norm['delivery_mode'] != target_mode or not norm['product_ids']:
-            continue
-        normalized_plans.append(norm)
-        for pid in norm['product_ids']:
-            candidates_by_product.setdefault(pid, []).append(norm)
-
-    for pid, plan_list in candidates_by_product.items():
-        candidates_by_product[pid] = _rank_candidate_plans(plan_list)
+    normalized_plans = _appendable_remote_plans(remote_plans, target_mode)
+    candidates_by_product = _index_remote_plans_by_product(normalized_plans)
 
     expandable_plans = (
-        _rank_candidate_plans([p for p in normalized_plans if p['product_count'] < MANAGED_MAX_PRODUCTS])
+        [p for p in normalized_plans if p['product_count'] < MANAGED_MAX_PRODUCTS]
         if target_mode == '托管'
         else []
     )
 
     tasks = []
     warnings = []
+    overflow = []
     position = 0
     for product_id, note_ids in grouped.items():
         product_name = product_names.get(product_id, '')
@@ -1206,6 +1234,9 @@ def build_append_preview(
                     f'商品「{label}」未命中已有托管计划，可在下拉框手动选择未满 {MANAGED_MAX_PRODUCTS} 品的托管计划加入'
                 )
                 if len(note_ids) > note_limit:
+                    overflow.append({
+                        'product_id': product_id, 'product_name': product_name, 'note_ids': note_ids[note_limit:],
+                    })
                     warnings.append(
                         f'商品「{label}」本次待加笔记超过单次上限 {note_limit} 篇，已自动截断为前 {note_limit} 篇（剩余 {len(note_ids) - note_limit} 篇保留勾选供下次追加）'
                     )
@@ -1244,11 +1275,12 @@ def build_append_preview(
         fresh_notes = [nid for nid in note_ids if nid not in existing_set]
         skipped_existing = len(note_ids) - len(fresh_notes)
 
-        if not fresh_notes and len(candidates) == 1:
-            warnings.append(
-                f'商品「{label}」所选 {len(note_ids)} 篇笔记已全部在线上计划「{selected["plan_name"]}」中，已自动跳过'
-            )
-            continue
+        if not fresh_notes:
+            requested = set(note_ids)
+            if all(requested.issubset(candidate['note_ids']) for candidate in candidates[1:]):
+                target = f'线上计划「{selected["plan_name"]}」' if len(candidates) == 1 else '每条候选线上计划'
+                warnings.append(f'商品「{label}」所选 {len(note_ids)} 篇笔记已全部在{target}中，已自动跳过')
+                continue
 
         if skipped_existing > 0:
             warnings.append(
@@ -1257,6 +1289,9 @@ def build_append_preview(
 
         capped_notes = fresh_notes[:note_limit]
         if len(fresh_notes) > note_limit:
+            overflow.append({
+                'product_id': product_id, 'product_name': product_name, 'note_ids': fresh_notes[note_limit:],
+            })
             warnings.append(
                 f'商品「{label}」本次待加笔记超过单次上限 {note_limit} 篇，已自动截断为前 {note_limit} 篇（剩余 {len(fresh_notes) - note_limit} 篇保留勾选供下次追加）'
             )
@@ -1295,6 +1330,67 @@ def build_append_preview(
     return {
         'plans': tasks,
         'warnings': warnings,
+        'overflow': overflow,
+    }
+
+
+def build_smart_plan_preview(
+    package_name,
+    config,
+    entries,
+    remote_plans,
+    *,
+    plus_strategy=PLUS_STRATEGY_SPLIT,
+    plus_notes_per_plan=3,
+    plus_max_plans=PLUS_MAX_PLANS_PER_PRODUCT,
+    managed_strategy=MANAGED_STRATEGY_MULTI,
+    managed_notes_per_plan=3,
+    managed_max_products=MANAGED_MAX_PRODUCTS,
+    managed_notes_per_product=0,
+    existing_plus_plan_counts=None,
+    existing_r2_product_ids=None,
+    promoted_notes=None,
+    skip_promoted=False,
+    moment=None,
+):
+    validated = validate_package_config(config)
+    mode = validated['delivery_mode']
+    remote_plans = list(remote_plans or ())
+    split = classify_entries_by_remote_plans(entries, remote_plans, delivery_mode=mode)
+    note_filter = {'promoted_notes': promoted_notes, 'skip_promoted': skip_promoted}
+    append = build_append_preview(split['append_entries'], remote_plans, delivery_mode=mode, **note_filter)
+    create = {'plans': [], 'warnings': [], 'overflow': []}
+    new_entries = split['create_entries']
+    if new_entries:
+        args = (package_name, validated, new_entries)
+        options = {**note_filter, 'moment': moment}
+        if mode == R2_DELIVERY_MODE:
+            create = build_r2_plan_preview(
+                *args, **options, existing_r2_product_ids=existing_r2_product_ids, remote_r2_plans=remote_plans,
+            )
+        elif mode == '托管plus':
+            create = build_plus_plan_preview(
+                *args, **options, strategy=plus_strategy, notes_per_plan=plus_notes_per_plan,
+                max_plans_per_product=plus_max_plans, existing_plus_plan_counts=existing_plus_plan_counts,
+            )
+        else:
+            create = build_managed_plan_preview(
+                *args, **options, strategy=managed_strategy, notes_per_plan=managed_notes_per_plan,
+                max_products_per_plan=managed_max_products, max_notes_per_product=managed_notes_per_product,
+            )
+    tasks = [
+        {**plan, 'task_action': action}
+        for action, preview in ((BATCH_ACTION_APPEND, append), (BATCH_ACTION_CREATE, create))
+        for plan in preview['plans']
+    ]
+    for position, task in enumerate(tasks, 1):
+        task['position'] = position
+    return {
+        'plans': tasks,
+        'warnings': append['warnings'] + create['warnings'],
+        'overflow': append['overflow'] + create.get('overflow', []),
+        'append_count': sum(bool(plan['note_count']) for plan in append['plans']),
+        'create_count': len(create['plans']),
     }
 
 
@@ -1482,7 +1578,7 @@ class QianfanAds:
 
     def promoted_note_counts_by_mode(self):
         records = self.library.query(
-            '''SELECT pn.product_id, pn.note_id, pn.plan_id, b.package_snapshot
+            '''SELECT pn.product_id, pn.note_id, pn.plan_id, p.remote_plan_id, b.package_snapshot
                FROM qianfan_ad_plan_notes pn
                JOIN qianfan_ad_plans p ON p.id = pn.plan_id
                JOIN qianfan_ad_batches b ON b.id = p.batch_id
@@ -1497,7 +1593,8 @@ class QianfanAds:
             mode = normalize_remote_delivery_mode(snap.get('delivery_mode')) or '托管plus'
             key = (row['product_id'], row['note_id'])
             bucket = seen_by_mode.setdefault(key, {'托管plus': set(), '托管': set(), R2_DELIVERY_MODE: set()})
-            bucket[mode].add(row['plan_id'])
+            plan_id = row['remote_plan_id'] or row['plan_id']
+            bucket[mode].add(plan_id)
         return {
             key: {mode: len(plan_ids) for mode, plan_ids in bucket.items()}
             for key, bucket in seen_by_mode.items()
@@ -1944,7 +2041,7 @@ class QianfanAds:
             result.append(row)
         return result
 
-    def create_batch(self, package_id, package_name, config, plans, *, execution_mode='auto_publish'):
+    def create_batch(self, package_id, package_name, config, plans, *, execution_mode='auto_publish', _connection=None):
         if execution_mode not in EXECUTION_MODES:
             raise ValueError('无效的执行模式。')
         if not plans:
@@ -2002,7 +2099,8 @@ class QianfanAds:
         stamp = now()
 
         def save(c):
-            c.execute('BEGIN IMMEDIATE')
+            if _connection is None:
+                c.execute('BEGIN IMMEDIATE')
             pkg_ref = package_id if (
                 package_id and c.execute('SELECT 1 FROM qianfan_ad_packages WHERE id=?', (package_id,)).fetchone()
             ) else None
@@ -2029,9 +2127,9 @@ class QianfanAds:
                     )
             return batch_id, plan_ids
 
-        return self.db.submit(save).result()
+        return save(_connection) if _connection is not None else self.db.submit(save).result()
 
-    def create_append_batch(self, package_id, package_name, config, tasks, *, execution_mode='auto_publish'):
+    def create_append_batch(self, package_id, package_name, config, tasks, *, execution_mode='auto_publish', _connection=None):
         if execution_mode not in EXECUTION_MODES:
             raise ValueError('无效的执行模式。')
         if not tasks:
@@ -2090,7 +2188,8 @@ class QianfanAds:
         stamp = now()
 
         def save(c):
-            c.execute('BEGIN IMMEDIATE')
+            if _connection is None:
+                c.execute('BEGIN IMMEDIATE')
             pkg_ref = package_id if (
                 package_id and c.execute('SELECT 1 FROM qianfan_ad_packages WHERE id=?', (package_id,)).fetchone()
             ) else None
@@ -2117,6 +2216,20 @@ class QianfanAds:
                         [(plan_id, item['product_id'], nid) for nid in item['note_ids']],
                     )
             return batch_id, plan_ids
+
+        return save(_connection) if _connection is not None else self.db.submit(save).result()
+
+    def create_smart_batches(self, package_id, package_name, config, append_tasks, create_tasks, *, execution_mode):
+        """Save both history batches in one transaction before dispatching either."""
+        def save(c):
+            c.execute('BEGIN IMMEDIATE')
+            args = (package_id, package_name, config)
+            options = {'execution_mode': execution_mode, '_connection': c}
+            return [
+                method(*args, tasks, **options)
+                for method, tasks in ((self.create_append_batch, append_tasks), (self.create_batch, create_tasks))
+                if tasks
+            ]
 
         return self.db.submit(save).result()
 
@@ -2171,7 +2284,11 @@ class QianfanAds:
         if state not in PLAN_STATES:
             raise ValueError(f'无效计划状态：{state}')
         stamp = now()
-        encoded_evidence = encode(evidence if isinstance(evidence, dict) else {})
+        evidence = evidence if isinstance(evidence, dict) else {}
+        encoded_evidence = encode(evidence)
+        remote_id = str(evidence.get('remote_plan_id') or '').strip()
+        if state != 'published' or not REMOTE_PLAN_ID.fullmatch(remote_id):
+            remote_id = ''
         missing_pairs = extract_missing_note_pairs(evidence) if state == 'published' else set()
 
         def update(c):
@@ -2179,8 +2296,9 @@ class QianfanAds:
             if not row:
                 return
             c.execute(
-                'UPDATE qianfan_ad_plans SET state=?, message=?, evidence=?, updated=? WHERE id=?',
-                (state, str(message or ''), encoded_evidence, stamp, plan_id),
+                '''UPDATE qianfan_ad_plans SET state=?, message=?, evidence=?, updated=?,
+                   remote_plan_id=COALESCE(NULLIF(remote_plan_id, ''), ?) WHERE id=?''',
+                (state, str(message or ''), encoded_evidence, stamp, remote_id, plan_id),
             )
             if missing_pairs:
                 c.executemany(
@@ -2214,8 +2332,9 @@ class QianfanAds:
         stamp = now()
 
         def update(c):
-            c.execute("UPDATE qianfan_ad_plans SET state='cancelled', message='已停止', updated=? WHERE batch_id=? AND state='queued'", (stamp, batch_id))
-            c.execute("UPDATE qianfan_ad_batches SET state='cancelled', updated=? WHERE id=?", (stamp, batch_id))
+            result = c.execute("UPDATE qianfan_ad_plans SET state='cancelled', message='已停止', updated=? WHERE batch_id=? AND state='queued'", (stamp, batch_id))
+            if result.rowcount:
+                c.execute("UPDATE qianfan_ad_batches SET state='cancelled', updated=? WHERE id=? AND state!='completed'", (stamp, batch_id))
 
         self.db.submit(update).result()
 

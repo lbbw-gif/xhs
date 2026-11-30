@@ -123,6 +123,51 @@ function isOptionSelected(node) {
   return false;
 }
 
+function revealElement(node, {block = 'center', inline = 'nearest', focus = false, force = false} = {}) {
+  if (!node) return false;
+  let scrolled = false;
+  if (typeof node.scrollIntoView === 'function') {
+    let needScroll = force;
+    if (!needScroll) {
+      if (typeof node.getBoundingClientRect === 'function' && typeof window !== 'undefined' && window.innerHeight > 0) {
+        const rect = node.getBoundingClientRect();
+        const topMargin = Math.min(96, Math.floor(window.innerHeight * 0.12));
+        const bottomMargin = Math.min(128, Math.floor(window.innerHeight * 0.18));
+        const inVert = rect.height > 0 && rect.top >= topMargin && rect.bottom <= window.innerHeight - bottomMargin;
+        const inHoriz = !(window.innerWidth > 0) || (rect.left >= 0 && rect.right <= window.innerWidth);
+        needScroll = !inVert || !inHoriz;
+      } else {
+        needScroll = true;
+      }
+    }
+    if (needScroll) {
+      try {
+        node.scrollIntoView({behavior: FAST_TEST ? 'auto' : 'smooth', block, inline});
+        scrolled = true;
+      } catch {
+        try {
+          node.scrollIntoView(true);
+          scrolled = true;
+        } catch {
+          // Ignore scroll errors in minimal DOM stubs.
+        }
+      }
+    }
+  }
+  if (focus && typeof node.focus === 'function') {
+    try {
+      node.focus({preventScroll: true});
+    } catch {
+      try {
+        node.focus();
+      } catch {
+        // Ignore focus errors in minimal DOM stubs.
+      }
+    }
+  }
+  return scrolled;
+}
+
 function triggerClick(node) {
   const target = node?.closest?.('button, .d-button, [role="button"], label, .d-radio, [role="radio"], a') || node;
   if (!target) return;
@@ -979,6 +1024,9 @@ async function setPinCommentForCurrentCreative(section, desired, label, {optiona
       if (pair.readChecked() === want || optional) return pair.readChecked() === want;
       throw Error(`${label}的「置顶评论区」当前不可修改，无法设为${want ? '开启' : '关闭'}。`);
     }
+    if (revealElement(pair.clickable || posRow || scope, {block: 'center', inline: 'nearest', focus: true})) {
+      await pause(FAST_TEST ? 10 : 200);
+    }
     if (pair.readChecked() !== want) {
       triggerClick(pair.clickable);
       await pause(STEP_DELAY);
@@ -997,6 +1045,9 @@ async function setPinCommentForCurrentCreative(section, desired, label, {optiona
   if (isDisabled(btn)) {
     if (isOptionSelected(btn) === want || optional) return isOptionSelected(btn) === want;
     throw Error(`${label}的「置顶评论区」当前不可选。`);
+  }
+  if (revealElement(btn, {block: 'center', inline: 'nearest', focus: true})) {
+    await pause(FAST_TEST ? 10 : 200);
   }
   if (isOptionSelected(btn) !== want) {
     triggerClick(btn);
@@ -1048,6 +1099,9 @@ async function fillCreativeComponents(config, {onlyIndices = null} = {}) {
     if (!indices.length) {
       return {pin_comment_component: desired, creatives_updated: 0};
     }
+    if (revealElement(section, {block: 'start', inline: 'nearest', force: true})) {
+      await pause(FAST_TEST ? 10 : 250);
+    }
     const trackTabActive = hasDetectableActiveTab(initialTabs);
     let updated = 0;
     for (const tabIndex of indices) {
@@ -1058,6 +1112,9 @@ async function fillCreativeComponents(config, {onlyIndices = null} = {}) {
         if (!desired) continue;
         throw Error(`找不到「创意${tabIndex}」标签页，无法勾选「置顶评论区」。`);
       }
+      if (revealElement(tabHostOf(liveTab.node), {block: 'center', inline: 'center', focus: true})) {
+        await pause(FAST_TEST ? 10 : 180);
+      }
       // Click the text leaf ("创意N") directly to avoid hitting the trailing close icon "×".
       triggerClick(liveTab.node);
       await pause(STEP_DELAY);
@@ -1065,6 +1122,7 @@ async function fillCreativeComponents(config, {onlyIndices = null} = {}) {
         const refreshedTabs = findCreativeTabs(findCreativeSection() || liveSection);
         const refreshedTab = refreshedTabs.find(t => t.index === tabIndex);
         if (refreshedTab && !isOptionSelected(tabHostOf(refreshedTab.node))) {
+          revealElement(tabHostOf(refreshedTab.node), {block: 'center', inline: 'center', focus: true});
           refreshedTab.node.click();
           await pause(STEP_DELAY);
           const checkAgain = findCreativeTabs(findCreativeSection() || liveSection).find(t => t.index === tabIndex);
@@ -1085,6 +1143,9 @@ async function fillCreativeComponents(config, {onlyIndices = null} = {}) {
     return {pin_comment_component: desired, creatives_updated: updated};
   }
   if (findRowContainer(section, '组件位置') || desired) {
+    if (revealElement(section, {block: 'start', inline: 'nearest', force: true})) {
+      await pause(FAST_TEST ? 10 : 250);
+    }
     const changed = await setPinCommentForCurrentCreative(section, desired, '当前创意', {optional: !desired});
     return {pin_comment_component: desired, creatives_updated: changed ? 1 : 0};
   }
@@ -1175,7 +1236,12 @@ async function submitPromotion({
 
   const readOutcome = () => {
     if (isRedirected(startUrl)) {
-      return {state: 'published', reason: redirectReason};
+      const current = new URL(location.href);
+      const original = new URL(startUrl);
+      const id = current.searchParams.get('campaignId');
+      const remotePlanId = current.origin === original.origin && current.pathname.startsWith('/cf/ad/')
+        && /^[1-9][0-9]{0,31}$/.test(id || '') && id !== original.searchParams.get('campaignId') ? id : '';
+      return {state: 'published', reason: redirectReason, remotePlanId};
     }
     const errors = collectValidationErrors();
     if (errors.length) {
@@ -1386,6 +1452,7 @@ async function runR2AdJob(job, evidence) {
     buttonLabels: ['发布推广', '立即投放'],
     isRedirected: isR2CreateRedirect,
   });
+  if (submitted.remotePlanId) evidence.remote_plan_id = submitted.remotePlanId;
   const reason = submitted.state === 'published'
     ? (submitted.reason || '') + missingSuffix
     : submitted.reason;
@@ -1447,6 +1514,7 @@ async function runAdJob(job) {
   }
 
   const submitted = await submitPromotion();
+  if (submitted.remotePlanId) evidence.remote_plan_id = submitted.remotePlanId;
   const reason = submitted.state === 'published'
     ? (submitted.reason || '') + missingSuffix
     : submitted.reason;
@@ -1610,14 +1678,42 @@ function readManageTableSnapshot() {
   }
 
   const bodyText = textOf(document.body);
-  const pageMatch = bodyText.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/);
-  const total = pageMatch ? Number(pageMatch[1]) : rows.length;
-  const pages = pageMatch ? Number(pageMatch[2]) : (rows.length ? 1 : 0);
+  const pagination = readManagePagination(bodyText, rows.length);
   const empty = /合计\s*0\s*条记录|暂无数据|暂无计划/.test(bodyText) && rows.length === 0;
-  return {headerReady: headerCells.length > 0, rows, total, pages, empty};
+  return {headerReady: headerCells.length > 0, rows, ...pagination, empty};
 }
 
-function findNextPageButton() {
+function readManagePagination(bodyText, rowCount) {
+  const pagers = [...document.querySelectorAll('.d-pagination')].filter(visible);
+  const pagerText = pagers.flatMap(pager => [
+    textOf(pager), pager.parentElement !== document.body ? textOf(pager.parentElement) : '',
+  ]);
+  const readTotal = text => text.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/)
+    || text.match(/合计\s*(\d+)\s*条记录/)
+    || text.match(/共\s*(\d+)\s*条(?![\p{L}]|\s*(?:未读|通知|消息))/u);
+  const totalMatch = pagerText.map(readTotal).find(Boolean) || readTotal(bodyText);
+  if (totalMatch?.[2]) {
+    return {total: Number(totalMatch[1]), pages: Number(totalMatch[2]), hasReportedTotal: true};
+  }
+  const total = totalMatch ? Number(totalMatch[1]) : rowCount;
+  let maxPageNum = 0;
+  for (const pager of pagers) {
+    for (const item of pager.querySelectorAll('.d-pagination-page')) {
+      if (!visible(item)) continue;
+      const content = item.querySelector('.d-pagination-page-content');
+      const raw = textOf(content || item);
+      if (/^\d+$/.test(raw)) {
+        maxPageNum = Math.max(maxPageNum, Number(raw));
+      }
+    }
+  }
+  const pages = maxPageNum > 1
+    ? maxPageNum
+    : (rowCount > 0 && total > rowCount ? Math.ceil(total / rowCount) : (rowCount ? 1 : 0));
+  return {total, pages, hasReportedTotal: Boolean(totalMatch)};
+}
+
+function findNextPageButton(targetPage = null, {allowGoto = true} = {}) {
   const candidates = [
     ...document.querySelectorAll('[title="下一页"], [aria-label="下一页"], .d-pagination-next, button, a, li'),
   ].filter(el => {
@@ -1628,7 +1724,33 @@ function findNextPageButton() {
     const t = textOf(el);
     return title === '下一页' || aria === '下一页' || /\bd-pagination-next\b/.test(cls) || t === '下一页';
   });
-  return candidates[0] || null;
+  if (candidates.length) return candidates[0];
+
+  for (const pager of document.querySelectorAll('.d-pagination')) {
+    if (!visible(pager)) continue;
+    const pageItems = [...pager.querySelectorAll('.d-pagination-page')].filter(visible);
+    const tail = pageItems.length >= 2 ? pageItems[pageItems.length - 1] : null;
+    if (tail && !tail.querySelector('.d-pagination-page-content') && tail.querySelector('svg')) {
+      if (!isDisabled(tail)) return tail;
+    }
+    if (Number.isInteger(targetPage) && targetPage >= 2) {
+      const targetStr = String(targetPage);
+      const numBtn = pageItems.find(item => {
+        if (isDisabled(item) || isOptionSelected(item)) return false;
+        const content = item.querySelector('.d-pagination-page-content');
+        return textOf(content || item) === targetStr;
+      });
+      if (numBtn) return numBtn;
+    }
+  }
+
+  if (allowGoto && Number.isInteger(targetPage) && targetPage >= 2) {
+    const gotoInputs = [...document.querySelectorAll('.d-pagination-goto')]
+      .flatMap(box => [...box.querySelectorAll('input')])
+      .filter(el => visible(el) && !isDisabled(el));
+    if (gotoInputs.length) return gotoInputs[0];
+  }
+  return null;
 }
 
 const SYSTEM_RECOMMENDED_NOTE_REC_TYPES = new Set([5, 8, 9, 10, 20]);
@@ -1639,6 +1761,7 @@ async function fetchR2CampaignDetail(campaignId) {
   const resp = await fetch('/api/wind/r2/ad/detail', {
     method: 'POST',
     credentials: 'include',
+    cache: 'no-store',
     headers: {'content-type': 'application/json'},
     body: JSON.stringify({
       campaignId: Number.isFinite(numericId) && numericId > 0 ? numericId : String(campaignId),
@@ -1696,6 +1819,7 @@ async function fetchR2CampaignDetail(campaignId) {
     productNotes: pid ? {[pid]: [...noteIds]} : {},
     noteIds,
     noteCount: noteIds.length,
+    hasNoteInventory: Array.isArray(detailData.r2MaterialSetting) || Array.isArray(detailData.manualNoteIds),
   };
 }
 
@@ -1798,11 +1922,121 @@ function readR2ManageTableSnapshot() {
   }
 
   const bodyText = textOf(document.body);
-  const pageMatch = bodyText.match(/共\s*(\d+)\s*条[，,]\s*(\d+)\s*页/);
-  const total = pageMatch ? Number(pageMatch[1]) : rows.length;
-  const pages = pageMatch ? Number(pageMatch[2]) : (rows.length ? 1 : 0);
+  const pagination = readManagePagination(bodyText, rows.length);
   const empty = /合计\s*0\s*条记录|暂无内容|请尽快创建全站推广计划|暂无数据|暂无计划/.test(bodyText) && rows.length === 0;
-  return {headerReady: headerCells.length > 0, rows, total, pages, empty};
+  return {headerReady: headerCells.length > 0, rows, ...pagination, empty};
+}
+
+function findManageTableScroller() {
+  const candidates = [
+    ...document.querySelectorAll('.d-table__content, .d-table-body, .d-table-v2'),
+  ].filter(el => visible(el) && el.scrollHeight > el.clientHeight + 2);
+  if (candidates.length) return candidates[0];
+  const tables = [...document.querySelectorAll('table')].filter(visible);
+  const bodyTable = tables.find(t => !t.querySelector('th')) || tables[0];
+  let cur = bodyTable?.parentElement;
+  while (cur && cur !== document.body) {
+    if (cur.scrollHeight > cur.clientHeight + 2) return cur;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+async function collectVisiblePageWithScroll(readSnapshot, collectRows, scroller = findManageTableScroller()) {
+  let added = collectRows(readSnapshot().rows);
+  if (!scroller) return added;
+  const settleMs = FAST_TEST ? 15 : 200;
+  const step = Math.max(160, Math.floor((scroller.clientHeight || 400) * 0.7));
+  const fireScroll = () => {
+    const evt = typeof Event === 'function' ? new Event('scroll') : {type: 'scroll'};
+    scroller.dispatchEvent(evt);
+  };
+  if (scroller.scrollTop > 0) {
+    scroller.scrollTop = 0;
+    fireScroll();
+    await pause(settleMs);
+    added += collectRows(readSnapshot().rows);
+  }
+  let prevTop = -1;
+  for (let iter = 0; iter < 40; iter++) {
+    const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (maxTop <= 2 || scroller.scrollTop >= maxTop - 2) break;
+    const nextTop = Math.min(maxTop, scroller.scrollTop + step);
+    if (nextTop === prevTop) break;
+    prevTop = nextTop;
+    scroller.scrollTop = nextTop;
+    fireScroll();
+    await pause(settleMs);
+    added += collectRows(readSnapshot().rows);
+  }
+  scroller.scrollTop = 0;
+  fireScroll();
+  await pause(FAST_TEST ? 10 : 80);
+  return added;
+}
+
+async function scanAllManagePages(readSnapshot, loaded) {
+  const allRows = [];
+  const seenIds = new Set();
+  const collectRows = rows => {
+    let added = 0;
+    for (const row of rows) {
+      if (!seenIds.has(row.remote_plan_id)) {
+        seenIds.add(row.remote_plan_id);
+        allRows.push(row);
+        added += 1;
+      }
+    }
+    return added;
+  };
+
+  collectRows(loaded.rows);
+  await collectVisiblePageWithScroll(readSnapshot, collectRows);
+  let truncated = loaded.pages > 50;
+  const advancePage = async (targetPage, nextBtn) => {
+    const prevIds = new Set(seenIds);
+    if (!nextBtn) return false;
+    if (nextBtn.tagName === 'INPUT') {
+      setInputValue(nextBtn, String(targetPage));
+      const keyEvt = typeof KeyboardEvent === 'function'
+        ? new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})
+        : {type: 'keydown', key: 'Enter', bubbles: true};
+      nextBtn.dispatchEvent(keyEvt);
+    } else {
+      triggerClick(nextBtn);
+    }
+    const nextSnap = await waitFor(() => {
+      const snap = readSnapshot();
+      if (snap.rows.length && snap.rows.some(r => !prevIds.has(r.remote_plan_id))) return snap;
+      return null;
+    }, 8000, 250);
+    if (!nextSnap) return false;
+    let added = collectRows(nextSnap.rows);
+    added += await collectVisiblePageWithScroll(readSnapshot, collectRows);
+    return added > 0;
+  };
+
+  if (loaded.hasReportedTotal) {
+    // The jump-to-page input can still be enabled when all plans have been read.
+    for (let page = 2; page <= 50 && allRows.length < loaded.total; page++) {
+      if (!(await advancePage(page, findNextPageButton(page)))) break;
+    }
+    return {allRows, truncated: allRows.length < loaded.total};
+  }
+
+  for (let page = 2; page <= 51; page++) {
+    const allowGoto = page <= Math.max(loaded.pages, readSnapshot().pages);
+    const nextBtn = findNextPageButton(page, {allowGoto});
+    if (!nextBtn || page > 50) {
+      truncated ||= allowGoto || Boolean(nextBtn);
+      break;
+    }
+    if (!(await advancePage(page, nextBtn))) {
+      truncated = true;
+      break;
+    }
+  }
+  return {allRows, truncated};
 }
 
 async function runSyncR2PlansJob(job) {
@@ -1820,53 +2054,7 @@ async function runSyncR2PlansJob(job) {
     return {state: 'failed', reason: '乘风全域推广列表加载超时，请检查 Edge 登录状态。', plans: []};
   }
 
-  const allRows = [];
-  const seenIds = new Set();
-  const collectRows = rows => {
-    let added = 0;
-    for (const row of rows) {
-      if (!seenIds.has(row.remote_plan_id)) {
-        seenIds.add(row.remote_plan_id);
-        allRows.push(row);
-        added += 1;
-      }
-    }
-    return added;
-  };
-
-  collectRows(loaded.rows);
-  let truncated = loaded.pages > 50;
-  const advancePage = async () => {
-    const prevIds = new Set(readR2ManageTableSnapshot().rows.map(r => r.remote_plan_id));
-    const nextBtn = findNextPageButton();
-    if (!nextBtn) return false;
-    triggerClick(nextBtn);
-    const nextSnap = await waitFor(() => {
-      const snap = readR2ManageTableSnapshot();
-      if (snap.rows.length && snap.rows.some(r => !prevIds.has(r.remote_plan_id))) return snap;
-      return null;
-    }, 8000, 250);
-    if (!nextSnap) return false;
-    return collectRows(nextSnap.rows) > 0;
-  };
-
-  if (loaded.pages > 1) {
-    const maxPages = Math.min(50, loaded.pages);
-    for (let page = 2; page <= maxPages; page++) {
-      if (!(await advancePage())) {
-        truncated = true;
-        break;
-      }
-    }
-  } else if (loaded.total > allRows.length) {
-    for (let page = 2; page <= 50 && allRows.length < loaded.total; page++) {
-      if (!(await advancePage())) {
-        truncated = true;
-        break;
-      }
-    }
-    if (allRows.length < loaded.total) truncated = true;
-  }
+  const {allRows, truncated} = await scanAllManagePages(readR2ManageTableSnapshot, loaded);
 
   if (truncated || (loaded.total > 0 && allRows.length < loaded.total)) {
     return {
@@ -1957,53 +2145,7 @@ async function runSyncPlansJob(job) {
     return {state: 'failed', reason: '乘风标准推广列表加载超时，请检查 Edge 登录状态。', plans: []};
   }
 
-  const allRows = [];
-  const seenIds = new Set();
-  const collectRows = rows => {
-    let added = 0;
-    for (const row of rows) {
-      if (!seenIds.has(row.remote_plan_id)) {
-        seenIds.add(row.remote_plan_id);
-        allRows.push(row);
-        added += 1;
-      }
-    }
-    return added;
-  };
-
-  collectRows(loaded.rows);
-  let truncated = loaded.pages > 50;
-  const advancePage = async () => {
-    const prevIds = new Set(readManageTableSnapshot().rows.map(r => r.remote_plan_id));
-    const nextBtn = findNextPageButton();
-    if (!nextBtn) return false;
-    triggerClick(nextBtn);
-    const nextSnap = await waitFor(() => {
-      const snap = readManageTableSnapshot();
-      if (snap.rows.length && snap.rows.some(r => !prevIds.has(r.remote_plan_id))) return snap;
-      return null;
-    }, 8000, 250);
-    if (!nextSnap) return false;
-    return collectRows(nextSnap.rows) > 0;
-  };
-
-  if (loaded.pages > 1) {
-    const maxPages = Math.min(50, loaded.pages);
-    for (let page = 2; page <= maxPages; page++) {
-      if (!(await advancePage())) {
-        truncated = true;
-        break;
-      }
-    }
-  } else if (loaded.total > allRows.length) {
-    for (let page = 2; page <= 50 && allRows.length < loaded.total; page++) {
-      if (!(await advancePage())) {
-        truncated = true;
-        break;
-      }
-    }
-    if (allRows.length < loaded.total) truncated = true;
-  }
+  const {allRows, truncated} = await scanAllManagePages(readManageTableSnapshot, loaded);
 
   if (truncated || (loaded.total > 0 && allRows.length < loaded.total)) {
     return {
@@ -2086,6 +2228,118 @@ function collectExistingNoteIdsFromDom(contentForm) {
   return found;
 }
 
+const R2_UPLOADED_COUNT = /已上传\s*(\d+)\s*篇笔记/;
+const R2_RECOMMENDED_SECTION = /^(?:系统(?:智能)?推荐|智能推荐|智能优选)笔记/;
+const R2_NOTE_LABEL = /笔记\s*ID\s*[:：]\s*[0-9a-f]{24}/;
+
+function readR2EditorNotes() {
+  const form = findFormByHeading('投放设置');
+  if (!form) return null;
+  const collect = (node, noteIds) => {
+    const content = textOf(node);
+    if (!visible(node) || R2_RECOMMENDED_SECTION.test(content)) return;
+    const children = [...node.children];
+    if (children.some(child => R2_NOTE_LABEL.test(textOf(child)))) {
+      for (const child of children) collect(child, noteIds);
+    } else {
+      for (const id of collectExistingNoteIdsFromDom(node)) noteIds.add(id);
+    }
+  };
+  const sections = [...form.querySelectorAll('section, fieldset, div')].filter(node => {
+    const content = textOf(node);
+    return visible(node) && !R2_RECOMMENDED_SECTION.test(content)
+      && (/手动上传笔记/.test(content) || R2_UPLOADED_COUNT.test(content))
+      && R2_NOTE_LABEL.test(content);
+  });
+  const scope = sections.find(node => !sections.some(child => child !== node && node.contains(child))) || form;
+  const noteIds = new Set();
+  collect(scope, noteIds);
+  const count = (textOf(scope).match(R2_UPLOADED_COUNT) || textOf(form).match(R2_UPLOADED_COUNT))?.[1];
+  return {form, scope, noteIds, count: count === undefined ? null : Number(count)};
+}
+
+async function scanR2EditorPages(editor) {
+  // Only navigate a numbered paginator inside the identified manual note section.
+  if (editor.scope === editor.form) return null;
+  const readPages = ({scope}) => {
+    const pager = [...scope.querySelectorAll('.d-pagination')].find(visible);
+    return new Map([...pager?.querySelectorAll('.d-pagination-page') || []].filter(visible)
+      .map(node => [Number(textOf(node.querySelector('.d-pagination-page-content') || node)), node])
+      .filter(([page]) => Number.isInteger(page) && page > 0));
+  };
+  const pages = readPages(editor);
+  const start = [...pages].find(([, node]) => isOptionSelected(node))?.[0];
+  if (!start || pages.size < 2) return null;
+  const selectPage = async (page, before) => {
+    const target = readPages(before).get(page);
+    if (!target) return null;
+    if (isOptionSelected(target)) return before;
+    if (isDisabled(target)) return null;
+    triggerClick(target);
+    return waitFor(() => {
+      const next = readR2EditorNotes();
+      const active = next && readPages(next).get(page);
+      return active && isOptionSelected(active)
+        && [...next.noteIds].some(id => !before.noteIds.has(id)) ? next : null;
+    }, 3000, 150);
+  };
+  const ids = new Set(editor.noteIds);
+  for (const page of pages.keys()) {
+    if (page === start) continue;
+    const next = await selectPage(page, editor);
+    if (!next) {
+      const current = readR2EditorNotes();
+      if (current) await selectPage(start, current);
+      return null;
+    }
+    editor = next;
+    for (const id of editor.noteIds) ids.add(id);
+  }
+  const restored = await selectPage(start, editor);
+  return restored && {...restored, noteIds: ids};
+}
+
+async function verifyR2EditorNotes(matches) {
+  const ready = editor => editor && (editor.count === null || editor.count === editor.noteIds.size)
+    && matches(editor.noteIds);
+  const initial = await waitFor(() => {
+    const editor = readR2EditorNotes();
+    return ready(editor) || editor?.count > editor?.noteIds.size ? editor : null;
+  }, 5000, 200);
+  if (ready(initial)) return initial;
+  if (initial) {
+    const expand = ['展开全部笔记', '展开全部', '查看更多笔记']
+      .map(label => findButton(initial.scope, label)).find(button => button && !isDisabled(button));
+    if (expand) {
+      triggerClick(expand);
+      await pause(STEP_DELAY);
+    }
+    const editor = readR2EditorNotes();
+    if (ready(editor)) return editor;
+    if (editor) {
+      const paged = await scanR2EditorPages(editor);
+      if (ready(paged)) return paged;
+      const scroller = [editor.scope, ...editor.scope.querySelectorAll('div, section')].find(node =>
+        visible(node) && node.scrollHeight > node.clientHeight + 2
+        && !R2_RECOMMENDED_SECTION.test(textOf(node)) && R2_NOTE_LABEL.test(textOf(node)));
+      if (scroller) {
+        const ids = new Set();
+        await collectVisiblePageWithScroll(
+          () => ({rows: readR2EditorNotes()?.noteIds || []}),
+          rows => { for (const id of rows) ids.add(id); return 0; },
+          scroller,
+        );
+        const scanned = {...editor, noteIds: ids};
+        if (ready(scanned)) return scanned;
+      }
+    }
+  }
+  return waitFor(() => {
+    const editor = readR2EditorNotes();
+    return ready(editor) ? editor : null;
+  }, 5000, 200);
+}
+
 async function runR2AppendNotesJob(job, evidence) {
   const remotePlanId = String(job.remote_plan_id || '').trim();
   const expectedPath = `/cf/ad/r2/create/${remotePlanId}`;
@@ -2119,7 +2373,7 @@ async function runR2AppendNotesJob(job, evidence) {
   if (!formsReady) {
     return {state: 'failed', reason: '全域计划编辑页的商品信息未加载完成，请检查 Edge 登录状态。', evidence};
   }
-  const {deliveryForm, productIds} = formsReady;
+  const {productIds} = formsReady;
   if (!productIds.some(pid => pid.toLowerCase() === targetPid)) {
     return {
       state: 'failed',
@@ -2134,29 +2388,21 @@ async function runR2AppendNotesJob(job, evidence) {
   } catch {
     detail = null;
   }
-  if (detail?.productId && detail.productId !== targetPid) {
+  const isTargetDetail = value => value?.campaignId === remotePlanId && value.productId === targetPid;
+  if (!isTargetDetail(detail) || !detail.hasNoteInventory) {
     return {
       state: 'failed',
-      reason: `线上全域计划商品 ID 校验不一致（线上 ${detail.productId}，期望 ${targetPid}），已中止以防误改。`,
+      reason: '无法核实目标全域计划及其原有手动笔记，已停止追加，未提交。',
       evidence,
     };
   }
 
-  const existingNoteSet = collectExistingNoteIdsFromDom(deliveryForm);
-  if (detail?.noteIds) {
-    for (const nid of detail.noteIds) existingNoteSet.add(nid);
-  }
-  const skippedExisting = [];
-  const pendingNotes = [];
-  for (const nid of requestedNotes) {
-    if (existingNoteSet.has(nid)) {
-      if (!skippedExisting.includes(nid)) skippedExisting.push(nid);
-    } else {
-      pendingNotes.push(nid);
-    }
-  }
+  const existingNoteSet = new Set(detail.noteIds);
+  const skippedExisting = requestedNotes.filter(nid => existingNoteSet.has(nid));
+  const pendingNotes = requestedNotes.filter(nid => !existingNoteSet.has(nid));
 
   evidence.products = [targetPid];
+  evidence.existing_note_ids = [...existingNoteSet];
   evidence.skipped_existing = skippedExisting;
 
   if (!pendingNotes.length) {
@@ -2167,6 +2413,13 @@ async function runR2AppendNotesJob(job, evidence) {
     };
   }
 
+  const loadedEditor = await verifyR2EditorNotes(ids =>
+    ids.size === existingNoteSet.size && [...existingNoteSet].every(nid => ids.has(nid)));
+  if (!loadedEditor) {
+    return {state: 'failed', reason: '编辑页手动笔记与线上原名单不一致，已停止追加，未提交。', evidence};
+  }
+  const {form: deliveryForm} = loadedEditor;
+
   // Append notes only: never touch ROI, 日预算, 新客快投, or 智能优惠券.
   if (!findButton(deliveryForm, '添加笔记')) {
     await setCheckboxByLabel(deliveryForm, '手动上传笔记', true);
@@ -2175,23 +2428,33 @@ async function runR2AppendNotesJob(job, evidence) {
   if (!addNoteBtn) {
     throw Error('开启「手动上传笔记」后找不到「添加笔记」按钮。');
   }
-  evidence.notes = await addNotesForProducts(
+  const [searchReport] = await addNotesForProducts(
     deliveryForm,
     [{product_id: targetPid, note_ids: pendingNotes}],
     false,
     {touchSmartNotes: false, selectProductInDrawer: false, containerHeading: '投放设置'},
   );
-  await pause(300);
+  const minimumNewCount = Math.max(1, pendingNotes.length - searchReport.missing_count);
+  const edited = await verifyR2EditorNotes(ids => [...existingNoteSet].every(nid => ids.has(nid))
+    && pendingNotes.filter(nid => ids.has(nid)).length >= minimumNewCount);
+  if (!edited || [...edited.noteIds].some(nid => !existingNoteSet.has(nid) && !pendingNotes.includes(nid))) {
+    return {state: 'failed', reason: '追加后无法核实原有笔记完整保留及新笔记名单，已停止，未提交。', evidence};
+  }
+
+  const matched = pendingNotes.filter(nid => edited.noteIds.has(nid));
+  const missing = pendingNotes.filter(nid => !edited.noteIds.has(nid));
+  evidence.notes = [{
+    product_id: targetPid, requested: pendingNotes.length, matched, missing,
+    matched_count: matched.length, missing_count: missing.length,
+  }];
+  evidence.expected_note_ids = [...existingNoteSet, ...matched];
 
   const errors = collectValidationErrors();
   if (errors.length) {
     return {state: 'failed', reason: '表单校验未通过：' + errors.join('；'), evidence};
   }
 
-  const missingCount = evidence.notes.reduce(
-    (sum, entry) => sum + (typeof entry.missing_count === 'number' ? entry.missing_count : (entry.missing?.length || 0)),
-    0,
-  );
+  const missingCount = missing.length;
   const notesSuffixParts = [];
   if (skippedExisting.length) {
     notesSuffixParts.push(`已跳过计划内重复笔记 ${skippedExisting.length} 篇`);
@@ -2215,10 +2478,26 @@ async function runR2AppendNotesJob(job, evidence) {
     successReason: '已为全域计划追加新笔记并保存。',
     redirectReason: '已为全域计划追加新笔记并跳转结果页。',
   });
-  const reason = submitted.state === 'published'
-    ? (submitted.reason || '已为全域计划追加新笔记并保存。') + detailSuffix
-    : submitted.reason;
-  return {...submitted, reason, evidence};
+  if (submitted.state === 'published') {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const saved = await fetchR2CampaignDetail(remotePlanId).catch(() => null);
+      if (isTargetDetail(saved) && saved.hasNoteInventory) {
+        evidence.saved_note_ids = saved.noteIds;
+        const savedIds = new Set(saved.noteIds);
+        if (savedIds.size === evidence.expected_note_ids.length
+            && evidence.expected_note_ids.every(nid => savedIds.has(nid))) {
+          return {...submitted, reason: submitted.reason + detailSuffix, evidence};
+        }
+      }
+      if (attempt < 3) await pause(FAST_TEST ? 15 : 750);
+    }
+    return {
+      state: 'uncertain',
+      reason: '乘风已响应保存，但回读未能确认原有笔记及本次新增笔记完整保留，请核对线上计划。',
+      evidence,
+    };
+  }
+  return {...submitted, evidence};
 }
 
 async function runAppendNotesJob(job) {

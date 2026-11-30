@@ -124,7 +124,7 @@ class ImageCreativeControls(QWidget):
         for key in ('camera', 'background'):
             self.choices[key].setToolTip('所有笔记共用，修改后自动保存')
             self.choices[key].currentIndexChanged.connect(self.save_levels)
-        self.choices['person'].setToolTip('按当前笔记保存')
+        self.choices['person'].setToolTip('自动记住上次选择，上传的模特图按笔记保存')
         self.choices['person'].currentIndexChanged.connect(self.save_person)
         self.refresh_model()
 
@@ -433,6 +433,7 @@ class UnifiedPanel(QWidget):
         from .image_context_menu import ImageContextMenu,production_context
         self.image_menu=ImageContextMenu(self.gallery,lambda:production_context(self.ui,self.gallery,self.slots),self.gallery.can_reorder,
             self.media_action,lambda value:self.flow.message.setText(value))
+        self.image_guidance_button = action('添加生图前指导…', self.edit_image_guidance, box)
         self.image_feedback_toggle=action('修改 / 重做图片…',lambda:None,box);self.image_feedback_toggle.setCheckable(True)
         self.image_feedback_panel=QWidget();details=QVBoxLayout(self.image_feedback_panel);details.setContentsMargins(0,0,0,0);details.setSpacing(6)
         self.versions=QComboBox();self.versions.setAccessibleName('当前图片与生成候选');details.addWidget(self.versions);self.versions.currentIndexChanged.connect(self.choose_image)
@@ -503,6 +504,47 @@ class UnifiedPanel(QWidget):
 
     def reveal_image_feedback(self):
         if self.image_feedback_toggle.isChecked():self.stage_scroll.ensureWidgetVisible(self.redo_button)
+
+    def edit_image_guidance(self):
+        slot = self.selected_slot()
+        if not slot or not self.image_guidance_button.isEnabled():
+            return
+        draft, slot_id = self.key, slot['id']
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f'第 {self.gallery.currentRow() + 1} 张图的生图前指导')
+        dialog.resize(450, 260)
+        box = QVBoxLayout(dialog)
+        label = text('给这张原图的调整意见')
+        box.addWidget(label)
+        editor = QPlainTextEdit(self.jobs.image_guidance(draft).get(slot_id, ''))
+        editor.setPlaceholderText('例如：耳饰只放在耳垂，略微露出被发丝挡住的耳饰。')
+        label.setBuddy(editor)
+        box.addWidget(editor)
+        box.addWidget(text('生成时只应用到这张图。清空后保存可移除指导。'))
+        error = text('')
+        error.hide()
+        box.addWidget(error)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText('保存指导')
+        buttons.button(QDialogButtonBox.Cancel).setText('取消')
+        box.addWidget(buttons)
+
+        def save():
+            try:
+                self.jobs.save_image_guidance(draft, slot_id, editor.toPlainText())
+            except Exception as exc:
+                error.setText('未能保存：' + str(exc))
+                error.show()
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        editor.setFocus()
+        result = dialog.exec()
+        dialog.deleteLater()
+        if result:
+            self.status()
     def paint(self):
         self.update_copy_mode()
         for field in FIELDS:paint_pair(self.ui.copy.editors[field],self.candidates[field],self.copy_mode=='compare')
@@ -610,7 +652,7 @@ class UnifiedPanel(QWidget):
                 if not same_slots:self.gallery.set_images([views[s['id']]['after'] for s in slots])
                 for i,s in enumerate(slots):
                     self.gallery.update_image(i,views[s['id']]['after'])
-                    self.gallery.item(i).setText('封面' if i==0 else str(i+1));self.gallery.item(i).setData(Qt.UserRole+1,s['id'])
+                    self.gallery.item(i).setData(Qt.UserRole+1,s['id'])
                 self.gallery.setCurrentRow(next((i for i,s in enumerate(slots) if s['id']==previous),0) if slots else -1)
             self.select_slot()
         if detail:
@@ -939,10 +981,28 @@ class UnifiedPanel(QWidget):
         self.copy_feedback_toggle.setEnabled(available and not busy and bool(self.candidate))
         self.feedback.setEnabled(available and not busy and bool(self.candidate))
         slot=self.selected_slot()
-        values=[v for v in self.jobs.images(self.batch['id']) if slot and v['slot_id']==slot['id']] if self.batch else []
+        images = self.jobs.images(self.batch['id']) if self.batch else []
+        generated_slots = {image['slot_id'] for image in images}
+        guidance = self.jobs.image_guidance(self.key) if self.key else {}
+        guidance_slots = {
+            image['id'] for image in self.slots
+            if image['id'] not in generated_slots and not image['adopted_version_id']
+            and self.image_views.get(image['id'], {}).get('before')
+        }
+        for index, image in enumerate(self.slots):
+            caption = '封面' if index == 0 else str(index + 1)
+            if image['id'] in guidance_slots and image['id'] in guidance:
+                caption += ' · 有指导'
+            item = self.gallery.item(index)
+            if item is not None:
+                item.setText(caption)
+        can_guide = bool(slot and slot['id'] in guidance_slots)
+        self.image_guidance_button.setVisible(can_guide)
+        self.image_guidance_button.setEnabled(available and not busy and can_guide)
+        self.image_guidance_button.setText('编辑生图前指导…' if slot and slot['id'] in guidance else '添加生图前指导…')
         choice=next((v for v in self.jobs.choices(self.batch['id']) if slot and v['slot_id']==slot['id']),{}) if self.batch else {}
         # Missing images remain editable throughout a partially completed batch.
-        can_modify=bool(slot and (stage['copy'] or (self.batch and self.jobs.images(self.batch['id'])) or values or slot['adopted_version_id'] or choice.get('redo') or choice.get('feedback')))
+        can_modify=bool(slot and (stage['copy'] or images or slot['adopted_version_id'] or choice.get('redo') or choice.get('feedback')))
         self.image_feedback_toggle.setVisible(can_modify)
         self.image_feedback_toggle.setEnabled(available and not busy)
         if not can_modify:self.image_feedback_toggle.setChecked(False)

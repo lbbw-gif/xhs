@@ -79,7 +79,8 @@ class Production:
                     live_files.extend(path for path in files
                                       if path.parent == live.output and path.resolve() == path)
             remove_task_history(c, key, detach_idle=source_cascade)
-            c.execute('DELETE FROM app_meta WHERE key IN (?,?)', ('image_creative:'+key, 'photo_location:'+key))
+            c.execute('DELETE FROM app_meta WHERE key IN (?,?,?)',
+                      ('image_creative:'+key, 'photo_location:'+key, 'image_guidance:'+key))
             c.execute('''DELETE FROM app_meta WHERE key IN (
                 SELECT 'publication_attempt_gap:' || id FROM browser_fill_attempts WHERE draft_id=?
                 UNION SELECT 'mobile_live_review:' || id FROM reviews WHERE draft_id=?)''', (key,key))

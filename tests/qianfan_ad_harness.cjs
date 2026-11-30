@@ -45,6 +45,8 @@ class FakeElement {
     this.listeners = {};
     this.style = {};
     this.classList = new FakeClassList(this);
+    this.scrollCalls = [];
+    this.focusCalls = [];
   }
   append(...nodes) {
     for (const n of nodes) {
@@ -64,6 +66,12 @@ class FakeElement {
     const siblings = this.parentElement.children;
     const idx = siblings.indexOf(this);
     return idx >= 0 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+  }
+  contains(node) {
+    for (; node; node = node.parentElement) {
+      if (node === this) return true;
+    }
+    return false;
   }
   get innerText() {
     if (this.hidden) return '';
@@ -114,6 +122,12 @@ class FakeElement {
   click() {
     if (this.disabled) return;
     this.dispatchEvent({type: 'click', bubbles: true, target: this});
+  }
+  scrollIntoView(opts) {
+    this.scrollCalls.push(opts ?? true);
+  }
+  focus(opts) {
+    this.focusCalls.push(opts ?? true);
   }
   closest(selector) {
     let cur = this;
@@ -2362,6 +2376,7 @@ async function main() {
     {location: r2TrialLoc},
   );
   assert.equal(res17b.state, 'published');
+  assert.equal(res17b.evidence.remote_plan_id, '880001');
   assert.equal(dom17b.state.confirmModalAccepted, true);
   assert.equal(dom17b.state.confirmClicks, 2);
   assert.equal(dom17b.state.budgetMode, '不限');
@@ -2511,6 +2526,7 @@ async function main() {
   // 17d: R2 append notes on /cf/ad/r2/create/{id} preserves ROI/budget/fastNew and deduplicates
   function buildSyntheticR2EditDom({
     productId, existingNotes = [], availableNotes = [], manualInitial = false, delayDetailMs = 0,
+    replaceNotesOnConfirm = false, recommendedNotes = [], paginateNotes = false,
   }) {
     const doc = makeDoc();
     const body = doc.body;
@@ -2544,9 +2560,35 @@ async function main() {
       addNoteBtn.hidden = !manualInput.checked;
     });
     const notesHost = el('div');
+    const currentNotes = [...existingNotes];
+    const noteRows = el('div');
+    const notePager = el('div', {className: 'd-pagination'});
+    const noteCount = el('span');
+    let currentPage = 0;
+    const renderNotes = () => {
+      if (!paginateNotes) {
+        notesHost.children.length = 0;
+        notesHost.append(...currentNotes.map(nid => el('div', {text: `笔记ID：${nid}`})));
+        return;
+      }
+      noteCount.innerText = `已上传 ${currentNotes.length} 篇笔记`;
+      noteRows.children.length = 0;
+      if (currentNotes[currentPage]) noteRows.append(el('div', {text: `笔记ID：${currentNotes[currentPage]}`}));
+      notePager.children.length = 0;
+      for (let i = 0; i < currentNotes.length; i++) {
+        const button = el('button', {className: 'd-pagination-page', attrs: {'aria-selected': String(i === currentPage)}},
+          el('span', {className: 'd-pagination-page-content', text: String(i + 1)}));
+        button.addEventListener('click', () => {
+          currentPage = i;
+          renderNotes();
+        });
+        notePager.append(button);
+      }
+    };
+    if (paginateNotes) notesHost.append(noteCount, noteRows, notePager);
     const renderDetail = () => {
       if (productId) goodsForm.append(el('div', {text: `ID：${productId}`}));
-      notesHost.append(...existingNotes.map(nid => el('div', {text: `笔记ID：${nid}`})));
+      renderNotes();
     };
     if (delayDetailMs) {
       setTimeout(renderDetail, delayDetailMs);
@@ -2561,6 +2603,8 @@ async function main() {
       el('div', {}, couponWrap, el('span', {text: '智能优惠券'})),
       el('div', {}, manualWrap, el('span', {text: '手动上传笔记'}), addNoteBtn),
       notesHost,
+      el('div', {}, el('span', {text: '系统推荐笔记'}),
+        ...recommendedNotes.map(nid => el('div', {text: `笔记ID：${nid}`}))),
     );
     addNoteBtn.addEventListener('click', () => {
       const batchBtn = el('button', {text: 'ID批量添加'});
@@ -2591,7 +2635,9 @@ async function main() {
       });
       confirmDrawer.addEventListener('click', () => {
         state.addedNotes.push(...staged);
-        staged.forEach(nid => notesHost.append(el('div', {text: `笔记ID：${nid}`})));
+        if (replaceNotesOnConfirm) currentNotes.length = 0;
+        currentNotes.push(...staged);
+        renderNotes();
         drawer.remove();
       });
       body.append(drawer);
@@ -2624,7 +2670,7 @@ async function main() {
     href: 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create/880001?from=manage',
     pathname: '/cf/ad/r2/create/880001',
   };
-  const r2DetailFetch = async () => ({
+  const r2DetailFetch = async (noteIds = [n1]) => ({
     ok: true,
     json: async () => ({
       code: 0,
@@ -2633,7 +2679,7 @@ async function main() {
         detailData: {
           campaignId: 880001,
           ecomBizSpuId: p1,
-          r2MaterialSetting: [{noteSetting: [{noteId: n1, noteRecType: 0}]}],
+          r2MaterialSetting: [{noteSetting: noteIds.map(noteId => ({noteId, noteRecType: 0}))}],
         },
       },
     }),
@@ -2652,7 +2698,7 @@ async function main() {
       items: [{product_id: p1, note_ids: [n2]}],
       submit: true,
     },
-    {location: r2EditLoc, fetch: r2DetailFetch},
+    {location: r2EditLoc, fetch: () => r2DetailFetch()},
   );
   assert.equal(res17dMismatch.state, 'failed');
   assert.match(res17dMismatch.reason, /商品 ID 与目标任务不一致/);
@@ -2682,6 +2728,7 @@ async function main() {
     availableNotes: [n2],
     manualInitial: false,
     delayDetailMs: 30,
+    recommendedNotes: ['f'.repeat(24)],
   });
   const res17dOk = await runContentScript(
     dom17dOk,
@@ -2694,9 +2741,9 @@ async function main() {
       items: [{product_id: p1, note_ids: [n1, n2]}],
       submit: true,
     },
-    {location: r2EditLoc},
+    {location: r2EditLoc, fetch: () => r2DetailFetch(dom17dOk.state.submitted ? [n1, n2] : [n1])},
   );
-  assert.equal(res17dOk.state, 'published');
+  assert.equal(res17dOk.state, 'published', res17dOk.reason);
   assert.equal(dom17dOk.state.confirmModalAccepted, true);
   assert.equal(dom17dOk.state.confirmClicks, 1);
   assert.deepEqual([...res17dOk.evidence.skipped_existing], [n1]);
@@ -2706,6 +2753,333 @@ async function main() {
   assert.equal(dom17dOk.state.fastNewChanged, false);
   assert.equal(dom17dOk.state.couponTouched, false);
   assert.equal(dom17dOk.state.submitted, true);
+  assert.deepEqual([...res17dOk.evidence.saved_note_ids], [n1, n2]);
+
+  const pagedNote = 'd'.repeat(24);
+  const pagedEditor = buildSyntheticR2EditDom({
+    productId: p1, existingNotes: [n1, pagedNote], availableNotes: [n2],
+    manualInitial: true, paginateNotes: true, recommendedNotes: ['f'.repeat(24)],
+  });
+  const pagedResult = await runContentScript(pagedEditor, {
+    id: 'r2-append-paged-editor', kind: 'ad_append_notes', remote_plan_id: '880001', delivery_mode: '全域推广',
+    items: [{product_id: p1, note_ids: [n2]}], submit: true,
+  }, {location: r2EditLoc, fetch: () => r2DetailFetch(pagedEditor.state.submitted ? [n1, pagedNote, n2] : [n1, pagedNote])});
+  assert.equal(pagedResult.state, 'published', pagedResult.reason);
+  assert.deepEqual([...pagedResult.evidence.saved_note_ids], [n1, pagedNote, n2]);
+
+  for (const [label, existingNotes, replaceNotesOnConfirm, savedNotes, expectedState, reason] of [
+    ['old-notes-not-loaded', [], false, [n1, n2], 'failed', /编辑页手动笔记与线上原名单不一致/],
+    ['old-notes-replaced-in-editor', [n1], true, [n1, n2], 'failed', /无法核实原有笔记/],
+    ['old-notes-lost-after-submit', [n1], false, [n2], 'uncertain', /回读未能确认/],
+  ]) {
+    const dom = buildSyntheticR2EditDom({productId: p1, existingNotes, availableNotes: [n2], replaceNotesOnConfirm});
+    const result = await runContentScript(dom, {
+      id: `r2-append-${label}`, kind: 'ad_append_notes', remote_plan_id: '880001', delivery_mode: '全域推广',
+      items: [{product_id: p1, note_ids: [n2]}], submit: true,
+    }, {location: r2EditLoc, fetch: () => r2DetailFetch(dom.state.submitted ? savedNotes : [n1])});
+    assert.equal(result.state, expectedState, result.reason);
+    assert.match(result.reason, reason);
+    assert.equal(dom.state.submitted, expectedState === 'uncertain');
+  }
+
+  // Scenario 18: Creative section, creative tabs, and 置顶评论区 scroll & focus into view when pin_comment_component=true
+  const dom18Pin = buildSyntheticEditDom({
+    productId: p1,
+    existingNotes: [n1, n2],
+    availableNotes: [nNew1, nNew2],
+    existingPinStates: [false, true],
+  });
+  const revealLog = [];
+  const origScroll = FakeElement.prototype.scrollIntoView;
+  const origFocus = FakeElement.prototype.focus;
+  FakeElement.prototype.scrollIntoView = function (opts) {
+    revealLog.push({kind: 'scroll', tag: this.tagName, className: this.className, text: this.innerText, opts});
+    return origScroll.call(this, opts);
+  };
+  FakeElement.prototype.focus = function (opts) {
+    revealLog.push({kind: 'focus', tag: this.tagName, className: this.className, text: this.innerText, opts});
+    return origFocus.call(this, opts);
+  };
+  try {
+    const res18Pin = await runContentScript(
+      dom18Pin,
+      {
+        id: 'append-18-pin',
+        kind: 'ad_append_notes',
+        plan_id: 'local-18-pin',
+        remote_plan_id: '238764762',
+        items: [{product_id: p1, note_ids: [nNew1, nNew2]}],
+        pin_comment_component: true,
+        submit: true,
+      },
+      {location: editLocation, fetch: fakeFetch},
+    );
+    assert.equal(res18Pin.state, 'published');
+    assert.equal(res18Pin.evidence.creative_components.creatives_updated, 2);
+    const creativeSection = dom18Pin.document.querySelector('.creative-section');
+    assert.ok(creativeSection.scrollCalls.some(c => c && c.block === 'start'));
+    for (const tabName of ['创意3', '创意4']) {
+      assert.ok(revealLog.some(e => e.kind === 'scroll' && e.className.includes('d-tab') && e.text.includes(tabName) && e.opts?.inline === 'center'),
+        `expected scrollIntoView on ${tabName}`);
+      assert.ok(revealLog.some(e => e.kind === 'focus' && e.className.includes('d-tab') && e.text.includes(tabName)),
+        `expected focus on ${tabName}`);
+    }
+    assert.ok(revealLog.filter(e => e.kind === 'scroll' && e.className.includes('d-checkbox') && e.text.includes('置顶评论区')).length >= 2);
+    assert.ok(revealLog.filter(e => e.kind === 'focus' && e.className.includes('d-checkbox') && e.text.includes('置顶评论区')).length >= 2);
+
+    // When pin_comment_component=false, creative section should not scroll unnecessarily
+    revealLog.length = 0;
+    const dom18NoPin = buildSyntheticEditDom({
+      productId: p1,
+      existingNotes: [n1, n2],
+      availableNotes: [nNew1],
+      existingPinStates: [false, false],
+    });
+    const res18NoPin = await runContentScript(
+      dom18NoPin,
+      {
+        id: 'append-18-nopin',
+        kind: 'ad_append_notes',
+        plan_id: 'local-18-nopin',
+        remote_plan_id: '238764762',
+        items: [{product_id: p1, note_ids: [nNew1]}],
+        pin_comment_component: false,
+        submit: true,
+      },
+      {location: editLocation, fetch: fakeFetch},
+    );
+    assert.equal(res18NoPin.state, 'published');
+    assert.equal(dom18NoPin.document.querySelector('.creative-section').scrollCalls.length, 0);
+  } finally {
+    FakeElement.prototype.scrollIntoView = origScroll;
+    FakeElement.prototype.focus = origFocus;
+  }
+
+  // Scenario 19: Chengfeng manage sync supports Delight UI .d-pagination arrows, 合计 X 条记录, and .d-pagination-goto input
+  function buildDelightManageDom(pages, {r2 = false, totalTextMode = 'summary', gotoOnly = false, banner = ''} = {}) {
+    const doc = makeDoc();
+    const body = doc.body;
+    let currentPage = 0;
+    const headerTable = el('table', {className: 'd-new-table'},
+      el('thead', {}, el('tr', {},
+        ...(r2
+          ? [el('th', {text: '商品信息'}), el('th', {text: '操作'}), el('th', {text: '推广状态'}), el('th', {text: '创建时间'})]
+          : [el('th', {text: '计划名称'}), el('th', {text: '操作'}), el('th', {text: '计划状态'}), el('th', {text: '投放模式'}), el('th', {text: '计划创建时间'})]),
+      )),
+    );
+    const tbody = el('tbody');
+    const dataTable = el('table', {className: 'd-new-table'}, tbody);
+    const totalCount = pages.reduce((s, p) => s + p.length, 0);
+    const pager = el('div', {className: 'd-pagination'});
+
+    function renderPage() {
+      tbody.children.length = 0;
+      for (const row of pages[currentPage]) {
+        if (r2) {
+          tbody.append(el('tr', {},
+            el('td', {text: `${row.productName} 商品ID：${row.productId} ID：${row.id}`}),
+            el('td', {}, el('a', {text: '编辑', attrs: {href: `/cf/ad/r2/create/${row.id}?from=manage`}})),
+            el('td', {text: row.status}),
+            el('td', {text: row.created}),
+          ));
+        } else {
+          tbody.append(el('tr', {},
+            el('td', {text: `${row.name} ID: ${row.id}`}),
+            el('td', {}, el('a', {text: '编辑', attrs: {href: `/cf/ad/create/${row.id}?from=manage`}})),
+            el('td', {text: row.status}),
+            el('td', {text: row.mode}),
+            el('td', {text: row.created}),
+          ));
+        }
+      }
+      pager.children.length = 0;
+      if (totalTextMode === 'summary') {
+        pager.append(el('span', {text: `合计 ${totalCount} 条记录`}));
+      }
+      if (!gotoOnly) {
+        const prevBtn = el('div', {className: 'd-pagination-page' + (currentPage === 0 ? ' disabled' : '')},
+          el('span', {className: 'd-icon'}, el('svg')));
+        const pageNums = pages.map((_, idx) => el('div', {
+          className: 'd-pagination-page' + (idx === currentPage ? ' active' : ''),
+          attrs: {'aria-selected': idx === currentPage ? 'true' : 'false'},
+        }, el('span', {className: 'd-pagination-page-content', text: String(idx + 1)})));
+        const nextBtn = el('div', {className: 'd-pagination-page' + (currentPage >= pages.length - 1 ? ' disabled' : '')},
+          el('span', {className: 'd-icon'}, el('svg')));
+        nextBtn.addEventListener('click', () => {
+          if (currentPage < pages.length - 1) {
+            currentPage += 1;
+            renderPage();
+          }
+        });
+        pager.append(prevBtn, ...pageNums, nextBtn);
+      }
+      const gotoInput = el('input', {type: 'text'});
+      gotoInput.addEventListener('keydown', evt => {
+        if (evt.key === 'Enter') {
+          const target = Number(gotoInput.value) - 1;
+          if (Number.isInteger(target) && target >= 0 && target < pages.length) {
+            currentPage = target;
+            renderPage();
+          }
+        }
+      });
+      pager.append(el('div', {className: 'd-pagination-goto'}, el('div', {className: 'd-input'}, el('div', {className: 'd-input-number-main'}, gotoInput))));
+    }
+    body.append(el('aside', {text: banner}), el('h5', {text: r2 ? '全域推广列表' : '标准推广列表'}), headerTable, dataTable, pager);
+    renderPage();
+    return {document: doc};
+  }
+
+  const delightStdDom = buildDelightManageDom([
+    [{id: '238764762', name: '托管plus_p1', status: '有效', mode: '托管plus', created: '2026-11-27 12:00:00'}],
+    [{id: '238764763', name: '托管_1_20261127', status: '有效', mode: '托管', created: '2026-11-27 14:55:00'}],
+  ], {totalTextMode: 'summary', banner: '共 99 条未读'});
+  const delightStdRes = await runContentScript(
+    delightStdDom,
+    {id: 'sync-19-std', kind: 'ad_sync_plans'},
+    {location: manageLocation, fetch: fakeFetch},
+  );
+  assert.equal(delightStdRes.state, 'synced');
+  assert.equal(delightStdRes.total_scanned, 2);
+  assert.equal(delightStdRes.plans.length, 2);
+  assert.equal(delightStdRes.plans[1].delivery_mode, '托管');
+
+  const delightR2Dom = buildDelightManageDom([
+    [{id: '880001', productName: '商品1', productId: p1, status: '投放中', created: '2026-11-27 12:00:00'}],
+    [{id: '880002', productName: '商品2', productId: p2, status: '投放中', created: '2026-11-27 15:00:00'}],
+  ], {r2: true, totalTextMode: 'none'});
+  const delightR2Res = await runContentScript(
+    delightR2Dom,
+    {id: 'sync-19-r2', kind: 'ad_sync_plans', scope: 'r2'},
+    {
+      location: r2ManageLoc,
+      fetch: async (_url, opts) => {
+        const cid = String(JSON.parse(opts.body).campaignId);
+        const pid = cid === '880001' ? p1 : p2;
+        return {ok: true, json: async () => ({code: 0, data: {campaignId: Number(cid), spuId: pid, manualNoteIds: [n1]}})};
+      },
+    },
+  );
+  assert.equal(delightR2Res.state, 'synced');
+  assert.equal(delightR2Res.total_scanned, 2);
+  assert.equal(delightR2Res.plans.length, 2);
+
+  for (const r2 of [false, true]) {
+    const dom = buildDelightManageDom([[
+      {id: r2 ? '880001' : '238764762', name: '托管plus_耳钉', mode: '托管plus', productName: '商品1',
+        productId: p1, status: '有效', created: '2026-11-27 12:00:00'},
+    ]], {r2, totalTextMode: 'none', banner: '共 99 条未读'});
+    const res = await runContentScript(
+      dom, {id: `sync-no-total-${r2}`, kind: 'ad_sync_plans', scope: r2 ? 'r2' : 'standard'},
+      {location: r2 ? r2ManageLoc : manageLocation, fetch: r2 ? () => r2DetailFetch([n1]) : fakeFetch},
+    );
+    assert.equal(res.state, 'synced', res.reason);
+    assert.equal(res.total_scanned, 1);
+  }
+
+  // A single full page can still display the jump-to-page input.
+  const singleR2Page = Array.from({length: 10}, (_, index) => ({
+    id: String(880010 + index),
+    productName: `商品${index + 1}`,
+    productId: p1,
+    status: '投放中',
+    created: '2026-11-27 12:00:00',
+  }));
+  const singleR2Res = await runContentScript(
+    buildDelightManageDom([singleR2Page], {r2: true}),
+    {id: 'sync-19-r2-single-page', kind: 'ad_sync_plans', scope: 'r2'},
+    {
+      location: r2ManageLoc,
+      fetch: async (_url, opts) => {
+        const {campaignId} = JSON.parse(opts.body);
+        return {ok: true, json: async () => ({code: 0, data: {campaignId, spuId: p1, manualNoteIds: [n1]}})};
+      },
+    },
+  );
+  assert.equal(singleR2Res.state, 'synced', singleR2Res.reason);
+  assert.equal(singleR2Res.total_scanned, 10);
+  assert.equal(singleR2Res.plans.length, 10);
+
+  const gotoStdDom = buildDelightManageDom([
+    [{id: '238764762', name: '托管plus_p1', status: '有效', mode: '托管plus', created: '2026-11-27 12:00:00'}],
+    [{id: '238764763', name: '托管_1_20261127', status: '有效', mode: '托管', created: '2026-11-27 14:55:00'}],
+  ], {totalTextMode: 'summary', gotoOnly: true});
+  const gotoStdRes = await runContentScript(
+    gotoStdDom,
+    {id: 'sync-19-goto', kind: 'ad_sync_plans'},
+    {location: manageLocation, fetch: fakeFetch},
+  );
+  assert.equal(gotoStdRes.state, 'synced');
+  assert.equal(gotoStdRes.total_scanned, 2);
+  assert.equal(gotoStdRes.plans.length, 2);
+
+  // Scenario 20: Virtualized .d-table__content only mounts bottom rows after scrolling
+  const virtDoc = makeDoc();
+  let virtPage = 0;
+  const virtPages = [
+    [
+      {id: '238764762', name: '托管plus_p1', status: '有效', mode: '托管plus', created: '2026-11-27 12:00:00'},
+      {id: '238764763', name: '托管_1_20261127', status: '有效', mode: '托管', created: '2026-11-27 14:55:00'},
+    ],
+    [
+      {id: '238764764', name: '托管plus_p2', status: '有效', mode: '托管plus', created: '2026-11-27 15:00:00'},
+    ],
+  ];
+  const virtTbody = el('tbody');
+  const virtScroller = el('div', {className: 'd-table__content'}, el('table', {className: 'd-new-table'}, virtTbody));
+  virtScroller.clientHeight = 300;
+  virtScroller.scrollHeight = 900;
+  virtScroller.scrollTop = 0;
+  const virtPager = el('div', {className: 'd-pagination'});
+  function renderVirtPage() {
+    virtTbody.children.length = 0;
+    const rows = virtPages[virtPage];
+    const slice = virtPage === 0
+      ? (virtScroller.scrollTop >= 200 ? [rows[1]] : [rows[0]])
+      : rows;
+    for (const row of slice) {
+      virtTbody.append(el('tr', {},
+        el('td', {text: `${row.name} ID: ${row.id}`}),
+        el('td', {}, el('a', {text: '编辑', attrs: {href: `/cf/ad/create/${row.id}?from=manage`}})),
+        el('td', {text: row.status}),
+        el('td', {text: row.mode}),
+        el('td', {text: row.created}),
+      ));
+    }
+    virtPager.children.length = 0;
+    const prevArrow = el('div', {className: 'd-pagination-page' + (virtPage === 0 ? ' disabled' : '')}, el('span', {className: 'd-icon'}, el('svg')));
+    const n1Btn = el('div', {className: 'd-pagination-page'}, el('span', {className: 'd-pagination-page-content', text: '1'}));
+    const n2Btn = el('div', {className: 'd-pagination-page'}, el('span', {className: 'd-pagination-page-content', text: '2'}));
+    const nextArrow = el('div', {className: 'd-pagination-page' + (virtPage >= 1 ? ' disabled' : '')}, el('span', {className: 'd-icon'}, el('svg')));
+    nextArrow.addEventListener('click', () => {
+      if (virtPage === 0) {
+        virtPage = 1;
+        virtScroller.scrollTop = 0;
+        renderVirtPage();
+      }
+    });
+    virtPager.append(el('span', {text: '共 3 条，2 页'}), prevArrow, n1Btn, n2Btn, nextArrow);
+  }
+  virtScroller.addEventListener('scroll', renderVirtPage);
+  virtDoc.body.append(
+    el('h5', {text: '标准推广列表'}),
+    el('table', {className: 'd-new-table'}, el('thead', {}, el('tr', {},
+      el('th', {text: '计划名称'}), el('th', {text: '操作'}), el('th', {text: '计划状态'}),
+      el('th', {text: '投放模式'}), el('th', {text: '计划创建时间'}),
+    ))),
+    virtScroller,
+    virtPager,
+  );
+  renderVirtPage();
+  const virtRes = await runContentScript(
+    {document: virtDoc},
+    {id: 'sync-20-virt', kind: 'ad_sync_plans'},
+    {location: manageLocation, fetch: fakeFetch},
+  );
+  assert.equal(virtRes.state, 'synced');
+  assert.equal(virtRes.total_scanned, 3);
+  assert.equal(virtRes.plans.length, 3);
+  assert.equal(virtScroller.scrollTop, 0);
 }
 
 main().catch(err => {

@@ -180,6 +180,32 @@ function readPage(root, target) {
   return {entries, pagination, info, ids: [...ids], rowCount: ids.size};
 }
 
+function paginationNextControl(root) {
+  const visible = element => Boolean(element.getClientRects().length);
+  const explicit = [...root.querySelectorAll('[title="下一页"], [aria-label="下一页"]')].find(visible);
+  if (explicit) return explicit;
+  const pager = [...root.querySelectorAll('.d-pagination')].find(visible);
+  if (pager) {
+    const pages = [...pager.querySelectorAll('.d-pagination-page')].filter(visible);
+    const tail = pages.length >= 2 ? pages[pages.length - 1] : null;
+    if (tail && !tail.querySelector('.d-pagination-page-content') && tail.querySelector('svg')) {
+      return tail;
+    }
+    const gotoInput = [...pager.querySelectorAll('.d-pagination-goto input')].find(visible);
+    if (gotoInput) return gotoInput;
+  }
+  return [...root.querySelectorAll('.d-pagination-goto input')].find(visible) ||
+    [...root.querySelectorAll('input')].find(input =>
+      visible(input) && /跳至/.test(text(input.parentElement?.parentElement)));
+}
+
+function isControlDisabled(control) {
+  return !control || Boolean(control.disabled) ||
+    control.getAttribute('aria-disabled') === 'true' ||
+    ['disabled', 'is-disabled', 'd-disabled', 'd-pagination-page-disabled']
+      .some(name => control.classList.contains(name));
+}
+
 async function collect(job) {
   if (job.history) {
     for (let count = 0; count < 20 && !panel(); count++) await pause(500);
@@ -250,10 +276,8 @@ async function collect(job) {
   const ids = new Set(first.ids);
   for (let number = 2; number <= pages; number++) {
     const root = panel();
-    const next = root.querySelector('[title="下一页"], [aria-label="下一页"]') ||
-      [...root.querySelectorAll('input')].find(input =>
-        /跳至/.test(text(input.parentElement.parentElement)));
-    if (!next || next.disabled || next.getAttribute('aria-disabled') === 'true')
+    const next = paginationNextControl(root);
+    if (isControlDisabled(next))
       return {actual, entries, reason: '找不到可用的分页控件。'};
     if (next.tagName === 'INPUT') {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(next, String(number));

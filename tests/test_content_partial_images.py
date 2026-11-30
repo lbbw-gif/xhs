@@ -3,7 +3,8 @@ import json
 from contextlib import contextmanager
 
 import pytest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit, QPushButton
 from xhs_assistant.app import MainWindow
 from xhs_assistant.importers import Candidate,ImageInput
 from xhs_assistant.skill_jobs import SkillJobs
@@ -39,12 +40,99 @@ def first_image(p):
     return p.jobs.images(p.batch['id'])[0]
 
 
+def test_image_guidance_follows_original_through_reorder_restart_and_generation(tmp_path):
+    def edit(panel, value, save=True):
+        opened_editor = []
+
+        def fill():
+            dialog = APP.activeModalWidget()
+            try:
+                editor = dialog.findChild(QPlainTextEdit)
+                opened_editor.append(editor.toPlainText())
+                editor.setPlainText(value)
+                button = QDialogButtonBox.Save if save else QDialogButtonBox.Cancel
+                dialog.findChild(QDialogButtonBox).button(button).click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        assert panel.image_guidance_button.isVisible() and panel.image_guidance_button.isEnabled()
+        QTimer.singleShot(0, fill)
+        panel.image_guidance_button.click()
+        assert len(opened_editor) == 1
+        return opened_editor[0]
+
+    root = tmp_path / 'data'
+    cover_guide = '把耳饰稍微往下移\n保留发丝'
+    other_guide = '略微拉近商品特写'
+    with opened(root, tmp_path) as (_, _, ui, p, identity):
+        cover, blank, other = [slot['id'] for slot in p.slots]
+        assert p.batch is None
+        assert edit(p, cover_guide) == ''
+        p.gallery.setCurrentRow(2)
+        assert edit(p, other_guide) == ''
+        assert edit(p, '取消这次更改', save=False) == other_guide
+        p.gallery.setCurrentRow(1)
+        assert edit(p, '这条要删掉') == ''
+        assert edit(p, '') == '这条要删掉'
+        assert p.batch is None
+        ui.reorder_images(p.gallery.context, [other, cover, blank], other)
+        settle(ui.host)
+        p.refresh()
+        assert p.gallery.item(0).text() == '封面 · 有指导'
+        assert p.gallery.item(1).text() == '2 · 有指导'
+        assert p.gallery.item(2).text() == '3'
+
+    with opened(root, tmp_path, identity) as (_, _, _, p, _):
+        assert p.jobs.image_guidance(p.key) == {cover: cover_guide, other: other_guide}
+        p.prepare()
+        previous = p.batch['id']
+        p.prepare()
+        assert p.batch['id'] != previous
+        p.generate.click()
+        wait(p.runtime)
+        p.confirm_generate.click()
+        finish_images(p)
+        for row, caption in enumerate(('封面', '2', '3')):
+            p.gallery.setCurrentRow(row)
+            assert p.image_guidance_button.isHidden()
+            assert p.gallery.item(row).text() == caption
+        rounds = p.jobs.rounds(p.batch['id'])
+        payloads = [json.loads(record['request']) for record in rounds]
+        assert 'image_guidance' not in payloads[0]
+        assert [(p['slot_id'], p.get('image_guidance')) for p in payloads[1:]] == [
+            (other, other_guide), (cover, cover_guide), (blank, None),
+        ]
+        first = rounds[1]
+        prompt_path = p.jobs.directory(p.batch['id']) / 'rounds' / f"{first['ordinal']:04d}-image" / 'prompt.txt'
+        sent = prompt_path.read_text(encoding='utf-8')
+        assert other_guide in sent and '按指导做明确要求的局部调整' in sent
+        p.gallery.setCurrentRow(0)
+        p.image_feedback_toggle.click()
+        p.redo.setChecked(True)
+        p.image_feedback.setText('保留原图背景')
+        p.redo_button.click()
+        finish_images(p)
+        redo_rounds = p.jobs.rounds(p.batch['id'])
+        assert len(redo_rounds) == len(rounds) + 1
+        redo = json.loads(redo_rounds[-1]['request'])
+        assert redo['slot_id'] == other and redo['feedback'] == '保留原图背景'
+        assert 'image_guidance' not in redo
+
+
 def test_restart_generates_only_missing_images_and_preserves_first_result(tmp_path):
     root=tmp_path/'data'
     with opened(root,tmp_path) as (_,_,_,p,identity):
+        for slot in p.slots[:2]:
+            p.jobs.save_image_guidance(p.key, slot['id'], '稍微拉近主体')
         first=first_image(p);batch_id=p.batch['id'];session=p.batch['session_id']
     with opened(root,tmp_path,identity) as (_,_,_,p,_):
         assert p.workflow_state()['copy'] and p.batch['id']==batch_id
+        p.gallery.setCurrentRow(0)
+        assert p.image_guidance_button.isHidden() and p.gallery.item(0).text() == '封面'
+        assert p.image_feedback_toggle.isVisible()
+        p.gallery.setCurrentRow(1)
+        assert p.image_guidance_button.isVisible() and p.gallery.item(1).text() == '2 · 有指导'
         assert not any(b.text() in ('沟通记录','打开当前任务记录') for b in p.findChildren(QPushButton))
         requested=[];override=p.runtime.override
         def capture(args,d,payload,s):
@@ -72,12 +160,14 @@ def test_missing_image_checkboxes_survive_selection_refresh_and_restart(tmp_path
     with opened(root,tmp_path,identity) as (_,_,_,p,_):
         marked=[v['slot_id'] for v in p.jobs.choices(p.batch['id']) if v['redo']]
         assert set(marked)=={s['id'] for s in p.slots[1:]}
+        p.jobs.save_image_guidance(p.key, p.slots[2]['id'], '适当调整背景')
         p.gallery.setCurrentRow(2);p.image_feedback_toggle.click()
         p.image_feedback.setText('保持原图背景');p.redo_button.click();finish_images(p)
         rounds=[r for r in p.jobs.rounds(p.batch['id']) if r['kind']=='image']
         assert [r['slot_id'] for r in rounds]==[s['id'] for s in p.slots]
         assert next(v for v in p.jobs.images(p.batch['id']) if v['id']==first['id'])==first
-        assert json.loads(rounds[-1]['request'])['feedback']=='保持原图背景'
+        payload = json.loads(rounds[-1]['request'])
+        assert payload['image_guidance'] == '适当调整背景' and payload['feedback'] == '保持原图背景'
 
 
 def test_start_failure_remains_visible_across_all_refreshes(tmp_path,monkeypatch):

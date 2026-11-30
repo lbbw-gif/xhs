@@ -41,6 +41,8 @@ class MobilePickup:
     account_id: str
     account_name: str
     account_folder: str
+    account_binding: tuple[str, str]
+    platform_label: str
     profile: str
     title: str
     body: str
@@ -353,6 +355,8 @@ class MobileDistribution:
         return self.db.submit(lambda c: bool(self._confirmed(c, track, key, motion, verify=False))).result()
 
     def prepare_pickup(self, track, key, motion, account):
+        from .qianfan import collected_accounts
+
         def prepare(c):
             current = self._confirmed(c, track, key, motion, verify=True)
             if not current:
@@ -362,6 +366,11 @@ class MobileDistribution:
             profile = live_format(account)
             if profile not in LIVE_FORMATS:
                 raise ValueError('手机设置中的 Live 格式无效。')
+            platform_id, platform_name = self._pickup_binding(account)
+            platform_label = platform_name
+            if not platform_label and platform_id:
+                names = [name for name, ids in collected_accounts(c).items() if platform_id in ids]
+                platform_label = names[0] if len(names) == 1 else '已绑定，昵称待确认'
             snapshot, files, hashes, version, product_id, _, assigned = current
             directory = TemporaryDirectory(prefix='xhs-mobile-pickup-')
             try:
@@ -373,9 +382,12 @@ class MobileDistribution:
                     raise ValueError('领取图片校验失败，请重试。')
                 copy = snapshot['copy']
                 body = '\n\n'.join(part for part in (copy['body'], publication_topics(copy)) if part)
-                return MobilePickup(directory, uuid4().hex, (track, key, motion), version, account['id'],
-                                    account['name'], account['folder'], profile, copy['title'], body,
-                                    product_id, paths)
+                return MobilePickup(
+                    directory=directory, id=uuid4().hex, context=(track, key, motion), version=version,
+                    account_id=account['id'], account_name=account['name'], account_folder=account['folder'],
+                    account_binding=(platform_id, platform_name), platform_label=platform_label or '未绑定',
+                    profile=profile, title=copy['title'], body=body, product_id=product_id, files=paths,
+                )
             except BaseException:
                 directory.cleanup()
                 raise
@@ -390,9 +402,15 @@ class MobileDistribution:
         return self.db.submit(check).result()
 
     @staticmethod
-    def _pickup_account(c, pickup):
+    def _pickup_binding(account):
+        return account.get('platform_id') or '', account.get('platform_name') or ''
+
+    @classmethod
+    def _pickup_account(cls, c, pickup):
         return next((account for account in get_meta(c, ACCOUNTS, [])
                      if account['id'] == pickup.account_id and account['folder'] == pickup.account_folder
+                     and account['name'] == pickup.account_name
+                     and cls._pickup_binding(account) == pickup.account_binding
                      and live_format(account) == pickup.profile), None)
 
     def confirm_pickup(self, pickup):

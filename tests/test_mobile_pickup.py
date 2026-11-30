@@ -84,7 +84,8 @@ def test_http_pickup_copies_both_fields(offline_test_boundary):
     from playwright.sync_api import sync_playwright
     from offline_browser import OfflineBrowser, launch_offline
 
-    pickup = SimpleNamespace(title='合成标题', body='正文\n#话题', product_id='001234', files=[])
+    pickup = SimpleNamespace(title='合成标题', body='正文\n#话题', product_id='001234', files=[],
+                             account_name='测试手机', platform_label='未绑定')
     url = 'http://pickup.test/note/synthetic/'
     with socket.socket() as proxy, sync_playwright() as playwright:
         proxy.bind(('127.0.0.1', 0))
@@ -97,6 +98,9 @@ def test_http_pickup_copies_both_fields(offline_test_boundary):
                                                            body=receive_page(pickup, 'test')))
             page = context.new_page()
             page.goto(url)
+            assert page.get_by_role('region', name='领取对象').inner_text().split() == [
+                '目标手机', '测试手机', '小红书账号', '未绑定', '今日分发', '0', '篇',
+            ]
             assert page.evaluate('!isSecureContext && navigator.clipboard === undefined')
             page.evaluate("document.body.append(document.createElement('textarea'))")
             paste_target = page.locator('body > textarea')
@@ -235,6 +239,13 @@ def test_changed_copy_and_expiry_revoke_link(confirmed):
 
 def test_mobile_page_copies_combined_text_and_product_separately(confirmed, offline_test_boundary, tmp_path):
     distribution, context, account, _ = confirmed
+    nickname = '测试<账号>&'
+    distribution.db.submit(lambda c: c.execute(
+        'INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+        ('a' * 24, '123', nickname, '其他笔记', '2026-11-18T12:00:00'),
+    )).result()
+    distribution.bind_qianfan(account['id'], nickname=nickname)
+    account, = distribution.accounts()
     pickup = distribution.prepare_pickup(*context, account)
     try:
         with offline_test_boundary.owned_cdp(tmp_path) as browser:
@@ -249,11 +260,68 @@ def test_mobile_page_copies_combined_text_and_product_separately(confirmed, offl
             page.route(url, lambda route: route.fulfill(content_type='text/html; charset=utf-8',
                                                         body=receive_page(pickup, 'test')))
             page.goto(url)
+            recipient = page.get_by_role('region', name='领取对象')
+            assert recipient.inner_text().split() == [
+                '目标手机', account['name'], '小红书账号', nickname, '今日分发', '0', '篇',
+            ]
+            assert recipient.bounding_box()['y'] < page.locator('#downloadAll').bounding_box()['y']
             page.get_by_role('button', name='复制文案').click()
             assert page.evaluate('window.copiedText') == f'{pickup.title}\n\n{pickup.body}'
             page.get_by_role('button', name='复制商品 ID').click()
             assert page.evaluate('window.copiedText') == pickup.product_id
     finally:
+        pickup.close()
+
+
+def test_pickup_with_legacy_account_id_revokes_when_rebound(confirmed):
+    distribution, context, account, _ = confirmed
+    distribution.db.submit(lambda c: c.executemany(
+        'INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+        [
+            ('a' * 24, '123', '旧版绑定账号', '其他笔记', '2026-11-18T12:00:00'),
+            ('b' * 24, '456', '新绑定账号', '其他笔记', '2026-11-18T13:00:00'),
+        ],
+    )).result()
+    distribution.bind_qianfan(account['id'], platform_id='123')
+    account, = distribution.accounts()
+    pickup = distribution.prepare_pickup(*context, account)
+    origin = PickupServer(pickup, lambda: distribution.pickup_current(pickup))
+    try:
+        status, _, data = request(origin, origin.prefix)
+        assert status == 200 and '旧版绑定账号' in data.decode('utf-8')
+        distribution.bind_qianfan(account['id'], nickname='新绑定账号')
+        assert request(origin, origin.prefix + 'download/1')[0] == 410
+        with pytest.raises(ValueError, match='手机设置已变化'):
+            distribution.confirm_pickup(pickup)
+    finally:
+        origin.close()
+        pickup.close()
+
+
+def test_pickup_page_reads_selected_phones_current_beijing_day_count(confirmed, monkeypatch):
+    distribution, context, account, _ = confirmed
+    other = distribution.save_account('另一部手机')
+    timestamp = '2026-11-28T15:59:00+00:00'
+    monkeypatch.setattr('xhs_assistant.mobile_distribution.now', lambda: timestamp)
+    pickup = distribution.prepare_pickup(*context, account)
+    origin = PickupServer(
+        pickup, lambda: distribution.pickup_current(pickup),
+        dispatch_counts=distribution.today_account_dispatch_counts,
+    )
+    try:
+        assert distribution.distribute(*context, [other])[0]['state'] == 'written'
+        status, _, data = request(origin, origin.prefix)
+        assert status == 200 and '<dt>今日分发</dt><dd>0 篇</dd>' in data.decode('utf-8')
+
+        assert distribution.distribute(*context, [account])[0]['state'] == 'written'
+        status, _, data = request(origin, origin.prefix)
+        assert status == 200 and '<dt>今日分发</dt><dd>1 篇</dd>' in data.decode('utf-8')
+
+        timestamp = '2026-11-28T16:00:00+00:00'
+        status, _, data = request(origin, origin.prefix)
+        assert status == 200 and '<dt>今日分发</dt><dd>0 篇</dd>' in data.decode('utf-8')
+    finally:
+        origin.close()
         pickup.close()
 
 
@@ -534,3 +602,210 @@ def test_managed_natapp_uses_local_config_and_stops_only_its_process(confirmed, 
         window.cleanup()
     process.kill.assert_called_once()
     assert not Path(pickup.directory.name).exists()
+
+
+def test_managed_mefrp_uses_single_toml_parses_ready_log_and_stops_process(confirmed, monkeypatch, tmp_path):
+    distribution, context, account, _ = confirmed
+    pickup = distribution.prepare_pickup(*context, account)
+    window = MobilePickupDialog(None, distribution, pickup)
+    client = tmp_path / 'mefrpc.exe'
+    client.touch()
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    config = tmp_path / 'mefrpc_config_211218.toml'
+    config.write_text(
+        "\n".join([
+            "serverAddr = '203.0.113.10'",
+            "serverPort = 2333",
+            "user = 'test-placeholder'",
+            "[[proxies]]",
+            "name = 'xhs'",
+            "type = 'tcp'",
+            "localIP = '127.0.0.1'",
+            f"localPort = {port}",
+            "remotePort = 53783",
+        ]),
+        encoding='utf-8',
+    )
+    window.client.setText(str(client))
+    window.address.setText('http://old.example.com:50001')
+    window.port.setValue(port)
+
+    from xhs_assistant import mobile_pickup_ui
+    ready_line = (
+        '2026-11-29 10:18:04.871 [I] [run123] 启动 [tcp] 隧道 [xhs] 成功, '
+        '您可以使用 [203.0.113.10:53783] 访问您的服务\n'
+    ).encode('utf-8')
+    split = len(ready_line) // 2
+    process = Mock()
+    process.state.return_value = mobile_pickup_ui.QProcess.Running
+    process.readAllStandardOutput.side_effect = [ready_line[:split], ready_line[split:]]
+    process_factory = Mock(return_value=process)
+    process_factory.NotRunning = mobile_pickup_ui.QProcess.NotRunning
+    process_factory.MergedChannels = mobile_pickup_ui.QProcess.MergedChannels
+    monkeypatch.setattr(mobile_pickup_ui, 'QProcess', process_factory)
+    check = Mock()
+    monkeypatch.setattr(window, 'check_tunnel', check)
+    try:
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES')
+        window.start()
+        process.start.assert_called_once_with(str(client), ['-c', str(config), '-n', '--disable-log-color'])
+        assert window.fallback_address == 'http://203.0.113.10:53783'
+        window.read_tunnel_address(process)
+        assert not window.tunnel_ready
+        window.read_tunnel_address(process)
+        assert window.tunnel_ready
+        window.tick()
+        check.assert_called_once_with('http://203.0.113.10:53783', port)
+        window.show()
+        assert window.close()
+        assert window.result() == QDialog.Rejected
+    finally:
+        window.cleanup()
+    process.kill.assert_called_once()
+    assert not Path(pickup.directory.name).exists()
+
+
+@pytest.mark.parametrize('client_name', ['mefrpc.exe', 'frpc.exe'])
+@pytest.mark.parametrize('user', ['', 'pickup-user'])
+def test_managed_mefrp_allows_qr_when_local_proxy_blocks_high_port_probe(
+        confirmed, monkeypatch, tmp_path, client_name, user):
+    distribution, context, account, _ = confirmed
+    pickup = distribution.prepare_pickup(*context, account)
+    window = MobilePickupDialog(None, distribution, pickup)
+    client = tmp_path / client_name
+    client.touch()
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    (tmp_path / 'mefrpc_config_211218.toml').write_text(
+        "\n".join([
+            "serverAddr = '203.0.113.10'",
+            "serverPort = 2333",
+            f"user = '{user}'",
+            "[[proxies]]",
+            "name = 'other-proxy'",
+            "localPort = 1",
+            "remotePort = 50000",
+            "[[proxies]]",
+            "name = 'xhs'",
+            "type = 'tcp'",
+            "localIP = '127.0.0.1'",
+            f"localPort = {port}",
+            "remotePort = 53783",
+        ]),
+        encoding='utf-8',
+    )
+    window.client.setText(str(client))
+    window.port.setValue(port)
+
+    from xhs_assistant import mobile_pickup_ui
+    process = Mock()
+    process.state.return_value = mobile_pickup_ui.QProcess.Running
+
+    def ready_log(name):
+        if client_name == 'frpc.exe':
+            return f'\x1b[32m[I] [run123] [{name}] start proxy success\x1b[0m\n'.encode()
+        return (
+            f'[I] [run123] 启动 [tcp] 隧道 [{name}] 成功, '
+            '您可以使用 [203.0.113.10:53783] 访问您的服务\n'
+        ).encode()
+
+    process.readAllStandardOutput.side_effect = [
+        ready_log('other-user.xhs'),
+        ready_log(f'{user}.xhs' if user else 'xhs'),
+    ]
+    process_factory = Mock(return_value=process)
+    process_factory.NotRunning = mobile_pickup_ui.QProcess.NotRunning
+    process_factory.MergedChannels = mobile_pickup_ui.QProcess.MergedChannels
+    monkeypatch.setattr(mobile_pickup_ui, 'QProcess', process_factory)
+
+    def make_reply(err, status, body):
+        reply = Mock()
+        reply.error.return_value = err
+        reply.attribute.return_value = status
+        reply.readAll.return_value = body
+        reply.finished.connect.side_effect = lambda finish: QTimer.singleShot(0, finish)
+        return reply
+
+    responses = [
+        make_reply(QNetworkReply.RemoteHostClosedError, None, b''),
+        make_reply(QNetworkReply.NoError, 200, b'wrong-origin'),
+        make_reply(QNetworkReply.RemoteHostClosedError, None, b''),
+        make_reply(QNetworkReply.RemoteHostClosedError, None, b''),
+    ]
+    monkeypatch.setattr(window.network, 'get', lambda _query: responses.pop(0))
+    try:
+        monkeypatch.delenv('XHS_OFFLINE_SERVICES')
+        window.start()
+        window.read_tunnel_address(process)
+        assert not window.tunnel_ready
+        window.read_tunnel_address(process)
+        assert window.tunnel_ready
+        old_reply = make_reply(QNetworkReply.RemoteHostClosedError, None, b'')
+        window.probe = old_reply
+        window.probe_transport_failures = 1
+        window.checked_tunnel(old_reply, 'http://old.example.com:50001', port)
+        assert not window.url and window.probe_transport_failures == 1
+        window.probe_transport_failures = 0
+        if client_name == 'frpc.exe':
+            window.tunnel_started -= 2
+        window.tick()
+        QTest.qWait(30)
+        assert not window.url and window.probe_transport_failures == 1
+        window.tick()
+        QTest.qWait(30)
+        assert not window.url and window.probe_transport_failures == 0
+        # Two consecutive transport-level errors after ME Frp ready log -> activates unverified QR.
+        window.tick()
+        QTest.qWait(30)
+        assert not window.url and window.probe_transport_failures == 1
+        window.tick()
+        QTest.qWait(30)
+        assert window.url.startswith('http://203.0.113.10:53783/note/')
+        assert not window.qr.pixmap().isNull()
+        assert window.probe_unverified
+        assert '高位端口自检' in window.status.text()
+        saved = distribution.db.get(NATAPP_SETTINGS)
+        assert 'http://203.0.113.10:53783' in saved and client_name in saved
+    finally:
+        window.cleanup()
+
+
+def test_managed_mefrp_rejects_port_mismatch_and_ambiguous_configs(confirmed, monkeypatch, tmp_path):
+    distribution, context, account, _ = confirmed
+    pickup = distribution.prepare_pickup(*context, account)
+    window = MobilePickupDialog(None, distribution, pickup)
+    client = tmp_path / 'mefrpc.exe'
+    client.touch()
+    window.client.setText(str(client))
+    window.port.setValue(18765)
+
+    from xhs_assistant import mobile_pickup_ui
+    process_factory = Mock(side_effect=AssertionError('不应启动未通过校验的进程'))
+    monkeypatch.setattr(mobile_pickup_ui, 'QProcess', process_factory)
+    monkeypatch.delenv('XHS_OFFLINE_SERVICES')
+    try:
+        cfg_a = tmp_path / 'a.toml'
+        cfg_a.write_text("serverAddr='203.0.113.10'\n[[proxies]]\nlocalIP='127.0.0.1'\nlocalPort=18766\nremotePort=53783\n",
+                         encoding='utf-8')
+        window.start()
+        assert '18766' in window.status.text() and '18765' in window.status.text()
+
+        cfg_a.write_text("serverAddr='203.0.113.10'\n[[proxies]]\nlocalIP='192.168.1.2'\nlocalPort=18765\nremotePort=53783\n",
+                         encoding='utf-8')
+        window.start()
+        assert '127.0.0.1' in window.status.text()
+
+        cfg_a.write_text("serverAddr='203.0.113.10'\n[[proxies]]\nlocalPort=18765\nremotePort=70000\n",
+                         encoding='utf-8')
+        window.start()
+        assert '远程端口须在 1 到 65535 之间' in window.status.text()
+
+        cfg_b = tmp_path / 'b.toml'
+        cfg_b.write_text("serverAddr='203.0.113.10'\n", encoding='utf-8')
+        window.start()
+        assert '多个 .toml 配置文件' in window.status.text()
+    finally:
+        window.cleanup()

@@ -150,7 +150,10 @@ def check_pickup(distribution, context, account, source):
     pickup = distribution.prepare_pickup(*context, account)
     origin = None
     try:
-        origin = PickupServer(pickup, lambda: distribution.pickup_current(pickup))
+        origin = PickupServer(
+            pickup, lambda: distribution.pickup_current(pickup),
+            dispatch_counts=distribution.today_account_dispatch_counts,
+        )
         url = f'http://127.0.0.1:{origin.port}{origin.prefix}'
         qr = pickup_qr(url)
         opener = build_opener(ProxyHandler({}))
