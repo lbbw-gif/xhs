@@ -340,11 +340,19 @@ class LibraryWidget(QWidget):
 
     def update_processing_footer(self):
         if not hasattr(self,'processing_footer'):return
+        if getattr(getattr(self, 'navigation', None), 'current', None) == '任务编排':
+            self.processing_footer.hide()
+            return
         flow=getattr(self.production,'content_flow',None)
         codex=getattr(flow,'panel',None)
-        if codex and (codex.bulk.running or codex.bulk.enabled):
-            self.processing_footer.show();self.processing_footer_text.setText('批量二创进行中 · 可在图文制作查看进度')
-            self.processing_footer_stop.setText('暂停批量队列');self.processing_footer_stop.setEnabled(codex.bulk.enabled)
+        if codex and (codex.bulk.running or codex.bulk.enabled or flow.local_queue.running
+                      or flow.local_queue.pending and not flow.local_queue.paused
+                      and any(item['state'] == 'queued' for item in flow.local_queue.items)):
+            from .pipeline_status_bar import queue_counts
+            self.processing_footer.show()
+            self.processing_footer_text.setText('后台运行中：' + queue_counts(codex.bulk, flow.local_queue))
+            self.processing_footer_stop.setText('返回任务编排')
+            self.processing_footer_stop.setEnabled(True)
             return
         if codex and (codex.runtime.running or codex.queue):
             self.processing_footer.show();self.processing_footer_text.setText(codex.status_label.text())
@@ -358,7 +366,7 @@ class LibraryWidget(QWidget):
 
     def stop_processing(self):
         codex=self.production.content_flow.panel
-        if codex.bulk.running or codex.bulk.enabled:codex.bulk.pause()
+        if self.processing_footer_stop.text() == '返回任务编排':self.navigate('任务编排')
         elif codex.runtime.running or codex.queue:codex.stop()
         else:self.production.processing.stop_queue()
 
@@ -462,7 +470,7 @@ class LibraryWidget(QWidget):
             self.render_tracks(data['tracks'])
             self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
-    def refresh(self,*args):
+    def refresh(self,*args,pipeline_note=None):
         if hasattr(self,'plan_workspace') and self.plan_workspace.context != self.plan_workspace.current_context():
             if not self.plan_workspace.can_leave():
                 with QSignalBlocker(self.tracks):self.tracks.setCurrentIndex(self.tracks.findData(self.plan_workspace.context[1]))
@@ -485,7 +493,7 @@ class LibraryWidget(QWidget):
         def finish(value):
             self.products,self.notes,self.product_paths=value;self.render_lists()
             self.status.clear()
-            self.production.reload()
+            self.production.reload(pipeline_note=pipeline_note)
         self.busy(load,finish)
     def render_lists(self,*args):
         # Clear/populate without selection signals starting a load for an outgoing item.
@@ -863,23 +871,45 @@ class LibraryWidget(QWidget):
         if getattr(self.runtime,'publication_simulation',False):
             self.status.setText('隔离验收期间不能切换到其他资料目录。'); return
         if self.future is not None:return
-        if not self.plan_workspace.can_leave():return
+        flow = self.production.content_flow
+        queue = flow.local_queue
         if self.production.browser.running:
             self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if hasattr(self, 'qianfan_ads') and self.qianfan_ads.running:
             self.status.setText('千帆推广计划正在搭建，请先停止并等待结束后切换资料目录。');return
-        if self.production.processing.running:
+        if self.production.processing.running or queue.running:
             self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
-        if self.production.content_flow.panel.codex_running:
+        if flow.panel.codex_running:
             self.status.setText('Codex 正在处理，请先点击停止，等待结束后切换资料目录。');return
-        if not self.production.copy.can_leave():
-            self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。');return
-        if Path(path).resolve()==self.runtime.root:return
-        if (Path(path)/'RESTORE_FAILED.txt').exists():QMessageBox.warning(self,'无法切换','该目录包含失败的恢复记录。');return
-        if not (Path(path)/'xhs.sqlite3').exists() and any(Path(path).iterdir()):
-            QMessageBox.warning(self,'无法切换','请选择已有助手数据目录或空目录。');return
+        if not queue.suspend_dispatch():
+            return
+        submitted = False
+        try:
+            if not self.plan_workspace.can_leave():
+                return
+            if not self.production.copy.can_leave() or not flow.panel.flush():
+                self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。')
+                return
+            if flow.panel.codex_running:
+                self.status.setText('Codex 正在处理，请先点击停止，等待结束后切换资料目录。')
+                return
+            target = Path(path).resolve()
+            if target == self.runtime.root:
+                return
+            if (target/'RESTORE_FAILED.txt').exists():
+                QMessageBox.warning(self, '无法切换', '该目录包含失败的恢复记录。')
+                return
+            if not (target/'xhs.sqlite3').exists() and any(target.iterdir()):
+                QMessageBox.warning(self, '无法切换', '请选择已有助手数据目录或空目录。')
+                return
+            submitted = self.open_data_directory(target, queue)
+        finally:
+            if not submitted:
+                queue.restore_dispatch()
+
+    def open_data_directory(self, target, queue):
         def work():
-            new=Runtime(Path(path), settings_path=self.runtime.settings_path)
+            new=Runtime(target, settings_path=self.runtime.settings_path)
             try:
                 new.db.health().result()
                 if new.settings_path is not None:
@@ -899,6 +929,7 @@ class LibraryWidget(QWidget):
             from .production import Production
             from .ai_settings import AISettings
             copy.service=Copywriting(self.service);copy.production=Production(self.service);copy.store=AISettings(new.root)
+            self.production.clear()
             old.close()
             self.production.skill_workspace.timer.start()
             self.refresh_all()
@@ -906,7 +937,11 @@ class LibraryWidget(QWidget):
             self.refresh_account_panel()
             if hasattr(self, 'qianfan_ads'):
                 self.qianfan_ads.reset_for_library()
-        self.busy(work,finish)
+        def failed(error):
+            queue.restore_dispatch()
+            QMessageBox.warning(self, '操作未完成', str(error))
+
+        return self.busy(work, finish, failed)
     def audit(self):
         def finish(report):
             QMessageBox.information(self,'素材检查',f"损坏或缺失：{len(report['damaged'])} 个\n未登记文件：{len(report['unregistered'])} 个\n未登记文件会保留，不自动删除。"+('\n'+'\n'.join(report['damaged'][:20]) if report['damaged'] else ''))
@@ -916,6 +951,8 @@ class LibraryWidget(QWidget):
         self.qianfan.cancel()
         if hasattr(self, 'qianfan_ads'):
             self.qianfan_ads.shutdown()
+        self.production.pipeline_refresh_timer.stop()
+        self.production.content_flow.local_queue.shutdown()
         self.production.content_flow.panel.shutdown()
         self.plan_workspace.shutdown()
         self.production.skill_workspace.shutdown()

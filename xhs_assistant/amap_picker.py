@@ -76,7 +76,7 @@ function initMap(){
     if(lastPoint)showPoint(lastPoint);
   }catch{map=null;mapUnavailable();}
 }
-if(config.anchor){selected=config.anchor;status((config.suggested?'上次使用：':'')+selected.address);confirmButton.disabled=false;}
+if(config.anchor){selected=config.anchor;status((config.suggested?'建议位置：':'')+selected.address);confirmButton.disabled=false;}
 function chooseResult(point){selectPoint(point.lng,point.lat,true);}
 form.addEventListener('submit',async event=>{
   event.preventDefault();const button=form.querySelector('button');button.disabled=true;

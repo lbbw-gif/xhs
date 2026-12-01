@@ -460,6 +460,7 @@ QWidget#contentWorkspace QPushButton { border:1px solid #dce5df; border-radius:7
 QWidget#contentWorkspace QPushButton:hover { background:#edf5f0; border-color:#9bbcac; }
 QWidget#contentWorkspace QPushButton:focus { border:2px solid #246e60; }
 QWidget#contentWorkspace QPushButton#flowPrimary { background:#246e60; color:white; border-color:#246e60; font-weight:600; }
+QWidget#contentWorkspace QPushButton#flowPrimary:hover:enabled { background:#1D5B4F; border-color:#246E60; }
 QWidget#contentWorkspace QPushButton:disabled { background:#f2f4f2; color:#7a8780; }
 QWidget#contentWorkspace QPushButton#flowPrimary:disabled { background:#f2f4f2; color:#7a8780; border-color:#dce5df; }
 QWidget#contentWorkspace QPushButton#flowTextAction { background:transparent; border-color:transparent; }

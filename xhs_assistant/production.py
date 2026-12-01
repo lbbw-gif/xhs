@@ -253,8 +253,12 @@ class Production:
                 return keys
             return self.db.submit(save).result()
 
-    def list_drafts(self, track):
+    def list_drafts(self, track, *, draft_ids=None):
         from .task_status import PROGRESS_COLUMNS, decorate
+        keys = tuple(dict.fromkeys(draft_ids)) if draft_ids is not None else None
+        if keys == ():
+            return []
+        restriction = ' AND d.id IN (' + ','.join('?' for _ in keys) + ')' if keys else ''
         records = self.library.query(f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
             {PROGRESS_COLUMNS},
             {STATE_SQL} AS review_state, {STATUS_SQL} AS publication_status,
@@ -263,11 +267,14 @@ class Production:
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1) AS image_count,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count
             FROM drafts d JOIN products p ON p.id=d.product_id JOIN plan_items pi ON pi.id=d.item_id
-            JOIN production_plans pl ON pl.id=pi.plan_id WHERE d.track_id=? ORDER BY d.rowid DESC''', (track,))
+            JOIN production_plans pl ON pl.id=pi.plan_id WHERE d.track_id=?{restriction} ORDER BY d.rowid DESC''',
+            (track, *(keys or ())))
+        if not records:
+            return []
         from .content_audits import status
         from .mobile_distribution import dispatched_drafts
         audits, sent = self.db.submit(
-            lambda c: ({r['id']: status(c, r['id']) for r in records}, dispatched_drafts(c, track))
+            lambda c: ({r['id']: status(c, r['id']) for r in records}, dispatched_drafts(c, track, draft_ids=keys))
         ).result()
         for record in records:
             value=audits[record['id']]
@@ -309,7 +316,7 @@ class Production:
         verify_image(path,record['sha256'])
         return path,dict(origin_asset_id=asset,origin_kind=kind,source_version=version,sha256=record['sha256'])
 
-    def _edit(self, track, draft_id, expected_revision, reason, change):
+    def _edit(self, track, draft_id, expected_revision, reason, change, *, after_save=None):
         from .content_audits import media
 
         def save(c):
@@ -324,6 +331,8 @@ class Production:
                 c.execute("UPDATE content_audits SET image_snapshot='' WHERE draft_id=?",(draft_id,))
             c.execute('UPDATE drafts SET revision=revision+1,updated=? WHERE id=?', (now(), draft_id))
             self._snapshot(c, draft_id, reason)
+            if after_save is not None:
+                after_save(c)
             if reason == REORDER_REASON and before != after:
                 return after
         with self.library.lock:

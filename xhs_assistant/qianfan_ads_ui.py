@@ -1,7 +1,7 @@
 """Qianfan / Chengfeng standard promotion packages, task checklist, and execution UI."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import sqlite3
@@ -162,6 +162,7 @@ class QianfanAdsWidget(QWidget):
         self._selected_pairs = set()
         self._preview_plans = []
         self._preview_mode = BATCH_ACTION_SMART
+        self._smart_preview_cache = None
         self._all_remote_plans = []
         self._remote_plans = []
         self._last_sync_failed_scopes = set()
@@ -736,6 +737,7 @@ class QianfanAdsWidget(QWidget):
         self._selected_pairs.clear()
         self._preview_plans = []
         self._preview_mode = BATCH_ACTION_SMART
+        self._smart_preview_cache = None
         self._all_remote_plans = []
         self._remote_plans = []
         self._last_sync_failed_scopes.clear()
@@ -1503,18 +1505,41 @@ class QianfanAdsWidget(QWidget):
             f'当前显示 {len(self._ledger_rows)} 条商品笔记 · 已勾选 {len(self._selected_pairs)} 条{suffix}'
         )
 
-    def _confirm_smart_sync_status(self):
+    def _smart_sync_status(self):
         scope = self._current_sync_scope()
-        sync_failed = scope in self._last_sync_failed_scopes
-        if not sync_failed and self._service().remote_plans_synced_at(scope=scope):
+        synced_at = self._service().remote_plans_synced_at(scope=scope)
+        status = 'fresh'
+        label = '未同步'
+        if synced_at:
+            try:
+                moment = beijing_time(synced_at)
+                label = moment.strftime('%Y-%m-%d %H:%M')
+                if not timedelta(0) <= datetime.now(BEIJING) - moment < timedelta(hours=24):
+                    status = 'stale'
+            except (TypeError, ValueError):
+                label, status = '时间无效', 'stale'
+        else:
+            status = 'missing'
+        if scope in self._last_sync_failed_scopes:
+            status = 'failed'
+        return scope, synced_at, status, label
+
+    def _confirm_smart_sync_status(self, cache, *, executing=False):
+        _, _, status, label = cache
+        if status == 'fresh':
             return True
-        reason = '上次同步线上计划失败。' if sync_failed else '当前尚未同步线上计划。'
+        reason = {
+            'failed': f'上次同步线上计划失败。上次成功同步：{label}。',
+            'missing': '当前尚未同步线上计划。',
+            'stale': f'线上计划缓存已过旧或时间无效。上次成功同步：{label}。建议先同步，缓存时效为 24 小时。',
+        }[status]
         dialog = QMessageBox(QMessageBox.Warning, '请确认线上计划同步状态', (
-            f'{reason} 继续生成时，缓存中没有匹配计划的商品会视为新商品。'
+            f'{reason} 继续时，缓存中没有匹配计划的商品会视为新商品。'
             '如果缓存为空，所有商品都会按新商品处理，可能重复新建计划。'
         ), parent=self)
         sync_button = dialog.addButton('先去同步', QMessageBox.ActionRole)
-        generate_button = dialog.addButton('仍按现有缓存生成', QMessageBox.AcceptRole)
+        generate_button = dialog.addButton('仍按现有缓存执行' if executing else '仍按现有缓存生成',
+                                           QMessageBox.AcceptRole)
         cancel_button = dialog.addButton('取消', QMessageBox.RejectRole)
         dialog.setDefaultButton(sync_button)
         dialog.setEscapeButton(cancel_button)
@@ -1586,8 +1611,7 @@ class QianfanAdsWidget(QWidget):
 
         if action == BATCH_ACTION_SMART:
             self._refresh_remote_plans_summary()
-            if not self._confirm_smart_sync_status():
-                return
+            cache = self._smart_sync_status()
             try:
                 result = build_smart_plan_preview(
                     pkg['name'], pkg['config'], chosen, self._remote_plans,
@@ -1604,12 +1628,17 @@ class QianfanAdsWidget(QWidget):
             except ValueError as exc:
                 self.run_status.setText(str(exc))
                 return
+            if (result['create_count'] or cache[2] in ('missing', 'failed')) and not self._confirm_smart_sync_status(cache):
+                return
+            self._smart_preview_cache = cache
             self._preview_plans = result['plans']
             self._preview_mode = action
             self._checklist_package_id = pkg['id']
             self._checklist_delivery_mode = target_mode
             self._render_smart_table(bid_editable=has_bid_input(pkg['config']), is_r2=is_r2_mode(pkg['config']))
             summary = f"已生成智能分流清单：追加 {result['append_count']} 条、新建 {result['create_count']} 条。"
+            cache_hint = {'stale': '（缓存过旧）', 'failed': '（最近一次同步失败）'}.get(cache[2], '')
+            summary += f'线上计划同步（北京时间）：{cache[3]}{cache_hint}。匹配同投放方式的可追加计划则追加，缓存无匹配则新建。'
             switchable = sum(
                 plan.get('match_status') == 'multiple' and plan['note_count'] == 0 for plan in self._preview_plans
             )
@@ -1705,6 +1734,9 @@ class QianfanAdsWidget(QWidget):
                 if columns['action'] is not None:
                     action_item = QTableWidgetItem('追加计划' if is_append else '新建计划')
                     action_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    reason = ('该商品匹配到相同投放方式的可追加线上计划。' if is_append else
+                              '当前缓存未找到该商品在相同投放方式下可追加的线上计划。')
+                    action_item.setToolTip(f'线上计划同步：{self._smart_preview_cache[3]}\n{reason}')
                     self.plan_table.setItem(idx, columns['action'], action_item)
                 if is_append:
                     self._render_append_target(idx, task, columns)
@@ -2056,6 +2088,13 @@ class QianfanAdsWidget(QWidget):
 
         append_chosen = [item for item in chosen if item['task_action'] == BATCH_ACTION_APPEND]
         create_chosen = [item for item in chosen if item['task_action'] == BATCH_ACTION_CREATE]
+        if create_chosen and self._preview_mode == BATCH_ACTION_SMART:
+            cache = self._smart_sync_status()
+            if cache[:2] != self._smart_preview_cache[:2]:
+                self.run_status.setText('线上计划缓存已更新，请重新生成智能分流清单后再执行。')
+                return
+            if cache[2] != self._smart_preview_cache[2] and not self._confirm_smart_sync_status(cache, executing=True):
+                return
         if create_chosen:
             is_r2 = pkg['config']['delivery_mode'] == R2_DELIVERY_MODE
             bid_label = '目标整体ROI' if is_r2 else '出价'

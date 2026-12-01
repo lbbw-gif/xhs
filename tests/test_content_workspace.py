@@ -150,36 +150,38 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert not exports and not flow.live_open.isVisible() and not flow.primary.isEnabled()
         footer = flow.footer.layout()
         assert flow.live_export.isVisible() and footer.indexOf(flow.live_export) == footer.count() - 1
-        assert flow.live_export.isEnabled() and flow.live_export.text() == '1. 设置地址'
+        assert flow.live_export.isEnabled() and flow.live_export.text() == '设置 Live 生成地址'
         flow.live_motion.setCurrentText('缓慢缩小')
         assert not exports and not flow.primary.isEnabled()
-        assert '请先为当前笔记设置地址' in flow.message.text()
+        assert '请设置统一地址或本篇地址' in flow.message.text()
 
         from xhs_assistant.capture_location_ui import LocationDialog
         from xhs_assistant.library import encode
-        from xhs_assistant.photo_location import PhotoLocation, last_anchor, note_anchor
+        from xhs_assistant.photo_location import PhotoLocation, default_anchor, note_anchor
         location = PhotoLocation(120, 30, '测试地址')
         legacy_address = {'lng': 121, 'lat': 31, 'address': '旧版保存的地址'}
         h.service.db.set('photo_location:' + keys[1], encode(legacy_address))
+        flow.refresh()
         with monkeypatch.context() as location_patch:
             def cancel_address(dialog):
-                assert dialog.anchor is None and dialog.previous == legacy_address
+                assert dialog.anchor == legacy_address and dialog.previous is None
                 return QDialog.Rejected
 
             location_patch.setattr(LocationDialog, 'exec', cancel_address)
-            flow.live_export.click()
-            assert flow.live_address.text() == '未设置' and flow.live_export.text() == '1. 设置地址'
-            assert note_anchor(h.service, keys[0]) is None and last_anchor(h.service) == legacy_address
+            ui.live_default_button.click()
+            assert '统一地址' in flow.live_address.text()
+            assert note_anchor(h.service, keys[0]) is None and default_anchor(h.service) == legacy_address
 
             def save_address(dialog):
+                assert dialog.anchor is None and dialog.previous == legacy_address
                 dialog.apply_location(location)
                 return dialog.result()
 
             location_patch.setattr(LocationDialog, 'exec', save_address)
-            flow.live_export.click()
+            flow.live_address.linkActivated.emit('edit')
             assert location.address in flow.live_address.text() and flow.live_export.isEnabled()
-            assert flow.live_export.text().startswith('2. 生成安卓 Live')
-            assert last_anchor(h.service)['address'] == location.address
+            assert flow.live_export.text().startswith('生成安卓 Live')
+            assert default_anchor(h.service) == legacy_address
             assert note_anchor(h.service, keys[1]) == legacy_address
             assert not exports
 
@@ -190,12 +192,11 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
 
             location_patch.setattr(LocationDialog, 'exec', clear_address)
             flow.live_address.linkActivated.emit('edit')
-            assert flow.live_address.text() == '未设置' and flow.live_export.text() == '1. 设置地址'
-            assert note_anchor(h.service, keys[0]) is None and last_anchor(h.service)['address'] == location.address
-            location_patch.setattr(LocationDialog, 'exec', save_address)
-            flow.live_export.click()
+            assert '统一地址' in flow.live_address.text()
+            assert note_anchor(h.service, keys[0]) is None and default_anchor(h.service) == legacy_address
         with monkeypatch.context() as failure_patch:
             def fail_generate(*args):
+                assert note_anchor(h.service, keys[0]) == legacy_address
                 raise ValueError('模拟 Live 生成失败')
 
             failure_patch.setattr('xhs_assistant.note_android_live.NoteAndroidLive.generate', fail_generate)
@@ -203,6 +204,14 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
             settle(h)
             assert flow.index == LIVE_STAGE and flow.live_export.isEnabled()
             assert '模拟 Live 生成失败' in flow.live_feedback.text()
+        with monkeypatch.context() as location_patch:
+            def change_default(dialog):
+                dialog.apply_location(location)
+                return dialog.result()
+            location_patch.setattr(LocationDialog, 'exec', change_default)
+            ui.live_default_button.click()
+        assert location.address in ui.live_default_button.text()
+        assert note_anchor(h.service, keys[0]) == legacy_address
         flow.live_export.click()
         settle(h)
         assert exports == [(track, keys[0], '缓慢缩小')]

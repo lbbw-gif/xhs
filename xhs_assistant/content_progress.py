@@ -59,25 +59,28 @@ class ContentProgress:
             return self.library.db.submit(check).result()
 
     def confirm(self, track, key, kind, revision):
-        if kind not in ('copy', 'image'):
-            raise ValueError('未知确认类型')
         def save(c):
             c.execute('BEGIN IMMEDIATE')
-            draft = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (key, track))
-            if not draft: raise ValueError('任务不属于当前赛道。')
-            if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
-                raise ValueError('Codex 正在处理，请等待或停止后审核。')
-            value = rows(c, 'SELECT * FROM copy_drafts WHERE draft_id=?', (key,))[0] if kind == 'copy' else draft[0]
-            if value['revision'] != revision: raise ValueError('内容已变化，请刷新后重新确认。')
-            if kind == 'copy' and (not value['title'].strip() or not value['body'].strip() or count_title(value['title']) > 20):
-                raise ValueError('请填写正文以及 20 字以内的标题。')
-            if kind == 'image' and not c.execute('SELECT 1 FROM image_slots WHERE draft_id=? AND active=1', (key,)).fetchone():
-                raise ValueError('请至少保留一张图片。')
-            c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
-            c.execute(f'UPDATE content_confirmations SET {kind}_revision=? WHERE draft_id=?', (revision, key))
-            from .content_audits import confirm, require
-            confirm(c,key,kind)
-            if kind == 'image':
-                require(c,key,self.library.root)
+            self.confirm_in_transaction(c, track, key, kind, revision)
         with self.library.lock:
             self.library.db.submit(save).result()
+
+    def confirm_in_transaction(self, c, track, key, kind, revision):
+        if kind not in ('copy', 'image'):
+            raise ValueError('未知确认类型')
+        draft = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (key, track))
+        if not draft: raise ValueError('任务不属于当前赛道。')
+        if c.execute("SELECT 1 FROM codex_rounds r JOIN codex_batches b ON b.id=r.batch_id WHERE b.draft_id=? AND r.state IN ('queued','running')",(key,)).fetchone():
+            raise ValueError('Codex 正在处理，请等待或停止后审核。')
+        value = rows(c, 'SELECT * FROM copy_drafts WHERE draft_id=?', (key,))[0] if kind == 'copy' else draft[0]
+        if value['revision'] != revision: raise ValueError('内容已变化，请刷新后重新确认。')
+        if kind == 'copy' and (not value['title'].strip() or not value['body'].strip() or count_title(value['title']) > 20):
+            raise ValueError('请填写正文以及 20 字以内的标题。')
+        if kind == 'image' and not c.execute('SELECT 1 FROM image_slots WHERE draft_id=? AND active=1', (key,)).fetchone():
+            raise ValueError('请至少保留一张图片。')
+        c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
+        c.execute(f'UPDATE content_confirmations SET {kind}_revision=? WHERE draft_id=?', (revision, key))
+        from .content_audits import confirm, require
+        confirm(c,key,kind)
+        if kind == 'image':
+            require(c,key,self.library.root)

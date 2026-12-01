@@ -149,31 +149,31 @@ def dispatch_records(c, versions):
             yield get_meta(c, 'mobile_pickup_dispatch:' + delivery_version, {})
 
 
-def dispatched_drafts(c, track):
-    """Read successful local deliveries, including packages predating per-note history."""
-    sent = {key for (key,) in c.execute("""
-        SELECT d.id FROM drafts d WHERE d.track_id=? AND (
-            EXISTS (SELECT 1 FROM app_meta m WHERE m.key='mobile_last_dispatch:' || d.id
-                    AND m.value<>'{}')
-            OR EXISTS (SELECT 1 FROM qianfan_dispatch q WHERE q.draft_id=d.id))
-        """, (track,))}
-    for key, review, snapshot, batch in c.execute("""
+def dispatched_drafts(c, track, *, draft_ids=None):
+    """Read successful deliveries of each note's current approved version."""
+    keys = tuple(draft_ids) if draft_ids is not None else None
+    if keys == ():
+        return set()
+    restriction = ' AND d.id IN (' + ','.join('?' for _ in keys) + ')' if keys else ''
+    sent = set()
+    for key, review, snapshot, batch in c.execute(f"""
         SELECT d.id, r.id, r.snapshot, m.value FROM drafts d
         JOIN reviews r ON r.draft_id=d.id
         JOIN app_meta m ON m.key='mobile_live_review:' || r.id
-        WHERE d.track_id=?
-        """, (track,)):
-        if key in sent:
-            continue
+        WHERE d.track_id=? AND r.valid=1{restriction}
+        """, (track, *(keys or ()))):
         snapshot = json.loads(snapshot)
         product_id = (snapshot['product'].get('external_id') or '').strip()
         if snapshot.get('publication_mode') == 'manual_no_product':
             product_id = ''
         versions = distribution_versions(review, json.loads(batch), product_id)
-        for records in dispatch_records(c, versions):
-            if any(r.get('state') in ('written', 'existing') for r in records.values()):
-                sent.add(key)
-                break
+        tracked_versions = {row[0] for row in c.execute(
+            'SELECT DISTINCT version FROM qianfan_dispatch WHERE draft_id=?', (key,))}
+        if tracked_versions.intersection(versions) or any(
+            receipt.get('state') in ('written', 'existing')
+            for records in dispatch_records(c, versions) for receipt in records.values()
+        ):
+            sent.add(key)
     return sent
 
 
@@ -680,7 +680,8 @@ class MobileDistribution:
                     result.update(state='failed', error=str(exc))
                     if conversion and cached_hashes:
                         result['media_hashes'] = cached_hashes
-                records[account['id']] = result
+                if result['state'] != 'failed' or cached.get('state') not in ('written', 'existing'):
+                    records[account['id']] = result
                 results.append(result)
             set_meta(c, record_key, records)
             set_meta(c, 'mobile_last_dispatch:' + key, history)

@@ -95,6 +95,7 @@ class WorkspaceNavigation(QWidget):
             log.source.setCurrentText('全部操作')
             log.changed()
         self.title.setFocus(Qt.OtherFocusReason)
+        self.host.update_processing_footer()
         return True
 
     def restore_selection(self):

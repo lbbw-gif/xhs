@@ -185,6 +185,60 @@ def test_smart_runner_unsynced_and_failed_sync_guard(smart_runner, monkeypatch):
     assert len(clicks) == 3 and ads.plan_table.rowCount() == 5
 
 
+def test_smart_preview_checks_cache_age_and_records_reasons(smart_runner, monkeypatch):
+    ads, service, plans, _, _ = smart_runner
+    stamp = datetime.now(BEIJING) - timedelta(hours=25)
+    service.save_remote_plans(plans, synced_at=stamp.isoformat())
+    ads.refresh()
+    ads._check_visible_notes(True)
+    clicks = []
+
+    def accept_stale(dialog):
+        clicks.append(dialog.text())
+        assert '24 小时' in dialog.text()
+        next(button for button in dialog.buttons() if button.text() == '仍按现有缓存生成').click()
+
+    monkeypatch.setattr(QMessageBox, 'exec', accept_stale)
+    ads.generate_checklist()
+    assert len(clicks) == 1
+    assert stamp.strftime('%Y-%m-%d %H:%M') in ads.run_status.text()
+    assert '匹配到相同投放方式' in ads.plan_table.item(0, 2).toolTip()
+    assert '未找到' in ads.plan_table.item(1, 2).toolTip()
+    service.save_remote_plans(plans)
+    ads.start_execution()
+    assert '重新生成智能分流清单' in ads.run_status.text()
+    assert not ads.running and not service.list_batches()
+
+
+def test_smart_preview_rechecks_age_before_creating_plans(smart_runner, monkeypatch):
+    ads, service, plans, _, _ = smart_runner
+    clock = [datetime.now(BEIJING)]
+
+    class TestClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr('xhs_assistant.qianfan_ads_ui.datetime', TestClock)
+    service.save_remote_plans(plans, synced_at=(clock[0] - timedelta(hours=23)).isoformat())
+    ads.refresh()
+    ads._check_visible_notes(True)
+    ads.generate_checklist()
+    assert ads.plan_table.rowCount() > 1
+
+    clock[0] += timedelta(hours=1)
+    prompts = []
+
+    def cancel_execution(dialog):
+        prompts.append(dialog.text())
+        assert any(button.text() == '仍按现有缓存执行' for button in dialog.buttons())
+        next(button for button in dialog.buttons() if button.text() == '取消').click()
+
+    monkeypatch.setattr(QMessageBox, 'exec', cancel_execution)
+    ads.start_execution()
+    assert len(prompts) == 1 and not ads.running and not service.list_batches()
+
+
 def test_smart_runner_offers_alternative_when_preferred_plan_has_all_notes(smart_runner):
     ads, service, plans, _, _ = smart_runner
     product = plans[0]['product_id']

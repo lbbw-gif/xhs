@@ -17,6 +17,7 @@ class ProcessingPanel(QWidget):
         self.ui = production; self.future = None; self.dirty = Event(); self.records = []
         from .integrations.engine_session import EngineSession
         self.engine = EngineSession()
+        self.local_queue = None
         self.stop_button = QPushButton('停止后续'); self.stop_button.hide()
         self.stop_button.clicked.connect(self.stop_queue)
         self.queue_ids = []; self.skipped = 0
@@ -55,6 +56,10 @@ class ProcessingPanel(QWidget):
     @property
     def running(self): return self.future is not None
 
+    @property
+    def engine_busy(self):
+        return self.running or bool(self.local_queue and self.local_queue.running)
+
     def selected(self):
         key = self.jobs.currentData()
         slot = self.ui.selected_slot()
@@ -84,7 +89,7 @@ class ProcessingPanel(QWidget):
         checked = self.ui.checked_tasks(); count = sum(r['image_count'] for r in checked)
         self.stop_button.setVisible(self.running)
         self.start.setText(f'处理勾选任务（{len(checked)} 篇 / {count} 张）')
-        self.start.setEnabled(bool(checked) and count > 0 and not self.running)
+        self.start.setEnabled(bool(checked) and count > 0 and not self.engine_busy)
         self.ui.host.update_processing_footer()
 
     def update_progress(self):
@@ -146,7 +151,7 @@ class ProcessingPanel(QWidget):
         if submitted: self.jobs.setCurrentIndex(self.jobs.findData(submitted['id']))
 
     def submit_checked(self):
-        if self.running or self.ui.host.future is not None: return
+        if self.engine_busy or self.ui.host.future is not None: return
         if not self.ui.flush_copy(): return
         ids = [r['id'] for r in self.ui.checked_tasks()]
         if not ids: return
@@ -172,7 +177,7 @@ class ProcessingPanel(QWidget):
         self.jobs.setPlaceholderText('当前图片暂无处理记录')
         self.show_status()
         clean = getattr(getattr(self.ui, 'content_flow', None), 'index', None) == 2
-        self.retry.setEnabled(not self.running and bool(slot) and (not clean or bool(slot['adopted_version_id'])))
+        self.retry.setEnabled(not self.engine_busy and bool(slot) and (not clean or bool(slot['adopted_version_id'])))
 
     def show_status(self):
         job = self.selected(); slot = self.ui.selected_slot()
@@ -210,7 +215,7 @@ class ProcessingPanel(QWidget):
                           lambda exc: self.message.setText(str(exc)), controls=self.ui.local_controls())
 
     def settings_dialog(self, redo=False):
-        if self.running or (redo and not self.ui.selected_slot()): return
+        if self.running or (redo and (self.engine_busy or not self.ui.selected_slot())): return
         value = self.service.settings()
         if redo and self.selected():
             import json
@@ -261,7 +266,7 @@ class ProcessingPanel(QWidget):
         buttons.accepted.connect(save); dialog.exec()
 
     def submit(self, single, settings=None):
-        if self.running or not self.ui.detail or self.ui.host.future is not None: return
+        if self.engine_busy or not self.ui.detail or self.ui.host.future is not None: return
         if not self.ui.flush_copy(): return
         slot = self.ui.selected_slot(); slots = [slot] if single and slot else ([] if single else self.ui.active_slots())
         if not slots: self.message.setText('请先选择需要处理的图片'); return

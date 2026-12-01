@@ -392,6 +392,37 @@ def test_confirm_pickup_updates_dispatch_history_and_recovers_earliest_receipt(c
         repeat.close()
 
 
+def test_new_review_requires_its_own_pickup_confirmation(confirmed):
+    distribution, context, account, _ = confirmed
+    library = distribution.library
+    track, key, _ = context
+    library.db.submit(lambda c: c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)',
+        ('a' * 24, '123', '隔离账号', '其他笔记', '2026-11-18T12:00:00'))).result()
+    distribution.bind_qianfan(account['id'], nickname='隔离账号')
+    account, = distribution.accounts()
+    pickup = distribution.prepare_pickup(*context, account)
+    try:
+        distribution.confirm_pickup(pickup)
+        assert library.db.submit(lambda c: dispatched_drafts(c, track)).result() == {key}
+        assert library.query('SELECT version FROM qianfan_dispatch WHERE draft_id=?', (key,))
+        old_history = distribution.last_dispatch(*context)
+        motion = '缓慢缩小'
+        live_ready(library, track, key, motion)
+        review = Review(library)
+        snapshot = review.preview(track, key)['snapshot']
+        review.finish(track, key, snapshot['image_revision'], snapshot['copy_revision'], live_motion=motion)
+        assert distribution.last_dispatch(track, key, motion) == old_history
+        assert not library.db.submit(lambda c: dispatched_drafts(c, track)).result()
+        fresh = distribution.prepare_pickup(track, key, motion, account)
+        try:
+            distribution.confirm_pickup(fresh)
+            assert library.db.submit(lambda c: dispatched_drafts(c, track)).result() == {key}
+        finally:
+            fresh.close()
+    finally:
+        pickup.close()
+
+
 @pytest.mark.parametrize('bind_before_pickup', [True, False])
 def test_cross_day_pickup_reconciles_using_first_delivery_on_publication_day(
         confirmed, monkeypatch, bind_before_pickup):

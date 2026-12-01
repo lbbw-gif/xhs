@@ -11,7 +11,7 @@ from uuid import UUID
 from PIL import Image
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, QLockFile, Signal
 
-from .codex_jobs import CodexJobs
+from .codex_jobs import CodexJobs, CodexResubmitRequired
 from .library import sha
 from .storage import write_json
 
@@ -280,7 +280,10 @@ class CodexRuntime(QObject):
                     kwargs.setdefault('expected', dict(copy=current['revision'], image=detail['draft']['revision']))
                     self.after_reference = (kind, kwargs)
                     reference = {key: kwargs[key] for key in ('expected_config', 'parallel', 'daily_day') if key in kwargs}
-                    reference['expected'] = {**kwargs['expected'], 'for_image': kind == 'image'}
+                    allow_unconfirmed_copy = bool(kwargs.get('allow_unconfirmed_copy'))
+                    reference['allow_unconfirmed_copy'] = allow_unconfirmed_copy
+                    reference['expected'] = {**kwargs['expected'], 'for_image': kind == 'image',
+                                             'allow_unconfirmed_copy': allow_unconfirmed_copy}
                     return self._start(batch_id, 'reference', **reference)
             return self._start(batch_id, kind, **kwargs)
         except (ValueError, OSError) as exc:
@@ -559,6 +562,18 @@ class CodexRuntime(QObject):
             self.stop('程序关闭，本轮停止；未自动重试。')
             if self.process: self.process.waitForFinished(5000)
             if self.process: self.finish(-1,QProcess.CrashExit)
+
+    def ensure_compatible_batch(self, track, draft, config, batch=None):
+        if batch is None:
+            batch = self.jobs.prepare(track, draft, config)
+        else:
+            try:
+                return batch, self.jobs.compatible(batch)
+            except CodexResubmitRequired:
+                if self.pending_handoff(batch['id']):
+                    raise ValueError('本篇有图片待接收，请先点击“恢复已有图片”。') from None
+            batch = self.jobs.prepare(track, draft, config, preserve_copy_from=batch['id'])
+        return batch, self.jobs.compatible(batch)
 
     def pending_handoff(self,batch_id):
         from .codex_image_handoff import pending_orphan

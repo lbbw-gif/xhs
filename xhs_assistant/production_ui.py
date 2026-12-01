@@ -300,6 +300,9 @@ class ProductionWidget(QWidget):
         self.active_product = None; self.active_filter = '制作中'; self.active_queue_only = False
         from .production_layout import build_workspace
         build_workspace(self)
+        self.pipeline_refresh_timer = QTimer(self, singleShot=True, interval=50)
+        self.pipeline_refresh_timer.timeout.connect(self.refresh_pipeline_cards)
+        self.pipeline_dirty_drafts = set()
 
     def adapt_workspace(self):
         if hasattr(self, 'content_flow'):
@@ -410,11 +413,13 @@ class ProductionWidget(QWidget):
         track = self.host.current_track()
         if not track: return
         updated = {r['id']: r for r in self.service.list_drafts(track)}
+        stages = self.content_flow.panel.review_stages(updated.values()) if hasattr(self, 'content_flow') else {}
         for record in self.records:
             if record['id'] in updated: record.update(updated[record['id']])
         for i in range(self.tasks.count()):
             record = self.tasks.item(i).data(Qt.UserRole)
-            if record['id'] in updated: self.tasks.update_record(i, updated[record['id']])
+            if record['id'] in updated: self.tasks.update_record(i, self.pipeline_record(
+                updated[record['id']], stages.get(record['id'], {})))
         product = self.products.currentData()
         if product:
             self.stats[product] = self.service.statistics(track, product)
@@ -426,11 +431,166 @@ class ProductionWidget(QWidget):
         mode = self.task_filter.currentData()
         return (mode == 'all' or record.get('task_category') == mode) and (not self.queue_only.isChecked() or record.get('in_queue'))
 
-    def visible_task_records(self):
+    def visible_task_records(self, subset=None):
         product = self.products.currentData()
         text = self.search.text().strip().casefold()
-        return [r for r in self.records if r['product_id'] == product and self.matches_task_filter(r)
+        records = [r for r in (self.records if subset is None else subset)
+                if r['product_id'] == product and self.matches_task_filter(r)
                 and (not text or text in (r['name']+' '+r['external_id']+' '+r['id']+' '+(r.get('copy_title') or '')).casefold())]
+        flow = getattr(self, 'content_flow', None)
+        stages = flow.panel.review_stages(records) if flow else {}
+        return [self.pipeline_record(row, stages.get(row['id'], {})) for row in records]
+
+    def pipeline_record(self, record, stage):
+        flow = getattr(self, 'content_flow', None)
+        if flow is None:
+            return record
+        category = record['task_category']
+        ai = flow.panel.bulk.state_for(record['id']) or {}
+        local = flow.local_queue.state_for(record['id']) or {}
+        a, b = ai.get('state'), local.get('state')
+        badge, progress = None, ''
+        if b == 'needs_location':
+            badge, progress = ('待选地址', 'danger'), local['error']
+        elif a == 'running':
+            badge = ('AI 生成中', 'teal')
+        elif b in ('cleaning', 'live_generating', 'confirming'):
+            badge = ({'cleaning': '去水印中', 'live_generating': 'Live 生成中', 'confirming': '成稿确认'}[b], 'blue')
+        elif a in ('queued', 'waiting') and ai['priority'] == 0:
+            badge = ('重做排队', 'coral')
+        elif a in ('queued', 'waiting') or b in ('queued', 'waiting'):
+            badge = ('AI 排队中' if a in ('queued', 'waiting') else '待后处理', 'slate')
+        elif category == '待发布':
+            badge = ('待分发', 'green')
+        elif category == '制作中':
+            if stage.get('reviewable'):
+                badge, progress = ('待审核', 'amber'), '候选已齐 · 点开速审'
+            elif b == 'failed':
+                badge, progress = ('后处理失败', 'danger'), local['error']
+            elif a == 'failed' and not (record.get('copy_confirmed') and record.get('images_confirmed')):
+                badge, progress = ('生成失败', 'danger'), ai['error']
+            elif stage.get('marked'):
+                badge, progress = ('已标重做', 'coral'), f"{stage['marked']} 张已标重做"
+        if a in ('running', 'queued', 'waiting') and not progress:
+            progress = f"完成 {ai['done']} / {len(ai['rounds'])} 轮"
+        return dict(record, pipeline_badge=badge, pipeline_progress=progress)
+
+    def schedule_pipeline_refresh(self, draft_ids):
+        if draft_ids:
+            self.pipeline_dirty_drafts.update(draft_ids)
+            self.pipeline_refresh_timer.start()
+
+    def take_pipeline_updates(self):
+        dirty = self.pipeline_dirty_drafts
+        self.pipeline_dirty_drafts = set()
+        track = self.host.current_track()
+        affected = [row for row in self.records if row['id'] in dirty] if track and dirty else []
+        updated = {row['id']: row for row in self.service.list_drafts(
+            track, draft_ids=[record['id'] for record in affected])} if affected else {}
+        category_changed = False
+        for record in affected:
+            key = record['id']
+            if key in updated:
+                category_changed |= record['task_category'] != updated[key]['task_category']
+                record.update(updated[key])
+        missing = {record['id'] for record in affected} - updated.keys()
+        if missing:
+            self.records = [record for record in self.records if record['id'] not in missing]
+        return updated, missing, category_changed or bool(missing)
+
+    def refresh_pipeline_cards(self):
+        self.pipeline_refresh_timer.stop()
+        updated, missing, category_changed = self.take_pipeline_updates()
+        if not updated and not missing:
+            return
+        track = self.host.current_track()
+        current = updated.get(self.copy.key)
+        selected = self.tasks.currentItem()
+        mode = self.task_filter.currentData()
+        defer_current = False
+        if (current and selected and selected.data(Qt.UserRole)['id'] == current['id']
+                and mode != 'all' and current['task_category'] != mode):
+            if self.copy.dirty and not self.flush_copy():
+                defer_current = True
+                self.pipeline_dirty_drafts.add(current['id'])
+            else:
+                self.sync_task_categories()
+        wanted = {row['id']: row for row in self.visible_task_records(updated.values())}
+        old_count = self.tasks.count()
+        removed_current = False
+        with QSignalBlocker(self.tasks):
+            for index in range(self.tasks.count()-1, -1, -1):
+                key = self.tasks.item(index).data(Qt.UserRole)['id']
+                if key not in updated and key not in missing:
+                    continue
+                if defer_current and current and key == current['id']:
+                    continue
+                row = wanted.pop(key, None)
+                if row is not None:
+                    self.tasks.update_record(index, row)
+                else:
+                    if key == self.copy.key:
+                        removed_current = True
+                    self.tasks.removeRow(index)
+            if wanted:
+                order = {row['id']: index for index, row in enumerate(self.records)}
+                for key in sorted(wanted, key=order.__getitem__):
+                    index = next((i for i in range(self.tasks.count())
+                                  if order.get(self.tasks.item(i).data(Qt.UserRole)['id'], -1) > order[key]), self.tasks.count())
+                    self.tasks.add_record(wanted[key], index=index)
+        if removed_current:
+            if self.tasks.count():
+                self.tasks.setCurrentRow(0)
+            else:
+                self.copy.clear_view()
+                self.clear_detail()
+        processing = self.processing
+        processing.update_checked()
+        slot = self.selected_slot()
+        processing.retry.setEnabled(not processing.engine_busy and bool(slot and slot['adopted_version_id']))
+        if category_changed:
+            product = self.products.currentData()
+            if product:
+                self.stats[product] = self.service.statistics(track, product)
+        if category_changed or old_count != self.tasks.count():
+            self.render_summary()
+
+    def select_pipeline_note(self, track, key):
+        if self.host.future is not None or not self.host.navigate('任务编排') or not self.flush_copy():
+            return
+        if track != self.host.current_track():
+            index = self.host.tracks.findData(track)
+            if index >= 0:
+                with QSignalBlocker(self.host.tracks):
+                    self.host.tracks.setCurrentIndex(index)
+                self.host.refresh(pipeline_note=key)
+            return
+        self.select_pipeline_row(key)
+
+    def select_pipeline_row(self, key):
+        if self.pipeline_refresh_timer.isActive():
+            self.refresh_pipeline_cards()
+        record = next((row for row in self.records if row['id'] == key), None)
+        if record is None:
+            return False
+        if not any(self.tasks.item(i).data(Qt.UserRole)['id'] == key for i in range(self.tasks.count())):
+            with QSignalBlocker(self.products), QSignalBlocker(self.task_filter), QSignalBlocker(self.queue_only), QSignalBlocker(self.search):
+                product_index = self.products.findData(record['product_id'])
+                if product_index >= 0:
+                    self.products.setCurrentIndex(product_index)
+                filter_index = self.task_filter.findData(record['task_category'])
+                if filter_index < 0:
+                    filter_index = self.task_filter.findData('all')
+                if filter_index >= 0:
+                    self.task_filter.setCurrentIndex(filter_index)
+                self.queue_only.setChecked(False)
+                self.search.clear()
+            self.filter_product(select=False)
+        for index in range(self.tasks.count()):
+            if self.tasks.item(index).data(Qt.UserRole)['id'] == key:
+                self.tasks.setCurrentRow(index)
+                return True
+        return False
 
     def sync_task_categories(self):
         # Keep working through the current list when a confirmation or dispatch moves a note.
@@ -515,6 +675,8 @@ class ProductionWidget(QWidget):
         if hasattr(self, "content_flow"): self.content_flow.refresh()
 
     def clear(self):
+        self.pipeline_refresh_timer.stop()
+        self.pipeline_dirty_drafts.clear()
         self.copy.clear_view()
         self.records = []; self.stats = {}; self.clear_detail()
         with QSignalBlocker(self.products): self.products.clear()
@@ -523,7 +685,7 @@ class ProductionWidget(QWidget):
         self.summary.clear()
         self.empty_tasks.show()
 
-    def reload(self, selected=None, *, product_id=None):
+    def reload(self, selected=None, *, product_id=None, pipeline_note=None):
         if not self.flush_copy(): return
         if selected is None: selected = self.copy.key
         track = self.host.current_track(); product = product_id or self.products.currentData()
@@ -550,6 +712,8 @@ class ProductionWidget(QWidget):
                 if i < 0: i = self.products.findData(remembered)
                 if i >= 0: self.products.setCurrentIndex(i)
             self.host.plan_form.sync()
+            if pipeline_note and self.select_pipeline_row(pipeline_note):
+                return
             self.filter_product(select=False)
             if selected:
                 for i in range(self.tasks.count()):
@@ -563,6 +727,9 @@ class ProductionWidget(QWidget):
             with QSignalBlocker(self.task_filter): self.task_filter.setCurrentIndex(self.task_filter.findData(self.active_filter))
             with QSignalBlocker(self.queue_only): self.queue_only.setChecked(self.active_queue_only)
             return
+        if self.pipeline_refresh_timer.isActive():
+            self.pipeline_refresh_timer.stop()
+            self.take_pipeline_updates()
         track=self.host.current_track();product=self.products.currentData()
         if track and product:
             try:

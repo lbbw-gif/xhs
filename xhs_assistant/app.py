@@ -53,18 +53,28 @@ class MainWindow(QMainWindow):
         if self.library.production.processing.running:
             self.library.status.setText('图片正在处理，请等待本批完成后关闭。')
             event.ignore(); return
-        if not self.library.production.copy.can_leave():
-            self.library.status.setText('暂未关闭：请处理制作页的保存提示，或等待当前 AI 请求结束。')
+        queue = flow.local_queue
+        if not queue.suspend_dispatch():
+            message = '本地后处理正在进行，请先点击暂停并等待当前项完成后关闭'
+            self.library.status.setText(message)
+            flow.message.setText(message)
             event.ignore(); return
-        if self.library.future is not None:
-            QMessageBox.information(self, "正在处理", "请等当前导入、保存或备份完成后再关闭。")
-            event.ignore()
-        else:
+        try:
+            if not self.library.production.copy.can_leave():
+                self.library.status.setText('暂未关闭：请处理制作页的保存提示，或等待当前 AI 请求结束。')
+                event.ignore(); return
+            if self.library.future is not None:
+                QMessageBox.information(self, "正在处理", "请等当前导入、保存或备份完成后再关闭。")
+                event.ignore(); return
             if not self.library.plan_workspace.can_leave():
                 event.ignore(); return
-            if flow.panel.codex_running:
-                flow.panel.shutdown()
+            self.library.production.pipeline_refresh_timer.stop()
+            queue.shutdown()
+            flow.panel.shutdown()
             event.accept()
+        finally:
+            if not queue.closing:
+                queue.restore_dispatch()
 
 
 def main(argv=None) -> int:

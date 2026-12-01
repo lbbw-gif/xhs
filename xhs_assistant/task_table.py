@@ -1,7 +1,19 @@
 """Task rows keep selection separate from processing checkboxes."""
 from PySide6.QtCore import Qt, Signal, QSignalBlocker, QSize, QRect
-from PySide6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QStyledItemDelegate, QStyle, QStyleOptionViewItem
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPalette
+from PySide6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView, QStyledItemDelegate, QStyle
 from .task_status import TASK_LABELS
+
+
+CAPSULES = {
+    'teal': ('#E6F4F0', '#1D5E52', '#B7DDD2'),
+    'slate': ('#EEF2F6', '#4A5A6D', '#D4DCE5'),
+    'amber': ('#FEF5E7', '#9A5B13', '#F3D3A0'),
+    'coral': ('#FDEEEB', '#B83B28', '#F3C2B8'),
+    'blue': ('#EAF1FD', '#245DC1', '#C5D6F6'),
+    'green': ('#E5F5EC', '#1E6F43', '#B4DEC6'),
+    'danger': ('#FCEBEC', '#B42318', '#F2B8B5'),
+}
 
 
 class TaskTable(QTableWidget):
@@ -33,7 +45,11 @@ class TaskTable(QTableWidget):
             self.setWordWrap(False)
             for column in (1,2,4,5,6):self.setColumnHidden(column,True)
             self.setColumnWidth(0,32)
-            self.verticalHeader().setDefaultSectionSize(102)
+            self.verticalHeader().setDefaultSectionSize(108)
+            palette = self.palette()
+            palette.setColor(QPalette.Highlight, QColor('#EDF5F2'))
+            self.setPalette(palette)
+            self.setStyleSheet('QTableWidget::item:selected { background: #EDF5F2; color: #243247; }')
             self.setItemDelegateForColumn(3, TaskCardDelegate(self))
             self.setAccessibleName('任务清单；复选框用于删除或管理本次清单，点击标题切换当前笔记')
 
@@ -43,8 +59,9 @@ class TaskTable(QTableWidget):
     def setCurrentRow(self,row): self.setCurrentCell(row,0)
     def clear(self): self.setRowCount(0)
 
-    def add_record(self,record):
-        row=self.rowCount(); self.insertRow(row)
+    def add_record(self,record, *, index=None):
+        row=self.rowCount() if index is None else index
+        self.insertRow(row)
         for col in range(7): self.setItem(row,col,QTableWidgetItem())
         item=self.item(row); item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
         item.setCheckState(Qt.Unchecked)
@@ -68,27 +85,58 @@ class TaskTable(QTableWidget):
 
 class TaskCardDelegate(QStyledItemDelegate):
     """Compact presentation only: all seven data columns remain available."""
+    @staticmethod
+    def geometry(rect, pill_width):
+        area = rect.adjusted(6, 0, -8, 0)
+        title = QRect(area.x(), area.y()+8, area.width(), 22)
+        pill = QRect(area.x(), area.y()+34, min(area.width(), pill_width), 22)
+        x = pill.right() + 8 if pill_width else area.x()
+        width = max(0, area.right() - x)
+        extra = QRect(x, pill.y(), width, 22) if width >= 36 else QRect()
+        progress = QRect(area.x(), area.y()+62, area.width(), 18)
+        return title, pill, extra, progress
+
     def paint(self, painter, option, index):
-        from PySide6.QtGui import QColor
-        opt=QStyleOptionViewItem(option);self.initStyleOption(opt,index)
-        opt.text='';opt.widget.style().drawControl(QStyle.CE_ItemViewItem,opt,painter,opt.widget)
-        record=index.siblingAtColumn(0).data(Qt.UserRole) or {}
-        painter.save();painter.setClipRect(option.rect)
-        area=option.rect.adjusted(6,8,-8,-4)
-        painter.setPen(QColor('#245DC1' if option.state & QStyle.State_Selected else '#243247'))
-        title=record.get('copy_title') or '未填写标题'
-        painter.drawText(QRect(area.x(),area.y(),area.width(),23),Qt.AlignVCenter,
-                         option.fontMetrics.elidedText(title.replace('\n',' '),Qt.ElideRight,area.width()))
+        record = index.siblingAtColumn(0).data(Qt.UserRole) or {}
+        painter.save()
+        painter.setClipRect(option.rect)
+        selected = option.state & QStyle.State_Selected
+        painter.fillRect(option.rect, QColor('#EDF5F2' if selected else '#FFFFFF'))
+        if selected:
+            painter.fillRect(QRect(option.rect.topLeft(), QSize(3, 108)), QColor('#246E60'))
+        caption, tone = record.get('pipeline_badge') or ('', '')
+        font = QFont(option.font)
+        font.setPixelSize(12)
+        metrics = QFontMetrics(font)
+        title, pill, extra, progress = self.geometry(
+            option.rect, max(56, metrics.horizontalAdvance(caption)+16) if caption else 0)
+        title_font = QFont(font)
+        title_font.setPointSizeF(13.5 * 72 / painter.device().logicalDpiY())
+        title_font.setWeight(QFont.DemiBold)
+        painter.setFont(title_font)
+        painter.setPen(QColor('#243247'))
+        label = (record.get('copy_title') or '未填写标题').replace('\n', ' ')
+        painter.drawText(title, Qt.AlignVCenter, QFontMetrics(title_font).elidedText(label, Qt.ElideRight, title.width()))
+        painter.setFont(font)
+        if caption and pill.width() > 0:
+            bg, fg, border = CAPSULES[tone]
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setBrush(QColor(bg))
+            painter.setPen(QColor(border))
+            painter.drawRoundedRect(pill.adjusted(0, 0, -1, -1), 10, 10)
+            painter.setPen(QColor(fg))
+            painter.drawText(pill, Qt.AlignCenter, metrics.elidedText(caption, Qt.ElideRight, pill.width()-12))
         painter.setPen(QColor('#58677A'))
         mode='铺品' if record.get('mode')=='spread' else '怼款'
         status=record.get('task_category',record.get('publication_status','未发布'))
         status=TASK_LABELS.get(status,status)
-        lines=[f"{mode} · {status} · 成品 {record.get('result_count',0)}/{record.get('image_count',0)}",
-               record.get('pending_step') or index.siblingAtColumn(6).data() or '未处理',
-               ('本次清单 · ' if record.get('in_queue') else '')+(record.get('skill_status') or '任务 '+record.get('id','')[:8])]
-        for i,line in enumerate(lines):
-            painter.drawText(QRect(area.x(),area.y()+25+i*20,area.width(),20),Qt.AlignVCenter,
-                             option.fontMetrics.elidedText(line,Qt.ElideRight,area.width()))
+        counts = f"成品 {record.get('result_count',0)}/{record.get('image_count',0)} · {mode}"
+        subtitle = record.get('pipeline_progress') or record.get('pending_step') or status
+        for rect, label in ((extra, counts), (progress, subtitle)):
+            if rect.isValid():
+                painter.drawText(rect, Qt.AlignVCenter, metrics.elidedText(label, Qt.ElideRight, rect.width()))
+        painter.setPen(QColor('#EEF1F4'))
+        painter.drawLine(option.rect.bottomLeft(), option.rect.bottomRight())
         painter.restore()
 
-    def sizeHint(self, option, index):return QSize(210,102)
+    def sizeHint(self, option, index):return QSize(210,108)

@@ -141,8 +141,16 @@ def test_selected_accounts_versioning_retry_and_integrity(scene, tmp_path, monke
         distribution.distribute(*new_context, [c])
     confirm('缓慢缩小')
     assert distribution.last_dispatch(*new_context)[a['id']][a['folder']] == first['time']
+    assert production.list_drafts(track)[0]['task_category'] == '待发布'
     assert distribution.distribute(*new_context, [a])[0]['path'] != first['path']
+    assert production.list_drafts(track)[0]['task_category'] == '已分发'
     assert sent.is_dir()
+    with monkeypatch.context() as patch:
+        def fail_repeat(*args, **kwargs):
+            raise OSError('同步盘暂不可用')
+        patch.setattr(MobileDistribution, '_write_note', staticmethod(fail_repeat))
+        assert distribution.distribute(*new_context, [a])[0]['state'] == 'failed'
+    assert production.list_drafts(track)[0]['task_category'] == '已分发'
     (output/'01_MP.jpg').write_bytes(b'damaged')
     with pytest.raises(ValueError, match='重新确认'):
         distribution.distribute(*new_context, [c])

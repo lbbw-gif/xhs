@@ -25,8 +25,8 @@ def workspace(tmp_path):
 
 def finish_images(p):
     deadline=time.monotonic()+10
-    while (p.queue or p.runtime.running) and time.monotonic()<deadline:APP.processEvents();time.sleep(.01)
-    APP.processEvents();assert not p.queue and not p.runtime.running
+    while (p.queue or p.runtime.running or p.bulk.pending) and time.monotonic()<deadline:APP.processEvents();time.sleep(.01)
+    APP.processEvents();assert not p.queue and not p.runtime.running and not p.bulk.pending
 
 
 def test_title_line_cannot_scroll_out_of_view_after_preparing_new_package(workspace):
@@ -106,6 +106,42 @@ def test_explicit_use_current_copy_is_the_only_skip_path(workspace):
     p.confirm_generate.click();finish_images(p)
     rounds=p.jobs.rounds(p.batch['id'])
     assert len(rounds)==2 and all(r['kind']=='image' for r in rounds)
+
+
+@pytest.mark.parametrize('change', ['manual', 'sampled'])
+def test_current_title_can_be_confirmed_after_codex_copy_without_another_request(workspace, change):
+    _, host, ui, panel = workspace
+    panel.generate.click()
+    wait(panel.runtime)
+    batch = panel.batch['id']
+    copies = panel.jobs.copies(batch)
+    assert panel.candidate and panel.confirm_edited.isVisible()
+    if change == 'sampled':
+        from xhs_assistant.material_sampling import MaterialSampling
+        panel.confirm_candidate_only.click()
+        before = ui.copy.values()
+        sampler = MaterialSampling(ui.service)
+        candidate = sampler.candidate(ui.copy.track, ui.copy.key, 'title')
+        sampler.adopt(ui.copy.track, ui.copy.key, candidate)
+        ui.show_task()
+        settle(host)
+        expected = dict(before, title=candidate['values']['title'])
+    else:
+        before = ui.copy.values()
+        ui.copy.editors['title'].setPlainText('中' * 21)
+        assert ui.copy.flush()
+        assert panel.confirm_edited.isVisible() and not panel.confirm_edited.isEnabled()
+        ui.copy.editors['title'].setPlainText('手动修改的标题')
+        assert ui.copy.flush()
+        expected = dict(before, title='手动修改的标题')
+
+    assert ui.copy.values() == expected
+    assert panel.confirm_edited.isVisible() and panel.confirm_edited.isEnabled()
+    panel.confirm_edited.click()
+    assert panel.workflow_state()['copy'] and ui.copy.values() == expected
+    assert not panel.runtime.running and not panel.bulk.pending
+    assert [row['kind'] for row in panel.jobs.rounds(batch)] == ['copy']
+    assert [row['id'] for row in panel.jobs.copies(batch)] == [row['id'] for row in copies]
 
 
 def test_edit_during_redo_keeps_queue_and_requires_only_copy_reconfirmation(workspace):
@@ -190,6 +226,54 @@ def test_removing_cover_reuses_remaining_candidate_after_reload(workspace, alrea
     assert [r['id'] for r in p.jobs.rounds(key)] == round_ids
     QTest.mouseClick(p.flow.primary, Qt.LeftButton)
     assert p.flow.index == 2
+
+
+@pytest.mark.parametrize('change', ['remove_before_start', 'remove_during_queue', 'replace_reference',
+                                    'replace_reference_with_candidate'])
+def test_single_generation_reuses_deleted_subset_or_rebuilds_replaced_package(workspace, change):
+    _, _, ui, panel = workspace
+    candidate = change == 'replace_reference_with_candidate'
+    replacing = change.startswith('replace_reference')
+    if candidate:
+        panel.generate.click()
+        wait(panel.runtime)
+        expected_title = panel.candidates['title'].toPlainText()
+    else:
+        panel.confirm_current_copy()
+        panel.new_batch()
+    old = panel.batch['id']
+    first, second = [slot['id'] for slot in panel.slots]
+    track, draft = ui.copy.track, ui.copy.key
+
+    if change == 'remove_during_queue':
+        panel.confirm_generate.click()
+        assert panel.runtime.running and panel.queue == [second]
+    detail = ui.service.detail(track, draft)
+    if replacing:
+        ui.service.change_reference(track, draft, detail['draft']['revision'], detail['source']['id'],
+                                    [slot['source_asset_id'] for slot in reversed(panel.slots)])
+    else:
+        ui.service.set_active(track, draft, detail['draft']['revision'],
+                              second if change == 'remove_during_queue' else first, False)
+    ui.render_detail(ui.service.detail(track, draft))
+    assert panel.workflow_state()['reviewing' if candidate else 'copy']
+    if change != 'remove_during_queue':
+        panel.confirm_generate.click()
+    finish_images(panel)
+    batch = panel.batch['id']
+    assert not panel.action_error
+    if replacing:
+        assert batch != old and not panel.jobs.batch(old)['active']
+        expected = [slot['id'] for slot in panel.slots]
+        assert first not in expected and second not in expected
+    else:
+        assert batch == old
+        expected = [first if change == 'remove_during_queue' else second]
+    assert [record['slot_id'] for record in panel.jobs.rounds(batch)] == expected
+    assert all(record['state'] == 'succeeded' for record in panel.jobs.rounds(batch))
+    assert panel.workflow_state()['ready']
+    if candidate:
+        assert panel.workflow_state()['copy'] and ui.copy.values()['title'] == expected_title
 
 
 @pytest.mark.parametrize('mode',['merged_observations','blank_observation','extra_observation'])

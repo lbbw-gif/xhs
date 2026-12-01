@@ -1,3 +1,5 @@
+from math import asin, cos, radians, sin, sqrt
+from dataclasses import asdict
 from queue import Queue
 from sqlite3 import OperationalError
 
@@ -5,8 +7,39 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QWidget
 
 from test_production_ui import APP
+from test_codex_formal import sample
 from xhs_assistant import capture_location_ui as ui
+from xhs_assistant import photo_location
 from xhs_assistant.photo_location import PhotoLocation
+
+
+def test_pin_live_anchor_replaces_legacy_null_and_retains_pinned_address(sample):
+    _, library, track, draft = sample
+    library.db.set('photo_location:' + draft, 'null')
+    anchor = PhotoLocation(120.16, 30.26, '测试统一地址')
+    photo_location.save_default_anchor(library, anchor)
+    assert photo_location.pin_live_anchor(library, track, draft) == asdict(anchor)
+    photo_location.save_default_anchor(library, PhotoLocation(121.0, 30.0, '之后更换的统一地址'))
+    assert photo_location.note_anchor(library, draft) == asdict(anchor)
+    assert photo_location.pin_live_anchor(library, track, draft) == asdict(anchor)
+
+
+def test_live_pick_points_are_stable_per_image_and_within_200_metres(monkeypatch):
+    anchor = dict(lng=120.16, lat=30.26, address='统一地址')
+    points = []
+
+    def resolve(lng, lat, key):
+        points.append((lng, lat))
+        return PhotoLocation(lng, lat, '附近地址')
+
+    monkeypatch.setattr(photo_location, 'resolve_address', resolve)
+    for index in [*range(64), 0]:
+        photo_location.locate_image(anchor, 'test-note', {'id': str(index), 'adopted_version_id': 'test'}, 'offline')
+    assert len(set(points)) == 64 and points[0] == points[-1]
+    for lng, lat in points:
+        d_lat, d_lng = radians(lat - anchor['lat']), radians(lng - anchor['lng'])
+        arc = sqrt(sin(d_lat / 2) ** 2 + cos(radians(lat)) * cos(radians(anchor['lat'])) * sin(d_lng / 2) ** 2)
+        assert 2 * 6371008.8 * asin(arc) <= 200
 
 
 def test_picker_reopens_with_new_key_and_reports_database_failure(monkeypatch):
