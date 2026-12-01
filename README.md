@@ -32,7 +32,7 @@ powershell -ExecutionPolicy Bypass -File scripts/test.ps1
 powershell -ExecutionPolicy Bypass -File scripts/build.ps1
 ```
 
-启动时可用 `--data-dir` 指定资料目录，或用 `--self-test` 指定全新目录做隔离启动检查。相关规则集中在 [开发隔离与测试规范](docs/开发隔离与测试规范.md)。
+启动时可用 `--data-dir` 指定资料目录，或用 `--self-test` 指定全新目录做隔离启动检查。
 
 本机升级交付使用 `scripts/build.ps1`，打包时会沿用上一次交付的资料目录，双击新版即可继续使用原有资料。交付临时构建时，也要核验新版 EXE 同目录的 `settings.json` 指向原资料库，再更新 `artifacts/latest-build.json`。
 
