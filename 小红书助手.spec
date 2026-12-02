@@ -3,7 +3,6 @@ import os
 import sys
 import ssl
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 # Apply isolation inside the build interpreter as well: launcher environments can
 # replace the PATH supplied by PowerShell before PyInstaller starts. Host image
@@ -26,9 +25,9 @@ live_datas = [
     (str(root / 'scripts/xiaomi_17_pro_camera_presets.json'), 'presets'),
     (str(root / 'scripts/honor_rea_an00_camera_presets.json'), 'presets'),
 ]
-a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=collect_data_files('DrissionPage') + runtime_datas + live_datas + [('edge-qianfan', 'edge-qianfan')], hiddenimports=collect_submodules('xhs_assistant.caopanshou_core'),
+a = Analysis(['main_manual.py' if os.environ.get('XHS_MANUAL_NOTES') == '1' else 'main.py'], pathex=[], binaries=[], datas=runtime_datas + live_datas + [('edge-qianfan', 'edge-qianfan')], hiddenimports=[],
              hookspath=[], hooksconfig={}, runtime_hooks=[],
-             excludes=['xhs_assistant.vl_core', 'xhs_assistant.vl_publication', 'xhs_assistant.vl_simulation', 'DrissionRecord', 'DrissionGet', 'pytest', 'tkinter', 'playwright'])
+             excludes=['pytest', 'tkinter', 'playwright', 'numpy', 'lxml'])
 pyz = PYZ(a.pure)
 app_name = os.environ.get('XHS_PACKAGE_NAME', '小红书助手')
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name=app_name,
