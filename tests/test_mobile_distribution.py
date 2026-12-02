@@ -10,6 +10,68 @@ from xhs_assistant.note_android_live import NoteAndroidLive
 from xhs_assistant.review import Review
 
 
+def test_legacy_web_occupancy_does_not_block_restarted_mobile_and_qianfan_workflow(scene):
+    from xhs_assistant.library import Library, encode, now
+    from xhs_assistant.publication_history import PublicationHistory
+    from xhs_assistant.qianfan import Qianfan
+    from xhs_assistant.storage import Runtime
+
+    runtime, library, _, processing, track, draft, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    motion = '缓慢放大'
+    live_ready(library, track, draft, motion)
+    review = Review(library)
+    snapshot = review.preview(track, draft)['snapshot']
+    review.finish(track, draft, snapshot['image_revision'], snapshot['copy_revision'], live_motion=motion)
+    phone = MobileDistribution(library).save_account('隔离手机')
+    note_id = 'a' * 24
+    published = '2026-11-19T12:00:00+08:00'
+    stamp = now()
+
+    def seed(c):
+        c.execute('INSERT INTO track_browser_bindings VALUES (?,7)', (track,))
+        c.execute("INSERT INTO browser_fill_attempts VALUES ('old-attempt',?,?,'running','','','{}',?,?)",
+                  (draft, encode(snapshot), stamp, stamp))
+        c.execute("INSERT INTO publication_plans VALUES ('old-plan',?,'running',1,1,0,0,0,0,?,?)",
+                  (track, stamp, stamp))
+        c.execute("INSERT INTO publication_plan_windows(plan_id,sequence,position,quantity) VALUES ('old-plan',7,0,1)")
+        c.execute("""INSERT INTO publication_plan_items VALUES
+            ('old-item','old-plan',?,7,0,?,'running','old-attempt','')""", (draft, encode(snapshot)))
+        c.execute("INSERT INTO publication_execution_owner VALUES (1,'old-plan')")
+        c.execute("INSERT INTO publication_reservations VALUES (?,'old-item')", (draft,))
+        c.execute('INSERT INTO publication_queue VALUES (?,?)', (draft, stamp))
+        c.execute('INSERT INTO qianfan_notes VALUES (?,?,?,?,?,NULL)', (note_id, '123', '测试账号', '标题', published))
+        c.execute('INSERT INTO qianfan_products VALUES (?,?)', (note_id, '1'))
+
+    library.db.submit(seed).result()
+    root = runtime.root
+    runtime.close()
+    for first_open in (True, False):
+        reopened = Runtime(root)
+        try:
+            library = Library(reopened)
+            assert library.query('SELECT * FROM publication_reservations') == []
+            assert library.query('SELECT * FROM publication_execution_owner') == []
+            assert library.query('SELECT id,state FROM browser_fill_attempts') == [
+                {'id': 'old-attempt', 'state': 'interrupted'}]
+            assert library.query('SELECT track_id,sequence FROM track_browser_bindings') == [
+                {'track_id': track, 'sequence': 7}]
+            mobile = MobileDistribution(library)
+            assert mobile.ready(track, draft, motion)
+            if first_open:
+                delivered, = mobile.distribute(track, draft, motion, [phone])
+                assert delivered['state'] == 'written', delivered.get('error')
+                assert (Path(delivered['path']) / '01_MP.jpg').is_file()
+                Qianfan(library).manual(note_id, draft)
+            records = PublicationHistory(library).list(track)
+            assert [(row['note_id'], row['draft_id'], row['status']) for row in records] == [
+                (note_id, draft, '已发布')]
+            assert library.query('SELECT draft_id FROM publication_queue') == [{'draft_id': draft}]
+            assert not library.query('PRAGMA foreign_key_check')
+        finally:
+            reopened.close()
+
+
 def test_backup_restores_confirmed_live_files_and_phone_readiness(scene, tmp_path, monkeypatch):
     from xhs_assistant import importers
     from xhs_assistant.library import Library, sha

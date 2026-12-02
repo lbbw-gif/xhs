@@ -1,23 +1,22 @@
 import json
 from PySide6.QtGui import QFont, QFontDatabase
 from test_image_processing import scene
-from test_caopanshou_publication import ready as approve
 from tests.test_production_ui import APP,settle
 from xhs_assistant.app import MainWindow
-from xhs_assistant.review import Review
 
 
 def test_publication_history_layout_filters_and_directory_change(scene,tmp_path):
     QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc')
     APP.setFont(QFont('Microsoft YaHei',10))
-    approve(scene);_,lib,_,_,track,key,_=scene
+    runtime,lib,_,_,track,key,_=scene
     account={'base_url':'http://127.0.0.1:54345','sequence':4,'profile_id':'legacy-profile-only',
              'account_id':'offline-account','account_name':'离线示例账号'}
-    w=MainWindow(scene[0]);h=w.library
+    w=MainWindow(runtime);h=w.library
     try:
         settle(h);h.refresh_all(track);settle(h)
         w.show()
-        snapshot=Review(lib).preview(track,key)['snapshot'];snapshot['account']=account
+        snapshot = {'account': account, 'copy': {'title': '历史笔记'},
+                    'product': {'external_id': '1', 'name': '测试商品'}}
         def add(c):
             c.execute('INSERT INTO browser_fill_attempts VALUES (?,?,?,?,?,?,?,?,?)',
                 ('layout-success',key,json.dumps(snapshot),'filled','发布结果：succeeded','离线示例','{}','2026-10-02T10:38:00+00:00','2026-10-02T10:38:01+00:00'))

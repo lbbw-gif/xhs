@@ -15,7 +15,6 @@ from .importers import Candidate, ImageInput, sha
 from .note_android_live import DEFAULT_MOTION, NoteAndroidLive, tool_paths
 from .mobile_distribution import MobileDistribution
 from .production import Production
-from .publication_plan import PublicationPlan
 from .review import Review
 
 
@@ -93,16 +92,14 @@ def run(library):
         processing.run(jobs, settings, runner=synthetic_cleanup)
         snapshot = review.preview(track, key)["snapshot"]
         review.approve(track, key, snapshot)
-        PublicationPlan(library).add(track, [key])
-        before = library.query("SELECT * FROM publication_queue")
         assets = {row["path"]: row["sha256"] for row in library.query("SELECT path,sha256 FROM assets")}
         service = NoteAndroidLive(library, key)
         output, reused, count = service.generate(track, DEFAULT_MOTION, lambda *_: None)
         if reused or count != len(files) or review.preview(track, key)["snapshot"] != snapshot:
             raise ValueError("安卓实况自检的图片数量或成稿快照不一致。")
-        if library.query("SELECT * FROM publication_queue") != before or not all(
+        if not all(
                 sha(library.root / path) == digest for path, digest in assets.items()):
-            raise ValueError("安卓实况自检发现发布清单或素材已变化。")
+            raise ValueError("安卓实况自检发现素材已变化。")
         if service.generate(track, DEFAULT_MOTION, lambda *_: None) != (output, True, count):
             raise ValueError("安卓实况自检未复用已验证成品。")
         paths = service.current_files([row["version_id"] for row in snapshot["images"]],

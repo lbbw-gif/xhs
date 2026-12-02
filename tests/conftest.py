@@ -12,23 +12,6 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def browser_offline_boundary(monkeypatch):
-    import DrissionPage
-    def denied(*args, **kwargs):
-        raise AssertionError('普通测试禁止真实浏览器和系统剪贴板操作')
-    for name in ('Chromium', 'ChromiumPage', 'WebPage'):
-        monkeypatch.setattr(DrissionPage, name, denied)
-    try:
-        import pyperclip
-    except ImportError:
-        pass
-    else:
-        monkeypatch.setattr(pyperclip, 'copy', denied)
-
-
-
-
-@pytest.fixture(autouse=True)
 def dispose_qt_test_windows_on_gui_thread():
     """Closed test windows must not survive to a later worker's cyclic GC."""
     import gc
@@ -56,8 +39,6 @@ def offline_test_boundary():
     # Spawned external-service workers must inherit the same no-network boundary.
     monkeypatch.setenv('XHS_OFFLINE_SERVICES','1')
     original_connect = socket.socket.connect
-    original_getaddrinfo = socket.getaddrinfo
-    from DrissionPage import WebPage as original_webpage
     def owned_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
         # Windows asyncio needs a self-pipe. Only connect the sockets made here;
         # never whitelist arbitrary localhost ports or temporarily lift the gate.
@@ -96,6 +77,7 @@ def offline_test_boundary():
             monkeypatch.setattr(cls, method, denied)
 
     from offline_browser import OfflineHarness
-    yield OfflineHarness(original_launch, original_persistent, original_cdp,
-                         original_connect, original_getaddrinfo, original_webpage)
-    monkeypatch.undo()
+    try:
+        yield OfflineHarness(original_launch, original_persistent, original_cdp)
+    finally:
+        monkeypatch.undo()

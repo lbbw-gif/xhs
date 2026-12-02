@@ -209,7 +209,7 @@ def test_track_manager_omits_legacy_binding_controls(tmp_path):
     try:
         settle(host)
         track = host.service.save_track('测试赛道')
-        host.service.bind_track_browsers(track, [7])
+        host.service.db.submit(lambda c: c.execute('INSERT INTO track_browser_bindings VALUES (?,?)', (track, 7))).result()
         host.refresh_all(track)
         settle(host)
         assert host.navigate('管理赛道')

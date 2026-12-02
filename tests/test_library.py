@@ -238,18 +238,12 @@ def test_full_cleanup_notes_versions_assets_and_track(lib,tmp_path):
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 
-def test_track_browser_binding_exclusive_persistent_and_deleted_with_track(lib):
-    first=lib.save_track('第一');second=lib.save_track('第二')
-    lib.bind_track_browsers(first,[7])
-    with pytest.raises(ValueError,match='其他赛道'):lib.bind_track_browsers(second,[7])
-    lib.bind_track_browsers(second,[8])
-    assert lib.track_browser_sequences(first)==[7] and lib.track_browser_sequences(second)==[8]
-    assert all('browser_sequence' not in r for r in lib.track_overview())
-    for value in (0,-1,True,'7',2147483648):
-        with pytest.raises(ValueError):lib.bind_track_browsers(first,[value])
-    lib.bind_track_browsers(first,[])
-    assert lib.track_browser_sequences(first) == []
+def test_delete_track_cleans_legacy_binding_and_empty_plan(lib):
+    second = lib.save_track('历史赛道')
+    assert all('browser_sequence' not in row for row in lib.track_overview())
+
     def seed_empty_plan(c):
+        c.execute('INSERT INTO track_browser_bindings VALUES (?,?)', (second, 8))
         c.execute("INSERT INTO publication_plans VALUES ('legacy',?,'paused',1,1,0,0,0,0,'now','now')", (second,))
         c.execute("INSERT INTO publication_plan_windows(plan_id,sequence,position,quantity) VALUES ('legacy',8,0,0)")
         c.execute("INSERT INTO publication_execution_owner VALUES (1,'legacy')")
@@ -270,13 +264,13 @@ def test_browser_binding_schema_upgrade_and_backup_restore(tmp_path):
     runtime.close()
     runtime=Runtime(tmp_path/'old');lib=Library(runtime)
     try:
-        assert lib.track_browser_sequences(track) == []
-        lib.bind_track_browsers(track,[12])
+        assert lib.query('SELECT * FROM track_browser_bindings') == []
+        lib.db.submit(lambda c: c.execute('INSERT INTO track_browser_bindings VALUES (?,?)', (track, 12))).result()
         backup=tmp_path/'binding.zip';lib.backup(backup)
         Library.restore(backup,tmp_path/'restored')
     finally:runtime.close()
     runtime=Runtime(tmp_path/'restored')
-    try:assert Library(runtime).track_browser_sequences(track)==[12]
+    try:assert Library(runtime).query('SELECT * FROM track_browser_bindings') == [{'track_id': track, 'sequence': 12}]
     finally:runtime.close()
 
 

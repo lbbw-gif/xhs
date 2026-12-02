@@ -1,6 +1,5 @@
 import json
 from pathlib import Path
-from threading import Event
 import pytest
 from PIL import Image
 from xhs_assistant import manual_notes
@@ -9,14 +8,11 @@ from xhs_assistant.library import Library,sha
 from xhs_assistant.production import Production
 from xhs_assistant.skill_jobs import SkillJobs
 from xhs_assistant.review import Review
-from xhs_assistant.publication import Publication
-from xhs_assistant.publication_plan import PublicationPlan
-from xhs_assistant.caopanshou_publication import task_fields,FillError
-from xhs_assistant.publication_simulation import SimulatedPublisher,SIMULATED_ACCOUNT
+from xhs_assistant.mobile_distribution import MobileDistribution
 from xhs_assistant.image_processing import ImageProcessing,default_settings
 from test_skill_jobs import result
 from test_image_processing import success_runner
-from content_fixtures import reviewed
+from content_fixtures import live_ready, reviewed
 
 
 @pytest.fixture
@@ -32,7 +28,7 @@ def manual(tmp_path,monkeypatch):
     runtime.close()
 
 
-def test_reference_generation_clean_approve_publish_without_product(manual):
+def test_reference_generation_clean_approve_and_distribute_without_product(manual):
     lib,t,d,photo,tmp=manual;s=SkillJobs(lib)
     batch=s.prepare(t,d,{'instructions':'保留主体，背景改浅色','product_paths':[]})
     request=json.loads(batch['request'])
@@ -49,25 +45,24 @@ def test_reference_generation_clean_approve_publish_without_product(manual):
     processor.run(jobs['jobs'],settings,runner=success_runner)
     review=Review(lib);preview=review.preview(t,d)
     assert not preview['errors']
-    review.approve(t,d,preview['snapshot']);PublicationPlan(lib).add(t,[d])
-    service=Publication(lib);attempt=service.prepare(t,d,SIMULATED_ACCOUNT)
-    class Adapter(SimulatedPublisher):
-        def execute(self,fields,*a,**kw):
-            assert fields.product_id is None and fields.title=='手动标题'
-            return super().execute(fields,*a,**kw)
-    service.run(attempt,Adapter(),Event())
-    assert lib.query('SELECT state FROM publication_records')[0]['state']=='succeeded'
+    snapshot = preview['snapshot']
+    assert snapshot['publication_mode'] == 'manual_no_product'
+    motion = '缓慢放大'
+    live_ready(lib, t, d, motion)
+    review.finish(t, d, snapshot['image_revision'], snapshot['copy_revision'], live_motion=motion)
+    mobile = MobileDistribution(lib)
+    phone = mobile.save_account('隔离账号')
+    result_row, = mobile.distribute(t, d, motion, [phone])
+    assert result_row['state'] == 'written', result_row.get('error')
+    text = (Path(result_row['path']) / '发布文案.txt').read_text(encoding='utf-8-sig')
+    assert text.splitlines() == ['手动标题', '', '手动正文', '', '#日常']
     archive=tmp/'manual.zip';lib.backup(archive);Library.restore(archive,tmp/'restored')
     restored=Runtime(tmp/'restored');restored.close()
 
 
-def test_mode_cannot_leak_to_regular_publishing(manual,monkeypatch):
-    lib,t,d,*_=manual
-    snapshot=Review(lib).preview(t,d)['snapshot'];snapshot['account']=SIMULATED_ACCOUNT
-    paths=Publication(lib).files(snapshot)
-    assert task_fields(snapshot,paths).product_id is None
+def test_regular_edition_rejects_manual_database(manual,monkeypatch):
+    lib, *_ = manual
     monkeypatch.setattr(manual_notes,'ENABLED',False)
-    with pytest.raises(FillError,match='手动笔记版'):task_fields(snapshot,paths)
     with pytest.raises(ValueError,match='手动笔记版'):Runtime(lib.root)
 
 

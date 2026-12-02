@@ -34,8 +34,8 @@ def test_delete_tasks_cleans_plan_and_unlocks_product_preserving_files(setup):
     keys=create(s,track,product,2)
     detail=s.detail(track,keys[0])
     s.import_images(track,keys[0],detail['draft']['revision'],photos[:1])
-    from xhs_assistant.publication_plan import PublicationPlan
-    PublicationPlan(lib).add(track,keys)
+    lib.db.submit(lambda c: c.executemany(
+        'INSERT INTO publication_queue VALUES (?,?)', [(key, 'now') for key in keys])).result()
     assets=lib.query('SELECT * FROM assets');notes=lib.list_notes(track)
     files={str(p):p.read_bytes() for p in lib.paths([a['id'] for a in assets])}
     with pytest.raises(ValueError):s.delete_tasks(other,keys)
@@ -86,6 +86,7 @@ def test_backup_and_reopen_release_legacy_ownership_preserving_receipts(setup, t
     snapshot = dict(draft_id=pending, track_id=track, product={'id': product}, images=[])
 
     def seed(c):
+        c.execute('INSERT INTO track_browser_bindings VALUES (?,?)', (track, 7))
         c.execute("INSERT INTO browser_fill_attempts VALUES ('attempt',?,?,'running','','','{}','now','now')",
                   (pending, json.dumps(snapshot)))
         c.executemany("INSERT INTO publication_records VALUES (?,?,?,'{}','now')",
@@ -109,7 +110,8 @@ def test_backup_and_reopen_release_legacy_ownership_preserving_receipts(setup, t
             assert restored.query('SELECT * FROM publication_records ORDER BY id') == evidence
             assert restored.query('SELECT * FROM publication_reservations') == []
             assert restored.query('SELECT * FROM publication_execution_owner') == []
-            assert restored.query('SELECT state FROM browser_fill_attempts') == [{'state': 'interrupted'}]
+            assert restored.query('SELECT id,state FROM browser_fill_attempts') == [{'id': 'attempt', 'state': 'interrupted'}]
+            assert restored.query('SELECT track_id,sequence FROM track_browser_bindings') == [{'track_id': track, 'sequence': 7}]
             assert restored.query('SELECT state,revision FROM publication_plans') == [{'state': 'paused', 'revision': 2}]
             assert restored.query('SELECT state FROM publication_plan_items') == [{'state': 'uncertain'}]
             assert restored.query('PRAGMA foreign_key_check') == []
@@ -118,6 +120,73 @@ def test_backup_and_reopen_release_legacy_ownership_preserving_receipts(setup, t
             assert {r['record_id'] for r in PublicationHistory(restored).list(track, state='')} == {'attempt', 'published'}
         finally:
             runtime.close()
+
+
+def test_schema16_upgrade_keeps_legacy_queue_receipts_and_binding_conflicts(setup):
+    lib, production, track, other, product, _ = setup
+    draft, = create(production, track, product)
+
+    def seed(c):
+        c.execute('INSERT INTO publication_queue VALUES (?,?)', (draft, 'now'))
+        c.execute("INSERT INTO publication_records VALUES ('receipt',?,'failed','{}','now')", (draft,))
+        c.executemany('INSERT INTO track_browser_bindings VALUES (?,7)', [(track,), (other,)])
+
+    lib.db.submit(seed).result()
+    root = lib.runtime.root
+    lib.runtime.close()
+    with sqlite3.connect(root / 'xhs.sqlite3') as c:
+        for table in ('publication_execution_owner', 'publication_item_images', 'publication_draft_targets',
+                      'publication_reservations', 'publication_plan_items', 'publication_plan_windows',
+                      'publication_plans', 'note_field_sampling'):
+            c.execute(f'DROP TABLE {table}')
+        c.execute('PRAGMA user_version=16')
+
+    runtime = Runtime(root)
+    try:
+        restored = Library(runtime)
+        assert runtime.db.health().result()['schema_version'] == SCHEMA_VERSION
+        assert restored.query('SELECT draft_id FROM publication_queue') == [{'draft_id': draft}]
+        assert restored.query('SELECT id FROM publication_records') == [{'id': 'receipt'}]
+        assert {r['track_id'] for r in restored.query('SELECT track_id FROM track_browser_bindings WHERE sequence=7')} == {track, other}
+        assert not restored.query('SELECT * FROM publication_plans')
+        assert not restored.query('PRAGMA foreign_key_check')
+        assert list((root / 'backups').glob(f'before-v{SCHEMA_VERSION}-*.sqlite3'))
+    finally:
+        runtime.close()
+
+
+def test_restore_rejects_rehashed_corrupt_legacy_attempt(setup, tmp_path):
+    from contextlib import closing
+    from hashlib import sha256
+    from xhs_assistant.library import encode
+    from xhs_assistant.operation_log import safe_text
+
+    lib, production, track, _, product, _ = setup
+    draft, = create(production, track, product)
+    snapshot = encode(dict(draft_id=draft, track_id=track, product={'id': product}, images=[]))
+    lib.db.submit(lambda c: c.execute(
+        "INSERT INTO browser_fill_attempts VALUES ('old-attempt',?,?,'filled','','','{}','now','now')",
+        (draft, snapshot))).result()
+    archive = tmp_path / 'good.zip'
+    lib.backup(archive)
+    with ZipFile(archive) as z:
+        members = {name: z.read(name) for name in z.namelist()}
+    database = tmp_path / 'corrupt.sqlite3'
+    database.write_bytes(members['xhs.sqlite3'])
+    with closing(sqlite3.connect(database)) as c, c:
+        c.create_function('log_safe', 1, safe_text, deterministic=True)
+        c.execute("UPDATE browser_fill_attempts SET snapshot=json_set(snapshot,'$.track_id','wrong')")
+    members['xhs.sqlite3'] = database.read_bytes()
+    manifest = json.loads(members['manifest.json'])
+    manifest['files']['xhs.sqlite3'] = sha256(members['xhs.sqlite3']).hexdigest()
+    members['manifest.json'] = encode(manifest)
+    corrupted = tmp_path / 'corrupt.zip'
+    with ZipFile(corrupted, 'w', ZIP_DEFLATED) as z:
+        for name, content in members.items():
+            z.writestr(name, content)
+    with pytest.raises(ValueError, match='填写快照'):
+        Library.restore(corrupted, tmp_path / 'rejected')
+    assert (tmp_path / 'rejected' / 'RESTORE_FAILED.txt').is_file()
 
 
 def test_qianfan_daily_dispatch_migration_keeps_legacy_evidence(setup, tmp_path):

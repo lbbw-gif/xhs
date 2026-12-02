@@ -82,34 +82,6 @@ class Library:
             c.execute('DELETE FROM tracks WHERE id=?',(track,))
         with self.lock:self.db.submit(delete).result()
 
-    def bind_track_browsers(self, track, sequences):
-        if any(type(v) is not int or not 0<v<=2147483647 for v in sequences) or len(sequences)>100:
-            raise ValueError('请输入最多 100 个正整数窗口序号。')
-        sequences=sorted(set(sequences))
-        def save(c):
-            c.execute('BEGIN IMMEDIATE')
-            if not c.execute('SELECT 1 FROM tracks WHERE id=?',(track,)).fetchone():raise ValueError('赛道不存在。')
-            previous={r[0] for r in c.execute('SELECT sequence FROM track_browser_bindings WHERE track_id=?',(track,))}
-            if previous == set(sequences):
-                return
-            for sequence in set(sequences)-previous:
-                if c.execute('SELECT 1 FROM track_browser_bindings WHERE sequence=? AND track_id!=?',(sequence,track)).fetchone():
-                    raise ValueError('窗口已属于其他赛道，请先解除原归属。')
-            if c.execute("SELECT 1 FROM publication_plans WHERE track_id=? AND started=1 AND state NOT IN ('completed','cancelled')",(track,)).fetchone():
-                raise ValueError('该赛道有已开始的发布计划，请结束后修改窗口归属。')
-            c.execute('DELETE FROM track_browser_bindings WHERE track_id=?',(track,))
-            c.executemany('INSERT INTO track_browser_bindings VALUES (?,?)',[(track,v) for v in sequences])
-        self.db.submit(save).result()
-
-    def track_browser_sequences(self, track):
-        return [r['sequence'] for r in self.query('SELECT sequence FROM track_browser_bindings WHERE track_id=? ORDER BY sequence',(track,))]
-
-    def track_browser_conflicts(self):
-        return self.query('''SELECT b.sequence,b.track_id,t.name FROM track_browser_bindings b
-            JOIN tracks t ON t.id=b.track_id WHERE b.sequence IN
-            (SELECT sequence FROM track_browser_bindings GROUP BY sequence HAVING count(*)>1)
-            ORDER BY b.sequence,t.name''')
-
     def save_shop(self, name):
         if not name.strip(): raise ValueError('请输入店铺名称。')
         self.db.submit(lambda c:c.execute('UPDATE shops SET name=?',(name.strip(),))).result()

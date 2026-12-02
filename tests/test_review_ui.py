@@ -1,16 +1,14 @@
 """The task workspace replaces the separate finished-note page."""
 from threading import Event
 from uuid import uuid4
-import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPushButton
 from tests.test_production_ui import APP, seed, settle
 from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
 from xhs_assistant.production import Production
-from xhs_assistant.publication_plan import PublicationPlan
 from xhs_assistant.qianfan import Qianfan
-from xhs_assistant.library import Library, now
+from xhs_assistant.library import now
 
 
 def test_switch_keeps_page_enabled_and_discards_outgoing_detail(tmp_path, monkeypatch):
@@ -65,21 +63,3 @@ def test_category_filters_follow_publication_receipts(tmp_path):
         host.tabs.setCurrentWidget(ui);window.show();APP.processEvents()
         assert not any(b.isVisible() and b.text() in ('图片版本','将此结果设为当前图片','完成制作并入库','加入本次清单','移出清单') for b in ui.findChildren(QPushButton))
     finally:window.close();host.close_service()
-
-
-def test_queue_checks_repeat_and_uncertain_and_survives_backup(tmp_path):
-    runtime=Runtime(tmp_path/'data');lib=Library(runtime);plan=PublicationPlan(lib);p=Production(lib)
-    try:
-        track=lib.save_track('测试');product=lib.save_product(track,'x')
-        keys=p.create_plan(p.preview(track,product,'boost',None,2))
-        lib.db.submit(lambda c:c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',(uuid4().hex,keys[0],'succeeded','test',now()))).result()
-        with pytest.raises(ValueError,match='已经|已发布'):plan.add(track,keys)
-        assert lib.query('SELECT * FROM publication_queue')==[]
-        plan.add(track,keys,[keys[0]])
-        lib.db.submit(lambda c:c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',(uuid4().hex,keys[1],'uncertain','test',now()))).result()
-        with pytest.raises(ValueError,match='待核实'):plan.add(track,[keys[1]])
-        archive=tmp_path/'backup.zip';lib.backup(archive);Library.restore(archive,tmp_path/'restored')
-        other=Runtime(tmp_path/'restored')
-        try:assert len(Library(other).query('SELECT * FROM publication_queue'))==2
-        finally:other.close()
-    finally:runtime.close()

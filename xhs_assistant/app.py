@@ -126,9 +126,6 @@ def main(argv=None) -> int:
             except Exception as exc:
                 media_worker_ready = False
                 media_worker_error = str(exc)
-            from .caopanshou_core import BLOCKED_REASON
-            from .caopanshou_core.entry import execute
-            core_contract_ready = callable(execute)
             elapsed = {"ticks": 0}
             def finish_test():
                 elapsed["ticks"] += 1
@@ -137,7 +134,7 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and core_contract_ready and ai_worker_ready and media_worker_ready
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and ai_worker_ready and media_worker_ready
                 live_check = {}
                 if args.self_test_live:
                     try:
@@ -151,18 +148,12 @@ def main(argv=None) -> int:
                     "edition": "manual-notes" if manual_notes.ENABLED else "standard",
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
-                    "core_contract_ready": core_contract_ready,
                     "ai_worker_ready": ai_worker_ready,
                     "ai_worker_error": ai_worker_error,
                     "media_worker_ready": media_worker_ready,
                     "media_worker_error": media_worker_error,
-                    "browser_driver_ready": core_contract_ready,
-                    "publication_ready": core_contract_ready,
-                    "publication_blocked_reason": BLOCKED_REASON,
-                    "clipboard_input_ready": False,
-                    "input_mode": "caopanshou",
                     "android_live": live_check,
-                    "boundary": "只证明基础启动与本地保存，不验证业务、外部 API 或真实发布",
+                    "boundary": "隔离自检覆盖基础启动、工作进程探测及所选本地流程",
                 })
                 window.close()
                 app.exit(0 if passed else 1)

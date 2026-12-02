@@ -1,89 +1,18 @@
 """Audited synthetic DOM harness. No account/profile/CDP endpoints are accepted."""
-from urllib.parse import urlsplit
 from contextlib import contextmanager
 from pathlib import Path
 import os
 import socket
 import time
 import re
-import weakref
-
-
-OWNED_CONTEXTS = weakref.WeakSet()
-
-
-class OfflineClipboard:
-    """Headless browser's clipboard, never the user's Windows clipboard."""
-    def __init__(self, page):
-        if page.context not in OWNED_CONTEXTS:
-            raise RuntimeError('Clipboard fixture requires an owned offline context')
-        self.page = page
-
-    def lease(self):
-        from contextlib import nullcontext
-        return nullcontext()
-
-    def write(self, text):
-        self.page.context.grant_permissions(['clipboard-read', 'clipboard-write'])
-        self.page.evaluate('(text)=>navigator.clipboard.writeText(text)', text)
-        return text
-
-    def matches(self, token):
-        # Chromium exposes Windows clipboard line endings as CRLF; compare
-        # the same text convention without ignoring any other content change.
-        actual = self.page.evaluate('()=>navigator.clipboard.readText()')
-        return actual.replace('\r\n', '\n') == token.replace('\r\n', '\n')
 
 
 class OfflineHarness:
     """Keep the ordinary gate closed; own every profile and endpoint we attach."""
-    def __init__(self, launch, persistent, cdp, connect=None, resolve=None, webpage=None):
+    def __init__(self, launch, persistent, cdp):
         self._launch = launch
         self._persistent = persistent
         self._cdp = cdp
-        self._socket_connect, self._resolve, self._webpage = connect, resolve, webpage
-
-    @contextmanager
-    def owned_drission(self, directory, *, headed=False):
-        """Attach only to the newly created profile's live DevTools endpoint.
-
-        Network gate remains closed for every other address, including Bit API.
-        This test helper accepts no endpoint, profile path, account or credentials.
-        """
-        import pytest
-        from xhs_assistant.caopanshou_core.existing_instance import existing_options
-        with self.owned_cdp(directory,headed=headed) as owned:
-            endpoint = urlsplit(owned.endpoint)
-            address = ('127.0.0.1', endpoint.port)
-            prior_connect, prior_resolve = socket.socket.connect, socket.getaddrinfo
-            active = [True]
-            def resolve(host, port, *args, **kw):
-                if active[0] and host == address[0] and str(port) == str(address[1]):
-                    return self._resolve(host, port, *args, **kw)
-                return prior_resolve(host, port, *args, **kw)
-            def connect(sock, target):
-                if active[0] and target == address:
-                    return self._socket_connect(sock, target)
-                return prior_connect(sock, target)
-            def connect_ex(sock, target):
-                try:
-                    connect(sock, target)
-                    return 0
-                except OSError as exc:
-                    return exc.errno
-            page = None
-            with pytest.MonkeyPatch.context() as patch:
-                patch.setattr(socket, 'getaddrinfo', resolve)
-                patch.setattr(socket.socket, 'connect', connect)
-                patch.setattr(socket.socket, 'connect_ex', connect_ex)
-                try:
-                    opts = existing_options().set_address(f'{address[0]}:{address[1]}')
-                    page = self._webpage(chromium_options=opts)
-                    yield page
-                finally:
-                    if page is not None:
-                        page.disconnect()
-                    active[0] = False
 
     def __call__(self, *args, **kwargs):
         return self._launch(*args, **kwargs)
@@ -150,7 +79,6 @@ def offline_args():
 
 
 def isolate_context(context):
-    OWNED_CONTEXTS.add(context)
     context.set_offline(True)
     context.route('**/*', lambda route: route.abort('blockedbyclient'))
     context.route_web_socket('**/*', lambda ws: None)
@@ -164,26 +92,11 @@ class OfflineBrowser:
     def new_context(self):
         context = self._browser.new_context(offline=True, service_workers='block',
                                             accept_downloads=False)
-        OWNED_CONTEXTS.add(context)
         context.route('**/*', lambda route: route.abort('blockedbyclient'))
         # A routed socket never connects unless connect_to_server is called.
         context.route_web_socket('**/*', lambda ws: None)
         context.add_init_script("window.WebSocket = class { constructor() { throw new Error('Offline test: WebSocket blocked'); } };")
         return context
-
-
-def serve_document(context, html):
-    # The production URL is only a DOM guard fixture. Never forward a request.
-    def handle(route):
-        request = route.request
-        url = urlsplit(request.url)
-        if (request.method == 'GET' and request.resource_type == 'document'
-                and url.scheme == 'https' and url.netloc == 'creator.xiaohongshu.com'
-                and url.path in ('/publish/publish', '/publish/update', '/publish/success', '/new/home')):
-            route.fulfill(content_type='text/html', body=html)
-        else:
-            route.abort('blockedbyclient')
-    context.route('**/*', handle)
 
 
 def launch_offline(pw, launch, executable, proxy_port):

@@ -1,28 +1,25 @@
-import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 
 import pytest
 
 from test_image_processing import scene
-from test_caopanshou_publication import ready as prepare_scene
-from xhs_assistant.publication import Publication
-from xhs_assistant.publication_simulation import SIMULATED_ACCOUNT
-
-def ready(scene):
-    prepare_scene(scene)
-    service=Publication(scene[1])
-    return service,service.prepare(scene[4],scene[5],SIMULATED_ACCOUNT)
-from xhs_assistant.operation_log import OperationLog, safe_text, format_rows
+from xhs_assistant.operation_log import OperationLog, format_rows
 from xhs_assistant.storage import Runtime
 
 
+def seed_legacy_attempt(runtime, key):
+    runtime.db.submit(lambda c: c.execute(
+        "INSERT INTO browser_fill_attempts VALUES ('legacy-attempt',?,'{}','running','准备填写','','{}','now','now')",
+        (key,))).result()
+
+
 def test_state_and_history_commit_together_and_repeated_checkpoints_deduplicate(scene):
-    service,attempt=ready(scene);db=scene[0].db;log=OperationLog(db)
-    key=attempt['snapshot']['draft_id']
+    runtime, _, _, _, _, key, _ = scene
+    seed_legacy_attempt(runtime, key)
+    db=runtime.db;log=OperationLog(db)
     def update(c):
-        c.execute("UPDATE browser_fill_attempts SET stage='上传图片' WHERE id=?",(attempt['id'],))
+        c.execute("UPDATE browser_fill_attempts SET stage='上传图片' WHERE id=?",('legacy-attempt',))
     old=log.read(key,source='浏览器填写').result()
     def rollback(c):update(c);raise ValueError('rollback')
     with pytest.raises(ValueError):db.submit(rollback).result()
@@ -51,7 +48,9 @@ def test_concurrent_logs_filters_pagination_and_redaction(tmp_path):
 
 
 def test_v8_migration_and_interrupted_job_are_traceable(scene):
-    service,attempt=ready(scene);runtime=scene[0];root=runtime.root;runtime.close()
+    runtime, _, _, _, _, key, _ = scene
+    seed_legacy_attempt(runtime, key)
+    root=runtime.root;runtime.close()
     with sqlite3.connect(root/'xhs.sqlite3') as c:
         for name, in c.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'operation_%'").fetchall():
             c.execute('DROP TRIGGER '+name)
@@ -60,7 +59,7 @@ def test_v8_migration_and_interrupted_job_are_traceable(scene):
         c.execute('DROP TABLE operation_events');(c.execute('DROP TABLE note_field_sampling'),c.execute('PRAGMA user_version=8'))
     r=Runtime(root)
     try:
-        rows=OperationLog(r.db).read(attempt['snapshot']['draft_id'],source='浏览器填写').result()
+        rows=OperationLog(r.db).read(key,source='浏览器填写').result()
         assert len(rows)==2
         assert any(row['stage'].startswith('历史状态') for row in rows)
         assert rows[0]['level']=='提醒'
