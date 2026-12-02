@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import sqlite3
+import re
+import shutil
 from contextlib import closing
 from zipfile import ZipFile, ZIP_DEFLATED
 from PIL import Image
@@ -17,6 +19,18 @@ from .storage import write_json, APP_ID, SCHEMA_VERSION
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def encode(value): return json.dumps(value, ensure_ascii=False)
+
+_XHS_NOTE_ID_RE = re.compile(r'^[a-f0-9]{24}$', re.IGNORECASE)
+_XHS_LINK_ID_RE = re.compile(r'/(?:explore|discovery/item)/([a-f0-9]{24})(?:[/?#]|$)', re.IGNORECASE)
+
+
+def _extract_peer_note_id(external_id='', link='', source_key=''):
+    for value in (external_id, source_key):
+        text = str(value or '').strip()
+        if _XHS_NOTE_ID_RE.fullmatch(text):
+            return text.lower()
+    match = _XHS_LINK_ID_RE.search(str(link or ''))
+    return match.group(1).lower() if match else ''
 
 def rows(conn, sql, args=()):
     cursor = conn.execute(sql,args)
@@ -62,6 +76,7 @@ class Library:
                       '(SELECT 1 FROM plan_items WHERE plan_id=production_plans.id)',(track,))
             c.execute('DELETE FROM copy_preferences WHERE track_id=?',(track,))
             c.execute('DELETE FROM track_browser_bindings WHERE track_id=?',(track,))
+            c.execute('DELETE FROM excluded_notes WHERE track_id=?',(track,))
             c.execute('DELETE FROM tracks WHERE id=?',(track,))
         with self.lock:self.db.submit(delete).result()
 
@@ -249,9 +264,17 @@ class Library:
         if not keys:raise ValueError('请先勾选对标笔记。')
         def delete(c):
             c.execute('BEGIN IMMEDIATE')
+            note_rows = []
             for key in keys:
-                if not c.execute('SELECT 1 FROM notes WHERE id=? AND track_id=?',(key,track)).fetchone():
+                row = c.execute(
+                    '''SELECT n.id, n.source_key, n.external_id,
+                              COALESCE((SELECT v.title FROM note_versions v WHERE v.note_id=n.id ORDER BY v.rowid DESC LIMIT 1), '')
+                       FROM notes n WHERE n.id=? AND n.track_id=?''',
+                    (key, track),
+                ).fetchone()
+                if not row:
                     raise ValueError('笔记不存在或不属于当前赛道，请刷新后重试。')
+                note_rows.append(row)
             linked = [row['id'] for row in self._linked_note_tasks(c, keys)]
             if confirmed_tasks is None and linked:
                 raise ValueError(f'所勾选笔记仍被 {len(linked)} 个任务引用，整批未删除。')
@@ -260,9 +283,21 @@ class Library:
             if linked:
                 from .production import Production
                 Production(self).delete_task_records(c, track, linked, source_cascade=True)
-            for key in keys:
+            stamp = now()
+            for key, source_key, external_id, title in note_rows:
                 c.execute('DELETE FROM note_versions WHERE note_id=?',(key,))
                 c.execute('DELETE FROM notes WHERE id=?',(key,))
+                if source_key:
+                    c.execute(
+                        '''INSERT INTO excluded_notes(track_id, source_key, external_id, title, reason, excluded_at)
+                           VALUES (?,?,?,?,?,?)
+                           ON CONFLICT(track_id, source_key) DO UPDATE SET
+                               external_id=excluded.external_id,
+                               title=excluded.title,
+                               reason=excluded.reason,
+                               excluded_at=excluded.excluded_at''',
+                        (track, source_key, external_id or '', title or '', 'deleted', stamp),
+                    )
             return len(keys)
         with self.lock:return self.db.submit(delete).result()
 
@@ -429,6 +464,24 @@ class Library:
         self.require_track(track)
         items=(preview_notes(source,attachments) if kind=='note' else
                preview_product_workbook(source) if Path(source).is_file() else preview_products(source))
+        excluded_map = {}
+        peer_dismissed_ids = set()
+        if kind == 'note':
+            excluded_map = {
+                r['source_key']: r
+                for r in self.query(
+                    'SELECT source_key, reason, excluded_at FROM excluded_notes WHERE track_id=?',
+                    (track,),
+                )
+            }
+            peer_dismissed_ids = {
+                str(r['note_id']).strip().lower()
+                for r in self.query(
+                    'SELECT note_id FROM peer_collected_notes WHERE track_id=? AND dismissed=1',
+                    (track,),
+                )
+                if r.get('note_id')
+            }
         seen=set()
         for item in items:
             if kind=='product':
@@ -438,9 +491,27 @@ class Library:
             else:
                 existing=self.query('SELECT id FROM notes WHERE track_id=? AND source_key=?',(track,item.source_key))
                 if existing:
-                    same=self.query('SELECT id FROM note_versions WHERE note_id=? AND fingerprint=?',(existing[0]['id'],item.fingerprint))
-                    item.status='重复，跳过' if same else '新增来源版本'
-                    if same: item.selected=False
+                    note_id=existing[0]['id']
+                    fps={r['fingerprint'] for r in self.query('SELECT fingerprint FROM note_versions WHERE note_id=?',(note_id,))}
+                    item.existing_note_id=note_id
+                    item.existing_fingerprints=fps
+                    st=self.sampling_state(track,note_id)
+                    item.existing_sampling={f:st[f]['enabled'] for f in ('title','body')}
+                    item.status='重复，跳过'
+                    item.selected=False
+                else:
+                    excluded_row = excluded_map.get(item.source_key)
+                    peer_id = _extract_peer_note_id(item.external_id, item.link, item.source_key)
+                    if excluded_row is not None:
+                        item.previously_excluded = True
+                        item.excluded_reason = excluded_row.get('reason') or 'import_skipped'
+                        item.status = '曾剔除，跳过'
+                        item.selected = False
+                    elif peer_id and peer_id in peer_dismissed_ids:
+                        item.previously_excluded = True
+                        item.excluded_reason = 'peer_dismissed'
+                        item.status = '曾剔除，跳过'
+                        item.selected = False
                 key=(item.source_key,item.fingerprint)
             if key in seen: item.status='本批重复'; item.selected=False
             seen.add(key)
@@ -449,7 +520,8 @@ class Library:
     def import_items(self, track, items):
         with self.lock:
             self.require_track(track)
-            report={'added':0,'versions':0,'skipped':0,'failed':[]}
+            report={'added':0,'versions':0,'skipped':0,'excluded':0,'failed':[]}
+            imported_source_keys = set()
             for item in items:
                 if not item.selected: report['skipped']+=1; continue
                 try:
@@ -458,10 +530,35 @@ class Library:
                         report['added']+=1
                         continue
                     existing=self.query('SELECT id FROM notes WHERE track_id=? AND source_key=?',(track,item.source_key))
-                    if existing and self.query('SELECT id FROM note_versions WHERE note_id=? AND fingerprint=?',(existing[0]['id'],item.fingerprint)):
-                        report['skipped']+=1; continue
-                    assets=[self.stage_asset(i) for i in item.images]
                     note_id=existing[0]['id'] if existing else uuid4().hex
+                    def save_sampling(c):
+                        from .field_sampling import state as sampling_state, FIELDS, LABELS
+                        sampling=getattr(item,'sampling',None) or {}
+                        changed=False
+                        if sampling:
+                            current=sampling_state(c,note_id)
+                            for field in FIELDS:
+                                if field in sampling:
+                                    enabled=bool(sampling[field])
+                                    if current[field]['enabled']!=enabled:
+                                        c.execute('''INSERT INTO note_field_sampling VALUES (?,?,?,?)
+                                            ON CONFLICT(note_id,field) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision''',
+                                                  (note_id,field,int(enabled),current[field]['revision']+1))
+                                        c.execute('INSERT INTO operation_events(created,source,task_id,level,stage,message) VALUES (?,?,?,?,?,?)',
+                                                  (now(),'资料管理',note_id,'信息','随机池管理',LABELS[field]+('已恢复随机。' if enabled else '已移出随机池，原文及已有任务保留。')))
+                                        changed=True
+                        return changed
+                    if existing and (
+                        item.status in ('重复，跳过', '仅更新随机池')
+                        or self.query('SELECT id FROM note_versions WHERE note_id=? AND fingerprint=?',(note_id,item.fingerprint))
+                    ):
+                        imported_source_keys.add(item.source_key)
+                        if item.sampling and self.db.submit(save_sampling).result():
+                            report['sampling_updated'] = report.get('sampling_updated', 0) + 1
+                        else:
+                            report['skipped'] += 1
+                        continue
+                    assets=[self.stage_asset(i) for i in item.images]
                     def commit(c):
                         from .topics import canonical_topics
                         self.register(c,assets)
@@ -469,12 +566,47 @@ class Library:
                         c.execute('INSERT INTO note_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                                   (uuid4().hex,note_id,item.fingerprint,item.title,item.body,canonical_topics(c,track,item.topics),item.link,
                                    encode([a['id'] for a in assets]),encode(item.warnings),item.source,now()))
+                        c.execute('DELETE FROM excluded_notes WHERE track_id=? AND source_key=?', (track, item.source_key))
+                        save_sampling(c)
                         from .topics import sync
                         sync(c, track)
                     self.db.submit(commit).result()
+                    imported_source_keys.add(item.source_key)
                     report['versions' if existing else 'added']+=1
                 except Exception as exc:
                     report['failed'].append({'item':item.external_id or item.title,'error':str(exc)})
+            pending_exclusions = []
+            seen_excl = set()
+            for item in items:
+                if (item.kind == 'note'
+                        and not item.selected
+                        and getattr(item, 'record_exclusion', False)
+                        and item.source_key
+                        and item.source_key not in imported_source_keys
+                        and item.source_key not in seen_excl):
+                    seen_excl.add(item.source_key)
+                    pending_exclusions.append(item)
+            if pending_exclusions:
+                def record_excluded(c):
+                    c.execute('BEGIN IMMEDIATE')
+                    stamp = now()
+                    saved = 0
+                    for item in pending_exclusions:
+                        if c.execute('SELECT 1 FROM notes WHERE track_id=? AND source_key=?', (track, item.source_key)).fetchone():
+                            continue
+                        c.execute(
+                            '''INSERT INTO excluded_notes(track_id, source_key, external_id, title, reason, excluded_at)
+                               VALUES (?,?,?,?,?,?)
+                               ON CONFLICT(track_id, source_key) DO UPDATE SET
+                                   external_id=excluded.external_id,
+                                   title=excluded.title,
+                                   reason=excluded.reason,
+                                   excluded_at=excluded.excluded_at''',
+                            (track, item.source_key, item.external_id or '', item.title or '', 'import_skipped', stamp),
+                        )
+                        saved += 1
+                    return saved
+                report['excluded'] = self.db.submit(record_excluded).result()
             write_json(self.root/'jobs'/('import-'+uuid4().hex+'.json'),report)
             return report
 
@@ -533,6 +665,40 @@ class Library:
                 skill_directories.append(directory)
                 files.extend(skill_files(directory))
             staging=self.root/'cache'/('backup-'+uuid4().hex)
+            from .note_android_live import NoteAndroidLive
+            live_hashes = {}
+            for row in self.query('SELECT id FROM drafts'):
+                live = NoteAndroidLive(self, row['id'])
+                if not live.receipt.exists():
+                    continue
+                safe_path(self.root, live.receipt.relative_to(self.root).as_posix())
+                receipt = live.receipt.read_bytes()
+                prefix = live.work.relative_to(self.root).as_posix()
+                try:
+                    live_files = json.loads(receipt).get('files')
+                except ValueError:
+                    live_files = None
+                if not isinstance(live_files, dict):
+                    continue
+                live_entries = []
+                missing_live = False
+                for name, digest in live_files.items():
+                    if not re.fullmatch(r'[0-9]{2,}_MP\.jpg', name):
+                        raise ValueError('安卓 Live 文件名无效。')
+                    member = prefix + '/成品/' + name
+                    image = live.existing_output() / name
+                    safe_path(self.root, image.relative_to(self.root).as_posix())
+                    if not image.is_file():
+                        missing_live = True
+                        break
+                    live_entries.append((member, image, digest))
+                if missing_live:
+                    continue
+                files.append((prefix + '/batch.json', live.receipt))
+                live_hashes[prefix + '/batch.json'] = hashlib.sha256(receipt).hexdigest()
+                for member, image, digest in live_entries:
+                    files.append((member, image))
+                    live_hashes[member] = digest
             staging.mkdir()
             database=staging/'xhs.sqlite3'
             temporary=destination.with_name(destination.name+'.'+uuid4().hex+'.tmp')
@@ -546,13 +712,19 @@ class Library:
                 from .manual_notes import MARKER
                 if (self.root/MARKER).is_file():files.append((MARKER,self.root/MARKER))
                 manifest={'format':1,'schema':SCHEMA_VERSION,'created':now(),'files':{name:sha(p) for name,p in files}}
+                from .mobile_distribution import managed_account_folders
+                with closing(sqlite3.connect(database)) as snapshot_db:
+                    manifest['managed_phone_folders'] = managed_account_folders(snapshot_db, self.root)
                 with ZipFile(temporary,'x',ZIP_DEFLATED) as z:
                     z.writestr('manifest.json',encode(manifest))
                     for name,p in files:
-                        data=p.read_bytes()
-                        if hashlib.sha256(data).hexdigest()!=manifest['files'][name]:
+                        digest = hashlib.sha256()
+                        with p.open('rb') as source, z.open(name,'w',force_zip64=True) as out:
+                            while block := source.read(1024 * 1024):
+                                digest.update(block)
+                                out.write(block)
+                        if digest.hexdigest()!=manifest['files'][name] or (name in live_hashes and digest.hexdigest()!=live_hashes[name]):
                             raise ValueError('备份期间文件发生变化，请等待修图暂停后重试：'+name)
-                        z.writestr(name,data)
                 current_skill={name for directory in skill_directories for name,_ in skill_files(directory)}
                 if current_skill!={name for name,_ in files if name.startswith('skill-jobs/')}:
                     raise ValueError('备份期间修图文件发生变化，请暂停后重试。')
@@ -563,7 +735,6 @@ class Library:
                     raise ValueError('备份期间 Codex 文件变化，请暂停后重试。')
                 # Exclusive destination creation, including race protection.
                 with destination.open('xb') as out, temporary.open('rb') as inp:
-                    import shutil
                     shutil.copyfileobj(inp,out)
                 return str(destination)
             finally:
@@ -572,11 +743,16 @@ class Library:
                 staging.rmdir()
 
     @staticmethod
-    def restore(archive, destination):
+    def restore(archive, destination, *, original_root=None):
         target=Path(destination).resolve()
         if target.exists(): raise ValueError('恢复目录必须是尚不存在的新目录，避免覆盖现有资料。')
         with ZipFile(archive) as z:
-            infos=zip_entries(z)
+            infos=zip_entries(z, limit_import_size=False)
+            volume = target.parent
+            while not volume.exists() and volume != volume.parent:
+                volume = volume.parent
+            if sum(info.file_size for info in infos) > shutil.disk_usage(volume).free:
+                raise ValueError('恢复位置的可用空间不足。')
             manifest=json.loads(z.read('manifest.json'))
             if manifest.get('format')!=1 or manifest.get('schema') not in range(2,SCHEMA_VERSION+1): raise ValueError('备份格式或版本不兼容。')
             files=manifest['files']
@@ -584,14 +760,20 @@ class Library:
             if actual!=set(files)|{'manifest.json'} or 'xhs.sqlite3' not in files: raise ValueError('备份文件清单不一致。')
             for name in files:
                 from .manual_notes import MARKER
-                if name not in ('xhs.sqlite3',MARKER) and not name.startswith(('assets/','skill-jobs/','codex-jobs/')): raise ValueError('备份含非素材文件。')
-                if hashlib.sha256(z.read(name)).hexdigest()!=files[name]: raise ValueError('备份文件校验失败：'+name)
+                live_member = re.fullmatch(r'cache/android-live/[A-Za-z0-9_-]+/(?:batch\.json|成品/[0-9]{2,}_MP\.jpg)', name)
+                if name not in ('xhs.sqlite3',MARKER) and not name.startswith(('assets/','skill-jobs/','codex-jobs/')) and not live_member:
+                    raise ValueError('备份含非素材文件。')
+                with z.open(name) as stream:
+                    if hashlib.file_digest(stream,'sha256').hexdigest()!=files[name]:
+                        raise ValueError('备份文件校验失败：'+name)
             target.mkdir(parents=True,exist_ok=False)
             try:
                 for name in files:
                     p=(target/name).resolve()
                     if not p.is_relative_to(target): raise ValueError('恢复路径越界。')
-                    p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(z.read(name))
+                    p.parent.mkdir(parents=True,exist_ok=True)
+                    with z.open(name) as source, p.open('xb') as out:
+                        shutil.copyfileobj(source,out,length=1024 * 1024)
                 c=sqlite3.connect(target/'xhs.sqlite3')
                 try:
                     if c.execute('PRAGMA application_id').fetchone()[0]!=APP_ID or c.execute('PRAGMA user_version').fetchone()[0]!=manifest['schema']:
@@ -659,7 +841,8 @@ class Library:
                             snap = json.loads(review['snapshot'])
                             if snap['draft_id'] != review['draft_id'] or snap['image_revision'] != review['image_revision'] or snap['copy_revision'] != review['copy_revision']:
                                 raise ValueError('备份审核快照的任务或版本不符。')
-                            current = Review._snapshot(c, snap['track_id'], review['draft_id'])
+                            current = Review._snapshot(c, snap['track_id'], review['draft_id'],
+                                                       include_audits='content_audits' in snap)
                             if current['product']['id'] != snap['product']['id'] or (review['valid'] and current != snap):
                                 raise ValueError('备份审核快照与当前成稿不符。')
                             for image in snap['images']:
@@ -680,6 +863,12 @@ class Library:
                                     (image['version_id'], image['slot_id'], attempt['draft_id'])).fetchone()
                                 if not found or tuple(found) != (image['path'], image['sha256']):
                                     raise ValueError('备份填写快照的图片关联不符。')
+                    from .mobile_distribution import managed_account_folders, restore_account_folders
+                    with c:
+                        managed = manifest.get('managed_phone_folders')
+                        if managed is None and original_root is not None:
+                            managed = managed_account_folders(c, Path(original_root))
+                        restore_account_folders(c, target, managed or {})
                 finally: c.close()
             except Exception:
                 # Keep diagnostic output; do not open a partially restored directory.

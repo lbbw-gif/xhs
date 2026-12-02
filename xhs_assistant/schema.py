@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 28
+VERSION = 33
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -185,5 +185,27 @@ def migrate(conn, path, version):
         if version < 28:
             from .qianfan_ads import install_append_support
             install_append_support(conn)
+        if version < 29:
+            from .peer_collection import install as install_peer_collection
+            install_peer_collection(conn)
+        if version < 30:
+            from .peer_collection import install_thumbnails
+            install_thumbnails(conn)
+        if version < 31:
+            from .peer_collection import install_export_status
+            install_export_status(conn)
+        if version < 32:
+            conn.execute('''CREATE TABLE IF NOT EXISTS excluded_notes (
+                track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                source_key TEXT NOT NULL,
+                external_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT 'import_skipped',
+                excluded_at TEXT NOT NULL,
+                PRIMARY KEY(track_id, source_key)
+            )''')
+        if version < 33:
+            from .qianfan_featured import install as install_qianfan_featured
+            install_qianfan_featured(conn)
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

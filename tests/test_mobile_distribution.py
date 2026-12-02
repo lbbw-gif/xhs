@@ -10,6 +10,48 @@ from xhs_assistant.note_android_live import NoteAndroidLive
 from xhs_assistant.review import Review
 
 
+def test_backup_restores_confirmed_live_files_and_phone_readiness(scene, tmp_path, monkeypatch):
+    from xhs_assistant import importers
+    from xhs_assistant.library import Library, sha
+    from xhs_assistant.storage import Runtime
+
+    _, library, _, processing, track, key, settings = scene
+    processing.run(submit(scene), settings, runner=success_runner)
+    output = live_ready(library, track, key)
+    motion = '缓慢放大'
+    review = Review(library)
+    review.approve(track, key, review.preview(track, key)['snapshot'], live_motion=motion)
+    old_accounts = MobileDistribution(library)
+    old_accounts.save_account('默认手机')
+    external = tmp_path/'external-phone'
+    external.mkdir()
+    old_accounts.save_account('外部同步', str(external))
+    expected = {path.name: sha(path) for path in output.iterdir()}
+    monkeypatch.setattr(importers, 'MAX_BYTES', 128)
+    archive = tmp_path / 'full.zip'
+    library.backup(archive)
+    restored = tmp_path / 'restored'
+    Library.restore(archive, restored)
+    runtime = Runtime(restored)
+    try:
+        lib = Library(runtime)
+        assert MobileDistribution(lib).ready(track, key, motion)
+        phone, custom = MobileDistribution(lib).accounts()
+        assert Path(phone['folder']) == restored/'手机分发'/'默认手机'
+        assert Path(phone['folder']).is_dir()
+        assert Path(custom['folder']) == external
+        assert {p.name: sha(p) for p in NoteAndroidLive(lib, key).output.iterdir()} == expected
+    finally:
+        runtime.close()
+
+    # Incomplete Live cache (missing _MP.jpg) does not crash full library backup
+    for item in output.iterdir():
+        item.unlink()
+    partial_archive = tmp_path / 'missing-live-cache.zip'
+    library.backup(partial_archive)
+    assert partial_archive.is_file()
+
+
 def test_add_account_creates_and_selects_local_folder(scene, monkeypatch):
     from test_production_ui import APP
     from PySide6.QtWidgets import QFileDialog, QInputDialog, QPushButton

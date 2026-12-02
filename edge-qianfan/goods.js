@@ -112,14 +112,29 @@ function noteGrids(root) {
       cell.classList.contains('d-th') && text(cell) === '笔记信息'));
 }
 
-function accountName(lines, noteId) {
-  const noteLabel = lines.findIndex(line => /^笔记\s*ID\s*[:：]\s*[0-9a-f]{24}$/.test(line)
-    && line.endsWith(noteId));
-  if (noteLabel >= 2) return lines[noteLabel - 1];
+function parseNoteInfo(lines, noteId) {
+  const noteLabel = lines.findIndex(line => /^笔记\s*ID\s*[:：]\s*[0-9a-f]{24}$/i.test(line)
+    && line.toLowerCase().endsWith(noteId.toLowerCase()));
+  if (noteLabel >= 2) {
+    return {title: lines[0], account_name: lines[noteLabel - 1]};
+  }
+  if (noteLabel === 1) {
+    const candidate = lines[0];
+    if (candidate && !/^(笔记|商品|账号)\s*ID\s*[:：]/i.test(candidate)) {
+      return {title: '', account_name: candidate};
+    }
+  }
 
-  const names = lines.slice(1).map(line => /^(.+?)\s*ID\s*[:：]/.exec(line)?.[1].trim())
-    .filter(name => name && !/^(笔记|商品|账号)$/.test(name));
-  if (names.length === 1) return names[0];
+  const extractName = line => {
+    const name = /^(.+?)\s*ID\s*[:：]/.exec(line)?.[1].trim();
+    return name && !/^(笔记|商品|账号)$/.test(name) ? name : '';
+  };
+  const names = lines.slice(1).map(extractName).filter(Boolean);
+  if (names.length === 1) return {title: lines[0] || '', account_name: names[0]};
+  if (!names.length && lines.length === 1) {
+    const only = extractName(lines[0]);
+    if (only) return {title: '', account_name: only};
+  }
   throw Error('无法唯一核验发布账号昵称。');
 }
 function readPage(root, target) {
@@ -168,12 +183,11 @@ function readPage(root, target) {
     if (!published) throw Error('发布时间无法核验。');
     if (target && !published[0].startsWith(target + ' ')) continue;
     const lines = text(anchor).split('\n').map(value => value.trim()).filter(Boolean);
-    const title = lines[0];
     const products = [...productLinks].map(a =>
       a.pathname.match(/^\/app-datacenter\/good-data\/detail\/([0-9a-f]{24})\/goods\/holder$/)?.[1]);
-    if (!title || !products.length || products.some(product => !product))
+    if (!lines.length || !products.length || products.some(product => !product))
       throw Error('标题、发布时间或商品 ID 无法核验。');
-    const account_name = accountName(lines, id);
+    const {title, account_name} = parseNoteInfo(lines, id);
     entries.push({id, account_name, title,
       published_at: published[0].replace(' ', 'T'), products});
   }

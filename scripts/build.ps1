@@ -61,6 +61,20 @@ try {
     if ($process.ExitCode -ne 0) { throw '打包自检失败。' }
     $report = Get-Content -LiteralPath (Join-Path $checkPath 'self-test.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $report.passed) { throw '打包自检报告未通过。' }
+    if ($bindLocalData) {
+        $compatibilityCheck = @'
+import sqlite3, sys
+from pathlib import Path
+from contextlib import closing
+with closing(sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True)) as db:
+    identity = db.execute('PRAGMA application_id').fetchone()[0]
+    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if identity != 0x58485341 or not 0 < version <= int(sys.argv[2]):
+        sys.exit(f'Incompatible database (application_id={identity}, schema={version}, executable schema={sys.argv[2]})')
+'@
+        & $pythonPath -c $compatibilityCheck (Join-Path $DataDirectory 'xhs.sqlite3') $report.health.schema_version
+        if ($LASTEXITCODE -ne 0) { throw '正式 EXE 与本地资料库不兼容，已停止交付。' }
+    }
     $releaseName = '小红书助手-3A-' + $stamp
     $releasePath = Join-Path $projectRoot ('dist\' + $releaseName)
     New-Item -ItemType Directory -Path $releasePath -ErrorAction Stop | Out-Null

@@ -2359,6 +2359,7 @@ class QianfanAdsWidget(QWidget):
             return
         entry = self._active_queue.pop(0) if self._active_queue else {'plan_id': self._active_plan_id, 'row_index': None}
         entry_rows = entry.get('row_indices') or entry.get('row_index')
+        published_recorded = False
         try:
             if result_file.exists():
                 result = json.loads(result_file.read_text(encoding='utf-8'))
@@ -2379,6 +2380,7 @@ class QianfanAdsWidget(QWidget):
                 evidence=evidence_payload,
             )
             if state == 'published':
+                published_recorded = True
                 if self._active_action_type == BATCH_ACTION_CREATE:
                     self._created_plans_published = True
                 published_plan = self._service().get_plan(entry['plan_id'])
@@ -2406,10 +2408,15 @@ class QianfanAdsWidget(QWidget):
                         self._refresh_remote_plans_summary()
                     self._refresh_note_table()
             self._update_row_status(entry_rows, state, message)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            fail_evidence = {'edit_url': job['edit_url']} if job.get('edit_url') else None
-            self._service().record_plan_result(entry['plan_id'], 'failed', message=str(exc), evidence=fail_evidence)
-            self._update_row_status(entry_rows, 'failed', str(exc))
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            if published_recorded:
+                self._update_row_status(entry_rows, 'published', f'已发布，本地显示或缓存刷新失败：{exc}')
+            else:
+                state = 'uncertain' if job.get('submit') else 'failed'
+                message = f'回执处理失败，请核对线上结果：{exc}'
+                fail_evidence = {'edit_url': job['edit_url']} if job.get('edit_url') else None
+                self._service().record_plan_result(entry['plan_id'], state, message=message, evidence=fail_evidence)
+                self._update_row_status(entry_rows, state, message)
         finally:
             edge.release_ad_plan(job)
             result_file.unlink(missing_ok=True)

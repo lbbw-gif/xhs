@@ -52,7 +52,13 @@ if (-not $dataDir) {
     }
 }
 
+if (-not $dataDir) { $dataDir = Join-Path $projectRoot 'artifacts\gui-development\data' }
+
 if ($DryRun) {
+    $remembered = Join-Path $projectRoot 'artifacts\gui-development\source-launcher.json'
+    if (Test-Path -LiteralPath $remembered -PathType Leaf) {
+        $dataDir = (Get-Content -LiteralPath $remembered -Raw -Encoding UTF8 | ConvertFrom-Json).data_dir
+    }
     Write-Output "PYTHONW=$pythonw"
     Write-Output "MAIN=$mainPy"
     Write-Output "DATA_DIR=$dataDir"
@@ -60,9 +66,5 @@ if ($DryRun) {
 }
 
 $env:XHS_ENABLE_SOURCE_BRIDGE = '1'
-$argsList = if ($dataDir) {
-    @("`"$mainPy`"", '--data-dir', "`"$dataDir`"")
-} else {
-    @("`"$mainPy`"")
-}
+$argsList = @("`"$mainPy`"", '--initial-data-dir', "`"$dataDir`"")
 Start-Process -FilePath $pythonw -ArgumentList $argsList -WorkingDirectory $projectRoot

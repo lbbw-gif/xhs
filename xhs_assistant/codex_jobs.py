@@ -404,8 +404,8 @@ class CodexJobs:
     def unreceived_image_rounds(self,key):
         return self.library.query('''SELECT r.* FROM codex_rounds r
             JOIN codex_batches b ON b.id=r.batch_id
-            JOIN image_slots s ON s.id=r.slot_id AND s.draft_id=b.draft_id AND s.active=1
-            WHERE r.batch_id=? AND r.kind='image'
+            WHERE r.batch_id=? AND r.kind='image' AND r.state NOT IN ('queued','running')
+            AND NOT EXISTS (SELECT 1 FROM app_meta WHERE key='codex_ignored_image:' || r.id)
             AND NOT EXISTS (SELECT 1 FROM codex_image_candidates v WHERE v.round_id=r.id)
             ORDER BY r.ordinal''',(key,))
 
@@ -413,13 +413,16 @@ class CodexJobs:
         from .codex_image_handoff import receive
         record=self.round(identity);batch=self.batch(record['batch_id'])
         if record['kind']!='image' or record['state'] in ('queued','running'):raise ValueError('本轮尚未结束，不能恢复图片交接。')
-        self.compatible(batch);receive(self,record,result)
+        _, current = self.compatible(batch)
         request=json.loads(record['request'])
+        if any(current[field] != request['values'][field] for field in FIELDS):
+            raise CodexResubmitRequired('文案已经修改。')
+        receive(self,record,result)
         for field in ('batch_id','round_id','request_sha256','kind','slot_id'):
             if result.get(field)!=request[field]:raise ValueError('恢复结果身份不匹配。')
         if any(result.get(f)!=request['values'][f] for f in FIELDS):raise ValueError('恢复结果改变了已确认文案。')
         def save(c):
-            c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True,slot=record['slot_id'])
+            c.execute('BEGIN IMMEDIATE');self.guard(c,batch,idle=True,slot=record['slot_id'],copy_revision=current['revision'])
             if self._session_running(c,batch):raise ValueError('请先等待本会话的当前请求结束。')
             existing=c.execute('SELECT id FROM codex_image_candidates WHERE round_id=?',(identity,)).fetchone()
             if existing:return existing[0]
@@ -428,6 +431,10 @@ class CodexJobs:
             c.execute('INSERT OR REPLACE INTO codex_image_choices VALUES (?,?,?,0,?)',(batch['id'],record['slot_id'],candidate,''))
             c.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)',('codex_recovered_image:'+identity,encode(result)))
             c.execute("UPDATE codex_batches SET state='awaiting_review',message='已有图片已完成交接，请审核',updated=? WHERE id=?",(now(),batch['id']))
+            from .storage import write_json
+            directory = self.directory(batch['id'])/'rounds'/f"{record['ordinal']:04d}-image"
+            write_json(directory/'handoff-recovery.json', dict(round_id=identity, candidate_id=candidate,
+                       state='awaiting_review', message='此前生成的图片已接收为待审核候选。', ai_requests=0))
             return candidate
         with self.library.lock:
             asset=self.library.stage_asset(ImageInput(result['saved_image']))
@@ -585,8 +592,8 @@ class CodexJobs:
                 reason = '采用 Codex 结果 '+candidate_id
                 current_revision = actual['revision']
                 if current_revision != base_revision:
-                    # Deleting a source clears the left-hand field. The user can
-                    # still explicitly confirm the right-hand candidate.
+                    # Deleting or resampling a source updates the left-hand field.
+                    # The user can still explicitly confirm the right-hand candidate.
                     expected_revision = current_revision
                     compatible_revision = False
                     history = c.execute('''SELECT revision,reason FROM copy_history
@@ -598,7 +605,10 @@ class CodexJobs:
                         if revision == base_revision or change == reason:
                             compatible_revision = True
                             break
-                        if change not in ('永久删除来源标题', '永久删除来源正文'):
+                        if not (
+                            change in ('永久删除来源标题', '永久删除来源正文', '采用随机参考文案')
+                            or (change or '').startswith('重新取材：')
+                        ):
                             break
                         expected_revision -= 1
                     if not compatible_revision:

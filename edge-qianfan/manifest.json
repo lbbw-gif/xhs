@@ -1,14 +1,24 @@
 {
   "manifest_version": 3,
-  "name": "小红书助手 · 千帆商品笔记",
-  "version": "1.3.0",
+  "name": "小红书助手",
+  "version": "1.4.7",
   "permissions": ["nativeMessaging", "alarms", "storage"],
+  "host_permissions": [
+    "https://ark.xiaohongshu.com/*",
+    "https://chengfeng.xiaohongshu.com/*"
+  ],
   "options_page": "options.html",
   "background": {"service_worker": "worker.js"},
   "content_scripts": [
     {"matches": ["https://ark.xiaohongshu.com/app-datacenter/note-data/goods"], "js": ["goods.js"]},
     {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf-response.js"], "world": "MAIN", "run_at": "document_start"},
     {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf.js"], "run_at": "document_start"},
+    {"matches": ["https://ark.xiaohongshu.com/app-note/creation*"], "js": ["peer_notes_main.js"], "world": "MAIN"},
+    {"matches": ["https://ark.xiaohongshu.com/app-note/creation*"], "js": ["peer_notes.js"]},
+    {"matches": ["https://ark.xiaohongshu.com/app-item/material/management*"], "js": ["featured_notes_main.js"], "world": "MAIN", "run_at": "document_start"},
+    {"matches": ["https://ark.xiaohongshu.com/app-item/material/management*"], "js": ["featured_notes.js"]},
+    {"matches": ["https://chengfeng.xiaohongshu.com/*"], "js": ["content_square_main.js"], "world": "MAIN", "run_at": "document_start"},
+    {"matches": ["https://chengfeng.xiaohongshu.com/*"], "js": ["content_square.js"]},
     {
       "matches": [
         "https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create*",

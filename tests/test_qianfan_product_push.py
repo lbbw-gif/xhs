@@ -304,15 +304,13 @@ def test_shelf_button_requires_one_checked_product_and_uses_list_response(offlin
             page.locator('#current-store').evaluate("element => element.textContent = '测试店铺'")
             button.click()
             expect(page.get_by_role('status')).to_have_text('助手仍在处理，再次推送可检查结果。')
-            page.reload()
-            checked.first.check()
-            page.locator('#current-store').evaluate("element => element.textContent = '测试店铺'")
             button.click()
             expect(page.get_by_role('status')).to_have_text('已推送，商品已入库')
-            message = page.evaluate('window.sent[1]')
+            store_check, message, status_check = page.evaluate('window.sent.slice(-3)')
+            assert store_check == {'method': 'push_store'}
             assert message['product'] == {'id': key, 'name': '测试商品', 'images': materials}
             assert 'id' not in message
-            assert page.evaluate('window.sent[2]') == {
+            assert status_check == {
                 'method': 'push_status', 'id': 'fixture-id', 'store': '测试店铺', 'productId': key}
         finally:
             browser.close()

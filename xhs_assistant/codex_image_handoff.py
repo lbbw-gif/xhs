@@ -31,7 +31,7 @@ def local(root,value):
     return resolved
 
 
-def check_manifest(root,batch,value):
+def check_manifest(root,batch,value,ignored=()):
     if (value.get('contract')!=CONTRACT or value.get('protocol_version')!=1 or
         any(value.get(f)!=batch[k] for f,k in [('batch_id','id'),('draft_id','draft_id'),('request_sha256','request_sha')])):
         raise ValueError('图片交接清单身份不符。')
@@ -46,23 +46,41 @@ def check_manifest(root,batch,value):
                 raise ValueError('交接尝试记录重复或顺序错误。')
             last=attempt['attempt'];rounds.add(attempt['round_id']);outputs.add(attempt['output'])
             path=local(root,attempt['output'])
-            if not path.is_relative_to((root/'output').resolve()) or sha(path)!=attempt['sha256'] or image_info(path)!= {k:attempt[k] for k in ('width','height','format')}:
+            if not path.is_relative_to((root/'output').resolve()):
+                raise ValueError('交接图片路径越界。')
+            if attempt['round_id'] in ignored:
+                continue
+            if sha(path)!=attempt['sha256'] or image_info(path)!= {k:attempt[k] for k in ('width','height','format')}:
                 raise ValueError('交接图片哈希、尺寸或格式变化。')
     if seen!=expected:raise ValueError('交接清单缺少本批图片位置。')
 
 
-def publish(root,batch,receipt):
+def ignored_rounds(jobs, batch):
+    return {row['id'] for row in jobs.library.query(
+        "SELECT r.id FROM codex_rounds r JOIN app_meta m ON m.key='codex_ignored_image:' || r.id WHERE r.batch_id=?",
+        (batch['id'],))}
+
+
+def publish(jobs,root,batch,receipt):
+    ignored = ignored_rounds(jobs,batch)
     if sha(root/'request.json')!=batch['request_sha']:raise ValueError('任务包请求哈希变化，停止发布。')
     manifest=root/'image-result.json'
     if manifest.exists():
         value=json.loads(manifest.read_text(encoding='utf-8'))
-        check_manifest(root,batch,value)
+        check_manifest(root,batch,value,ignored)
     else:
         value=dict(contract=CONTRACT,protocol_version=1,batch_id=batch['id'],draft_id=batch['draft_id'],
                    request_sha256=batch['request_sha'],state='awaiting_review',items=[dict(slot_id=t['slot_id'],status='pending',attempts=[]) for t in json.loads(batch['request'])['targets']])
-        # An interrupted first publication can be rebuilt from immutable local receipts.
-        for old in sorted((root/'rounds').glob('*/image-receipt.json')):
+        # Rebuild accepted history. Each unreceived round is appended only after validation.
+        accepted = jobs.library.query("""SELECT r.ordinal FROM codex_rounds r
+            JOIN codex_image_candidates v ON v.round_id=r.id WHERE r.batch_id=? ORDER BY r.ordinal""", (batch['id'],))
+        for record in accepted:
+            old = root/'rounds'/f"{record['ordinal']:04d}-image"/'image-receipt.json'
+            if not old.exists():  # Pre-receipt candidates have no publication record.
+                continue
             prior=json.loads(old.read_text(encoding='utf-8'))
+            if prior.get('round_id') in ignored:
+                continue
             if prior.get('batch_id')!=batch['id'] or prior.get('batch_request_sha256')!=batch['request_sha']:
                 raise ValueError('历史图片回执不属于当前任务。')
             item=next(i for i in value['items'] if i['slot_id']==prior['slot_id'])
@@ -72,14 +90,16 @@ def publish(root,batch,receipt):
     attempt=receipt['attempt']
     existing=next((a for a in item['attempts'] if a['round_id']==receipt['round_id']),None)
     if existing and existing!=attempt:raise ValueError('已发布图片交接记录不能改写。')
-    if not existing:item['attempts'].append(attempt)
+    if not existing:
+        item['attempts'].append(attempt)
+        item['attempts'].sort(key=lambda a: a['attempt'])
     item['status']=attempt['status'];value['executor_id']=receipt['executor_id'];value['updated_at']=datetime.now(timezone.utc).isoformat()
     value['state']='running' if any(i['status']=='pending' for i in value['items']) else 'awaiting_review'
-    check_manifest(root,batch,value)
+    check_manifest(root,batch,value,ignored)
     write_json(manifest,value)
 
 
-def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch,corrected_round=False):
+def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch,corrected_round=False, *, inspect_only=False):
     batch=jobs.batch(record['batch_id']);root=jobs.directory(batch['id']);request=json.loads(record['request'])
     if sha(root/'request.json')!=batch['request_sha']:raise ValueError('任务包请求哈希变化，停止交接。')
     session=batch['session_id'];allowed=(generated_root/session).resolve()
@@ -106,6 +126,8 @@ def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch,c
     extension={'PNG':'.png','JPEG':'.jpg','WEBP':'.webp','BMP':'.bmp','TIFF':'.tiff','GIF':'.gif'}.get(info['format'])
     if not extension:raise ValueError('不支持的真实图片格式。')
     output=root/'output'/f"{record['slot_id']}-a{attempt_no:04d}{extension}"
+    if inspect_only:
+        return result
     if output.exists():
         if sha(output)!=digest or image_info(output)!=info:raise ValueError('已有同名结果不同，拒绝覆盖。')
     else:
@@ -139,34 +161,9 @@ def collect(jobs,record,result,generated_root,before,started_epoch,ended_epoch,c
         if existing['attempt']['sha256']!=digest:raise ValueError('本轮已有另一交接回执，拒绝覆盖。')
         receipt=existing;corrected=receipt['result']
     else:write_json(path,receipt)
-    publish(root,batch,receipt)
+    publish(jobs,root,batch,receipt)
     corrected={**corrected,'image_receipt':path.relative_to(root).as_posix(),'image_receipt_sha256':sha(path)}
     return corrected
-
-
-def pending_orphan(jobs,key,generated_root):
-    """Do not charge for a new request while a previous valid file awaits local handoff."""
-    batch=jobs.batch(key);root=jobs.directory(key)
-    if not batch['session_id']:return None
-    allowed=(generated_root/batch['session_id']).resolve()
-    if not allowed.is_relative_to(generated_root.resolve()):raise ValueError('生成会话目录越界。')
-    for record in jobs.unreceived_image_rounds(key):
-        if record['state'] in ('queued','running'):continue
-        directory=root/'rounds'/f"{record['ordinal']:04d}-image"
-        try:
-            process=json.loads((directory/'process.json').read_text(encoding='utf-8'))
-            start=json.loads((directory/'started.json').read_text(encoding='utf-8'))['started_epoch']
-            if process.get('session_id')!=batch['session_id']:continue
-            checkpoint=json.loads((directory/'image-checkpoint.json').read_text(encoding='utf-8')) if (directory/'image-checkpoint.json').exists() else {}
-            before=set(checkpoint.get('before',[]));end=start+process['elapsed_seconds']
-            for file in allowed.rglob('*'):
-                if not file.is_file() or file.suffix.lower() not in EXTENSIONS:continue
-                path=file.resolve()
-                if not path.is_relative_to(allowed):raise ValueError('生成文件路径越界。')
-                if str(path) not in before and start-2<=path.stat().st_mtime<=end+2:
-                    image_info(path);return record
-        except (OSError,KeyError,ValueError):continue
-    return None
 
 
 def receipt_identity(jobs,record,receipt):
@@ -193,7 +190,7 @@ def receive(jobs,record,result):
     if path!=expected.resolve() or sha(path)!=result.get('image_receipt_sha256'):raise ValueError('图片交接回执缺失或哈希变化。')
     receipt=json.loads(path.read_text(encoding='utf-8'))
     receipt_identity(jobs,record,receipt)
-    manifest=json.loads((root/'image-result.json').read_text(encoding='utf-8'));check_manifest(root,batch,manifest)
+    manifest=json.loads((root/'image-result.json').read_text(encoding='utf-8'));check_manifest(root,batch,manifest,ignored_rounds(jobs,batch))
     attempt=next((a for i in manifest['items'] if i['slot_id']==record['slot_id'] for a in i['attempts'] if a['round_id']==record['id']),None)
     if attempt!=receipt['attempt']:raise ValueError('图片交接清单与回执不一致。')
     for field,value in receipt['result'].items():
@@ -206,6 +203,7 @@ def resume_receipt(jobs,record):
     receipt=json.loads(path.read_text(encoding='utf-8'))
     receipt_identity(jobs,record,receipt)
     result={**receipt['result'],'image_receipt':path.relative_to(root).as_posix(),'image_receipt_sha256':sha(path)}
-    publish(root,jobs.batch(record['batch_id']),receipt)
+    batch = jobs.batch(record['batch_id'])
+    publish(jobs,root,batch,receipt)
     receive(jobs,record,result)
     return result

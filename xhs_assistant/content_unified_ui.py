@@ -5,7 +5,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker, QSize, QRect, QPoint, QUrl
-from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
+from PySide6.QtGui import QDesktopServices, QPainter, QImageReader, QPixmap
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QLabel,QPushButton,QSizePolicy,
     QSplitter,QPlainTextEdit,QLineEdit,QComboBox,QCheckBox,QMenu,QDialog,QFormLayout,
     QSpinBox,QDialogButtonBox,QFileDialog,QTabWidget,QScrollArea,QMessageBox)
@@ -30,6 +30,14 @@ LIVE_STAGE = 4
 
 def text(value):
     item=QLabel(value);item.setTextFormat(Qt.PlainText);item.setWordWrap(True);return item
+
+
+class SingleLineStatus(QLabel):
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        caption = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, caption)
 
 
 def action(caption, callback, layout):
@@ -210,7 +218,7 @@ class UnifiedPanel(QWidget):
     def __init__(self,flow):
         super().__init__();self.flow=flow;self.ui=flow.ui;self.loading=True;self.batch=None;self.key=None
         self.candidate=None;self.dirty=False;self.candidate_revision=None;self.slots=[];self.queue=[];self.queue_batch=None;self.image_signature=None;self.image_views={};self.legacy_input_note='';self.legacy_input_signature=None
-        self.action_error='';self.queue_notice='';self.pending_image=None;self.recovery_signature=None;self.queue_creative=None
+        self.action_error='';self.queue_notice='';self.recovery_notice='';self.recovery_reason='';self.pending_image=None;self.recovery_signature=None;self.queue_creative=None
         self.runtime=CodexRuntime(self.ui.host.service,self)
         self.runtime.changed.connect(self.status);self.runtime.completed.connect(self.completed)
         from .codex_queue import CodexQueue
@@ -313,10 +321,14 @@ class UnifiedPanel(QWidget):
         self.confirm_edited=action('确认当前文案',self.confirm_current_copy,buttons)
         self.adopt_images_button=action('审核采用全部图片',self.adopt_images,buttons)
         self.generate=action('生成文案',self.generate_copy,buttons)
-        self.status_label=text('')
+        self.status_label=SingleLineStatus()
         self.status_label.setWordWrap(False)
         self.status_label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         buttons.addWidget(self.status_label,1)
+        self.recover_image=action('重试恢复',self.recover_pending_image,buttons)
+        self.ignore_image=action('忽略旧图继续',self.ignore_pending_image,buttons)
+        self.recover_image.hide()
+        self.ignore_image.hide()
         self.stop_button=action('停止',self.stop,buttons)
         self.save_timer=QTimer(self);self.save_timer.setSingleShot(True);self.save_timer.setInterval(500);self.save_timer.timeout.connect(self.flush)
         self.paint_timer=QTimer(self);self.paint_timer.setSingleShot(True);self.paint_timer.timeout.connect(self.paint)
@@ -374,7 +386,13 @@ class UnifiedPanel(QWidget):
         self.bulk.changed.connect(self.bulk_changed)
         self.bulk.copy_ready.connect(self.bulk_copy_ready)
         self.bulk.image_ready.connect(self.bulk_image_ready)
+        self.bulk.images_recovered.connect(self.bulk_images_recovered)
         self.bulk.progress_tick.connect(self.bulk_progress_tick)
+
+    def bulk_images_recovered(self, batch_id, count):
+        if self.batch and self.batch['id'] == batch_id:
+            self.recovery_notice = f'已自动恢复 {count} 张此前生成的图片，请核对后继续。'
+            self.flow.refresh_timer.start(0)
 
     def bulk_progress_tick(self, draft):
         if self.ui.detail and self.key == draft:
@@ -388,7 +406,10 @@ class UnifiedPanel(QWidget):
         if self.bulk.holds(self.key) and not self.batch and self.jobs.latest(self.key):
             self.refresh()
         else:
-            self.status()
+            if self.refresh_pending_image():
+                self.refresh()
+            else:
+                self.status()
 
     def bulk_copy_ready(self, batch_id):
         batch = self.jobs.latest(self.key) if self.key else None
@@ -448,7 +469,6 @@ class UnifiedPanel(QWidget):
         self.creative_controls.setVisible(not manual_notes.ENABLED)
         box.addWidget(self.creative_controls)
         self.photo=ImagePreview();self.photo.setMinimumHeight(140);box.addWidget(self.photo,1)
-        self.recover_image=action('恢复已有图片',self.recover_pending_image,box);self.recover_image.hide()
         row=QHBoxLayout();box.addLayout(row)
         action('放大对比',self.enlarge,row)
         self.random_images=action('随机图片',lambda:self.media_action('random'),row)
@@ -638,7 +658,7 @@ class UnifiedPanel(QWidget):
         if key!=self.key or batch_id!=(self.batch['id'] if self.batch else None):
             if not self.flush():return
             self.key=key;self.batch=batch;self.candidate=None;self.candidate_revision=None;self.image_signature=None
-            self.action_error='';self.queue_notice='';self.pending_image=None;self.recovery_signature=None
+            self.action_error='';self.queue_notice='';self.recovery_notice='';self.recovery_reason='';self.pending_image=None;self.recovery_signature=None
             self.feedback.clear();self.copy_feedback_toggle.setChecked(False);self.image_feedback_toggle.setChecked(False);self.loading=True
             for f,c in self.scopes.items():
                 with QSignalBlocker(c):c.setChecked(self.ui.copy.fields[f].isChecked())
@@ -701,12 +721,27 @@ class UnifiedPanel(QWidget):
     def refresh_pending_image(self):
         rounds=self.jobs.rounds(self.batch['id']) if self.batch else []
         images=self.jobs.images(self.batch['id']) if self.batch else []
-        signature=(self.batch['id'] if self.batch else None,str(self.runtime.generated_root),
+        item = self.bulk.state_for(self.key)
+        blocker = item.get('blocker_draft') if item and item['state'] == 'waiting' else None
+        signature=(self.batch['id'] if self.batch else None,str(self.runtime.generated_root),blocker,
                    tuple(s['id'] for s in self.ui.detail['slots'] if s['active']) if self.ui.detail else (),
                    tuple((r['id'],r['state'],r['updated']) for r in rounds),tuple(v['round_id'] for v in images))
         if signature!=self.recovery_signature and not self.current_busy:
-            self.pending_image=self.runtime.pending_handoff(self.batch['id']) if self.batch else None
-            self.recovery_signature=signature
+            self.recovery_signature = signature
+            if self.batch:
+                outcome = self.runtime.auto_recover_pending(self.batch['id'])
+                self.pending_image = outcome['pending']
+                self.recovery_reason = outcome['reason']
+                if outcome['busy']:
+                    self.recovery_signature = None
+                elif not self.pending_image:
+                    if outcome['recovered']:
+                        self.batch = self.jobs.batch(self.batch['id'])
+                        self.recovery_notice = f"已自动恢复 {outcome['recovered']} 张此前生成的图片，请核对后继续。"
+                        self.action_error = ''
+                    self.bulk.release_image_waiters(self.key)
+                return outcome['recovered']
+        return 0
 
     def choose_copy(self,*_):
         selected=self.history.currentData()
@@ -814,7 +849,7 @@ class UnifiedPanel(QWidget):
             if not self.ui.detail:raise ValueError('请先选择笔记。')
             if self.current_busy or self.ui.host.future is not None or self.ui.copy.fill_locked or self.ui.processing.running:raise ValueError('当前任务正在处理，请等待或停止。')
             if not self.ui.flush_copy():return
-            self.action_error='';self.queue_notice=''
+            self.action_error='';self.queue_notice='';self.recovery_notice=''
             work();self.ui.refresh_review_states(follow_current=False);self.flow.refresh()
             return True
         except Exception as exc:
@@ -960,9 +995,12 @@ class UnifiedPanel(QWidget):
 
     def generate_images(self):
         def start():
-            if self.batch and self.runtime.pending_handoff(self.batch['id']):
-                self.recovery_signature = None
-                raise ValueError('本篇有图片待接收，请先点击“恢复已有图片”。')
+            self.recovery_signature = None
+            recovered = self.refresh_pending_image()
+            if self.pending_image:
+                return
+            if recovered and not self.workflow_state()['missing']:
+                return
             if not self.flush():return
             stage=self.workflow_state()
             if not(stage['reviewing'] or stage['copy']):
@@ -983,7 +1021,7 @@ class UnifiedPanel(QWidget):
                 return
             self.queue_batch=key
             choices={c['slot_id']:c for c in self.jobs.choices(key)}
-            self.queue=[s['id'] for s in self.slots if not choices.get(s['id'],{}).get('selected_id') or choices.get(s['id'],{}).get('redo')]
+            self.queue=[s['id'] for s in self.slots if (not s['adopted_version_id'] and not choices.get(s['id'],{}).get('selected_id')) or choices.get(s['id'],{}).get('redo')]
             if not self.queue:
                 self.flow.message.setText('文案已确认，请检查当前全部图片后审核。');return
             self.next_image()
@@ -1127,6 +1165,9 @@ class UnifiedPanel(QWidget):
             self.select_new_copy(result['batch_id'])
         self.flow.refresh()
         if result['state']!='succeeded':
+            if self.batch and self.batch['id'] == result['batch_id'] and (self.pending_image or self.recovery_notice):
+                self.flow.message.clear()
+                return
             prefix='暂未生成图片，需补充信息：' if result['state']=='needs_input' else '本轮已停止：' if result['state']=='stopped' else '本轮失败：'
             self.flow.message.setText(prefix+result.get('error','请求失败'));return
         if self.queue:QTimer.singleShot(0,self.next_image)
@@ -1176,14 +1217,20 @@ class UnifiedPanel(QWidget):
             primary = self.approve_all_next
             self.confirm_generate.hide()
             self.adopt_images_button.hide()
-        if self.pending_image:
+        blocker = bulk_item.get('blocker_draft') if bulk_item and bulk_item['state'] == 'waiting' else None
+        other = bool(blocker and blocker != self.key)
+        blocked = bool(self.pending_image or other)
+        if blocked:
             primary = self.recover_image
             self.approve_all_next.setEnabled(False)
             self.confirm_generate.setEnabled(False)
-        self.confirm_generate.setToolTip('请先点击“恢复已有图片”。' if self.pending_image else '')
+        self.confirm_generate.setToolTip('请先处理未能恢复的旧图。' if blocked else '')
         for control in (self.approve_all_next, self.confirm_generate, self.confirm_edited, self.adopt_images_button,
-                        self.generate, self.recover_image):
-            name = 'flowPrimary' if control is primary else ''
+                        self.generate, self.recover_image, self.flow.primary):
+            if control is self.flow.primary:
+                name = 'flowPrimary' if self.flow.index != 0 or primary is None else ''
+            else:
+                name = 'flowPrimary' if control is primary else ''
             if reviewed and control is self.generate:
                 name = 'flowTextAction'
             if control.objectName() != name:
@@ -1228,14 +1275,19 @@ class UnifiedPanel(QWidget):
             self.image_feedback_toggle.setText(f'修改 / 重做图片…（已勾选 {marked} 张）' if marked else '修改 / 重做图片…')
         self.stop_button.setEnabled(self.runtime.running or bool(self.queue))
         self.stop_button.setVisible(self.runtime.running or bool(self.queue))
-        self.recover_image.setVisible(bool(self.pending_image) and not busy)
+        self.recover_image.setText('去处理该篇' if other else '重试恢复')
+        self.recover_image.setVisible(blocked)
+        self.ignore_image.setVisible(bool(self.pending_image) and not other)
+        self.ignore_image.setEnabled(available and not busy)
         self.recover_image.setEnabled(available and not busy)
         for edit in self.candidates.values():edit.setReadOnly(busy or not self.candidate)
         live = self.bulk.active_progress(self.key) if self.ui.detail else None
-        if self.pending_image and not busy:
-            self.status_label.setText('已有生成图片待接收，请点击“恢复已有图片”。')
-        elif bulk_item and bulk_item['state'] == 'waiting' and bulk_item.get('blocker_draft'):
+        if other:
             self.status_label.setText(bulk_item['error'])
+        elif self.pending_image:
+            self.status_label.setText('有旧图未能自动恢复：'+self.recovery_reason)
+        elif self.recovery_notice and not busy:
+            self.status_label.setText(self.recovery_notice)
         elif live:
             self.queue_notice = ''
             if live['kind'] == 'reference':
@@ -1331,12 +1383,28 @@ class UnifiedPanel(QWidget):
         action('关闭',dialog.accept,box);dialog.exec()
 
     def recover_pending_image(self):
-        def recover():
-            self.recovery_signature=None;self.refresh_pending_image()
-            if not self.pending_image:raise ValueError('当前没有等待接收的图片。')
-            self.runtime.recover_handoff(self.pending_image['id'])
-            self.recovery_signature=None;self.image_signature=None
-        if self.execute(recover):self.flow.message.setText('已有图片已恢复，请检查结果；点击“生成图片”继续生成剩余缺图。')
+        item = self.bulk.state_for(self.key)
+        if item and item['state'] == 'waiting' and item.get('blocker_draft') not in (None, self.key):
+            self.flow.select_pipeline_note(item['blocker_track'], item['blocker_draft'])
+            return
+        self.recovery_signature = None
+        self.refresh()
+
+    def ignore_pending_image(self):
+        record = self.pending_image
+        if not record:
+            return
+        answer = QMessageBox.question(self, '忽略旧图', '跳过这张旧图后可重新生成，原日志仍保留。继续吗？',
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            try:
+                self.runtime.ignore_handoff(record['id'])
+            except (ValueError, OSError):
+                self.recovery_reason = '任务正在使用旧图，请稍后重试。'
+                self.status()
+                return
+            self.recovery_signature = None
+            self.refresh()
 
     def shutdown(self):self.queue=[];self.bulk.shutdown();self.paint_timer.stop();self.runtime.shutdown();self.flush()
 
@@ -1804,9 +1872,7 @@ class ContentWorkspace(LegacyFlow):
             self.panel.refresh()
             if combined:
                 self.panel.bulk.reconcile_image_preflight(d['id'])
-            if self.index==0 and self.panel.pending_image and not self.panel.current_busy:
-                self.message.setText('已有生成图片待接收，请点击“恢复已有图片”。')
-            elif self.index==0 and self.panel.legacy_input_note:
+            if self.index==0 and self.panel.legacy_input_note:
                 self.message.setText('暂未生成图片，需补充信息：'+self.panel.legacy_input_note+'（原失败记录保留）')
             elif self.index==0 and self.panel.batch and self.panel.batch['state']=='needs_input':
                 self.message.setText('暂未生成图片，需补充信息：'+self.panel.batch['message'])

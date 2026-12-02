@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -301,7 +302,7 @@ class CodexRuntime(QObject):
         if expected_config is not None and config!=expected_config:
             raise ValueError('排队后 Codex 设置已变化，请重新提交。')
         if self.pending_handoff(batch_id):
-            raise ValueError('本任务已有图片尚未完成交接，请点击图片区的“恢复已有图片”；不会重新生成。')
+            raise ValueError('本任务已有图片尚未完成交接，请先处理旧图。')
         if not self.override and (not Path(config['codex']).is_file() or Path(config['codex']).suffix.lower() in ('.cmd','.bat')):
             raise ValueError('未找到可直接运行的 Codex CLI，请在设置中选择 codex.exe。')
         root = self.jobs.directory(batch_id)
@@ -434,7 +435,7 @@ class CodexRuntime(QObject):
             except (OSError,subprocess.TimeoutExpired): pass
         if self.process: self.process.kill()
 
-    def validate(self, result):
+    def validate(self, result, *, inspect_only=False):
         batch = self.jobs.batch(self.record['batch_id'])
         if not self.observed or set(self.observed) != {batch['session_id']}:
             raise ValueError('缺少本轮会话事件。')
@@ -493,7 +494,10 @@ class CodexRuntime(QObject):
             if result.get('image_status')!='generated':issues.append('模型未确认生成成功，已按本轮真实文件交接。')
             if issues:result['handoff_warnings']=issues
             from .codex_image_handoff import collect
-            checked=collect(self.jobs,self.record,result,self.generated_root,self.before,self.started_epoch,getattr(self,'ended_epoch',time.time()),wrong_round)
+            checked=collect(self.jobs,self.record,result,self.generated_root,self.before,self.started_epoch,
+                            getattr(self,'ended_epoch',time.time()),wrong_round,inspect_only=inspect_only)
+            if inspect_only:
+                return
             result.clear();result.update(checked)
 
     def finish(self, code, status, *, failed_to_start=False):
@@ -571,16 +575,107 @@ class CodexRuntime(QObject):
                 return batch, self.jobs.compatible(batch)
             except CodexResubmitRequired:
                 if self.pending_handoff(batch['id']):
-                    raise ValueError('本篇有图片待接收，请先点击“恢复已有图片”。') from None
+                    raise ValueError('本篇有图片待接收，请先处理旧图。') from None
             batch = self.jobs.prepare(track, draft, config, preserve_copy_from=batch['id'])
         return batch, self.jobs.compatible(batch)
 
-    def pending_handoff(self,batch_id):
-        from .codex_image_handoff import pending_orphan
-        return self.jobs.pending_handoff(batch_id) or pending_orphan(self.jobs,batch_id,self.generated_root)
+    def legacy_image_result(self, record, batch, root, directory, *, inspect_only=False):
+        identity=record['id']
+        process=json.loads((directory/'process.json').read_text(encoding='utf-8'))
+        if (process.get('exit_code') != 0 or process.get('session_id') != batch['session_id']
+                or record['state'] in ('stopped','interrupted') or process.get('state') == 'stopped'):
+            raise ValueError('原轮次没有正常结束或会话不符，不能自动恢复。')
+        events=[]
+        for line in (directory/'events.jsonl').read_text(encoding='utf-8').splitlines():
+            try:
+                event=json.loads(line)
+                if isinstance(event,dict):events.append(event)
+            except ValueError:continue
+        if not any(e.get('type')=='turn.completed' for e in events) or {e.get('thread_id') for e in events if e.get('type')=='thread.started'}!={batch['session_id']}:
+            raise ValueError('缺少原轮次完整结束和会话事件。')
+        for event in events:
+            item=event.get('item',{})
+            if event.get('type') in ('error','turn.failed') or (isinstance(item,dict) and item.get('type')=='error'):
+                if not is_transport_notice(event):raise ValueError('原轮次有未恢复的错误，不能自动交接。')
+        checkpoint_path=directory/'image-checkpoint.json'
+        checkpoint=json.loads(checkpoint_path.read_text(encoding='utf-8')) if checkpoint_path.exists() else {}
+        started=json.loads((directory/'started.json').read_text(encoding='utf-8'))['started_epoch']
+        if checkpoint and any(checkpoint.get(k)!=v for k,v in dict(round_id=identity,batch_id=batch['id'],request_sha256=record['request_sha']).items()):
+            raise ValueError('本轮文件检查点身份变化。')
+        result=json.loads((directory/'result.json').read_text(encoding='utf-8'))
+        if not isinstance(result, dict):
+            raise ValueError('缺少有效的图片结果。')
+        checker=CodexRuntime(self.jobs.library,generated_root=self.generated_root)
+        checker.record=record;checker.root=root;checker.directory=directory
+        checker.before=set(checkpoint.get('before',[]));checker.started_epoch=started
+        checker.ended_epoch=started+process['elapsed_seconds'];checker.observed=[batch['session_id']]
+        checker.turn_completed=True
+        checker.attached=attached_images(json.loads(record['request']))
+        try:checker.validate(result, inspect_only=inspect_only)
+        finally:checker.record=None;checker.deleteLater()
+        return result
+
+    def pending_handoff(self, batch_id):
+        from .codex_image_handoff import receipt_identity
+        batch = self.jobs.batch(batch_id)
+        root = self.jobs.directory(batch_id)
+        for record in self.jobs.unreceived_image_rounds(batch_id):
+            directory = root/'rounds'/f"{record['ordinal']:04d}-image"
+            receipt = directory/'image-receipt.json'
+            try:
+                if receipt.is_file():
+                    value = json.loads(receipt.read_text(encoding='utf-8'))
+                    receipt_identity(self.jobs, record, value)
+                    attempt = value['attempt']
+                    result = value['result']
+                    if not {'attempt','output','sha256','width','height','format','status'} <= attempt.keys():
+                        continue
+                    if not isinstance(result, dict) or not {'saved_image','image_sha256','round_id'} <= result.keys():
+                        continue
+                else:
+                    self.legacy_image_result(record, batch, root, directory, inspect_only=True)
+                return record
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+        return None
+
+    def auto_recover_pending(self, batch_id):
+        result = dict(recovered=0, pending=None, reason='', busy=False)
+        while record := self.pending_handoff(batch_id):
+            if self.running or self.jobs.session_running(self.jobs.batch(batch_id)):
+                result.update(busy=True)
+                break
+            try:
+                self.recover_handoff(record['id'])
+            except CodexResubmitRequired:
+                result.update(pending=record, reason='笔记内容已变化，请核对旧图。')
+                break
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, StopIteration):
+                result.update(pending=record, reason='图片文件或笔记已变化，请检查后重试。')
+                break
+            result['recovered'] += 1
+        return result
+
+    def ignore_handoff(self, identity):
+        record = self.jobs.round(identity)
+        batch = self.jobs.batch(record['batch_id'])
+        lock = QLockFile(str(self.jobs.directory(batch['id'])/'execution.lock'))
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            raise ValueError('任务仍在运行，请稍后重试。')
+        try:
+            def ignore(c):
+                c.execute('BEGIN IMMEDIATE')
+                if self.jobs._session_running(c, batch):
+                    raise ValueError('请等待当前请求结束。')
+                c.execute('INSERT OR IGNORE INTO app_meta(key,value) VALUES (?,?)',
+                          ('codex_ignored_image:'+identity, '1'))
+            self.jobs.db.submit(ignore).result()
+        finally:
+            lock.unlock()
 
     def recover_handoff(self,identity):
-        """User-triggered local reception only: no process launch or AI request."""
+        """Register a locally verified candidate without launching a process."""
         if self.running:raise ValueError('请等待当前请求结束后再恢复交接。')
         record=self.jobs.round(identity);batch=self.jobs.batch(record['batch_id']);root=self.jobs.directory(batch['id'])
         if self.jobs.session_running(batch):raise ValueError('请先等待本会话的当前请求结束。')
@@ -590,40 +685,14 @@ class CodexRuntime(QObject):
         directory=root/'rounds'/f"{record['ordinal']:04d}-image"
         try:
             if record['kind']!='image' or record['state'] in ('queued','running'):raise ValueError('请选择已结束的图片轮次。')
+            if self.jobs.db.get('codex_ignored_image:'+identity, ''):
+                raise ValueError('这张旧图已经忽略。')
+            existing = self.jobs.library.query('SELECT id FROM codex_image_candidates WHERE round_id=?', (identity,))
+            if existing:
+                return existing[0]['id']
             from .codex_image_handoff import resume_receipt
             if (directory/'image-receipt.json').is_file():result=resume_receipt(self.jobs,record)
             else:
-                process=json.loads((directory/'process.json').read_text(encoding='utf-8'))
-                if process.get('exit_code')!=0 or process.get('session_id')!=batch['session_id']:
-                    raise ValueError('原轮次没有正常结束或会话不符，不能自动恢复。')
-                events=[]
-                for line in (directory/'events.jsonl').read_text(encoding='utf-8').splitlines():
-                    try:
-                        event=json.loads(line)
-                        if isinstance(event,dict):events.append(event)
-                    except ValueError:continue
-                if not any(e.get('type')=='turn.completed' for e in events) or {e.get('thread_id') for e in events if e.get('type')=='thread.started'}!={batch['session_id']}:
-                    raise ValueError('缺少原轮次完整结束和会话事件。')
-                for event in events:
-                    item=event.get('item',{})
-                    if event.get('type') in ('error','turn.failed') or (isinstance(item,dict) and item.get('type')=='error'):
-                        if not is_transport_notice(event):raise ValueError('原轮次有未恢复的错误，不能自动交接。')
-                checkpoint_path=directory/'image-checkpoint.json'
-                checkpoint=json.loads(checkpoint_path.read_text(encoding='utf-8')) if checkpoint_path.exists() else {}
-                started=json.loads((directory/'started.json').read_text(encoding='utf-8'))['started_epoch']
-                if checkpoint and any(checkpoint.get(k)!=v for k,v in dict(round_id=identity,batch_id=batch['id'],request_sha256=record['request_sha']).items()):
-                    raise ValueError('本轮文件检查点身份变化。')
-                checker=CodexRuntime(self.jobs.library,generated_root=self.generated_root)
-                checker.record=record;checker.root=root;checker.directory=directory
-                checker.before=set(checkpoint.get('before',[]));checker.started_epoch=started
-                checker.ended_epoch=started+process['elapsed_seconds'];checker.observed=[batch['session_id']]
-                checker.turn_completed=True
-                checker.attached=attached_images(json.loads(record['request']))
-                result=json.loads((directory/'result.json').read_text(encoding='utf-8'))
-                try:checker.validate(result)
-                finally:checker.record=None;checker.deleteLater()
-            candidate=self.jobs.recover_handoff(identity,result)
-            write_json(directory/'handoff-recovery.json',dict(round_id=identity,candidate_id=candidate,
-                state='awaiting_review',message='已有图片已接收为候选，原轮次状态和日志保持不变。',ai_requests=0))
-            return candidate
+                result=self.legacy_image_result(record,batch,root,directory)
+            return self.jobs.recover_handoff(identity,result)
         finally:lock.unlock()

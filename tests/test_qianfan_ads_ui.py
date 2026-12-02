@@ -1527,3 +1527,71 @@ def test_sync_summary_formats_beijing_time_and_marks_sync_failure(tmp_path, monk
         app.processEvents()
     finally:
         rt.close()
+
+
+def test_ad_plan_receipt_exception_preserves_edit_url_and_published_on_sqlite_error(tmp_path, monkeypatch):
+    import sqlite3
+
+    app = QApplication.instance() or QApplication([])
+    rt = Runtime(tmp_path / 'data')
+    try:
+        lib = Library(rt)
+        mailbox = tmp_path / 'mailbox'
+        mailbox.mkdir()
+        monkeypatch.setattr(edge, 'mailbox', lambda: mailbox)
+        host = QWidget()
+        host.service = lib
+        ads = QianfanAdsWidget(host)
+        ads.timer.stop()
+        svc = QianfanAds(lib)
+        item = {'product_id': '6b03c2ba7f46d50015481f84', 'product_name': '测试品', 'note_ids': ['6b06974c000000002a00e001']}
+
+        # 1) Corrupt receipt on submit=True preserves edit_url evidence when falling back to uncertain
+        batch1_id, plan1_ids = svc.create_batch('方案1', 'auto_publish', default_standard_config(), [{'plan_name': '计划1', 'bid': '1.0', 'items': [item]}])
+        plan1_id = plan1_ids[0]
+        svc.mark_plan_running(plan1_id)
+        edit_url = 'https://chengfeng.xiaohongshu.com/cf/ad/create/238796429?from=manage'
+        job1 = {'id': 'corrupt-job-1', 'submit': True, 'edit_url': edit_url, 'expires': '2099-01-01T00:00:00+08:00'}
+        edge.ad_result_path(mailbox, job1['id']).write_text('{not-json', encoding='utf-8')
+        ads._active_job = job1
+        ads._active_plan_id = plan1_id
+        ads._active_queue = [{'plan_id': plan1_id, 'row_index': None}]
+        ads._active_library = lib
+        ads._active_batch_id = batch1_id
+        ads._active_batch_ids = [batch1_id]
+        ads.poll()
+        saved1 = svc.get_plan(plan1_id)
+        assert saved1['state'] == 'uncertain'
+        assert saved1['evidence'].get('edit_url') == edit_url
+
+        # 2) sqlite3.Error after published recorded keeps DB state published and cleanly finishes batch
+        batch2_id, plan2_ids = svc.create_batch('方案2', 'auto_publish', default_standard_config(), [{'plan_name': '计划2', 'bid': '1.0', 'items': [item]}])
+        plan2_id = plan2_ids[0]
+        svc.mark_plan_running(plan2_id)
+        job2 = {'id': 'pub-sqlite-err-1', 'submit': True, 'expires': '2099-01-01T00:00:00+08:00'}
+        edge.ad_result_path(mailbox, job2['id']).write_text(json.dumps({'state': 'published'}), encoding='utf-8')
+        ads._active_job = job2
+        ads._active_plan_id = plan2_id
+        ads._active_queue = [{'plan_id': plan2_id, 'row_index': None}]
+        ads._active_library = lib
+        ads._active_batch_id = batch2_id
+        ads._active_batch_ids = [batch2_id]
+        calls = [0]
+        orig_refresh = ads._refresh_note_table
+
+        def flaky_refresh():
+            calls[0] += 1
+            if calls[0] == 1:
+                raise sqlite3.OperationalError('transient db busy')
+            return orig_refresh()
+
+        monkeypatch.setattr(ads, '_refresh_note_table', flaky_refresh)
+        ads.poll()
+        assert svc.get_plan(plan2_id)['state'] == 'published'
+        assert ads._active_job is None
+
+        ads.shutdown()
+        host.close()
+        app.processEvents()
+    finally:
+        rt.close()

@@ -110,8 +110,40 @@ class NoteEditor(QDialog):
 
 class ImportPreview(QDialog):
     def __init__(self,parent,items,track_name):
-        super().__init__(parent); self.setWindowTitle('确认导入到：'+track_name); self.resize(1050,600)
-        self.items=items; layout=QVBoxLayout(self)
+        super().__init__(parent)
+        self.items=items
+        self.workbench=None
+        self.table=None
+        self._confirmed_discard=False
+        layout=QVBoxLayout(self)
+        is_note_batch=bool(items) and any(item.kind=='note' for item in items)
+        if is_note_batch:
+            from .note_import_preview_ui import NoteImportWorkbench
+            self.setWindowTitle('导入预览与预编辑 — '+track_name)
+            self.setWindowFlags(self.windowFlags() | Qt.WindowMinMaxButtonsHint)
+            self.resize(1320,840)
+            self.setMinimumSize(940,620)
+            self.workbench=NoteImportWorkbench(items,track_name,self)
+            layout.addWidget(self.workbench,1)
+            footer=QHBoxLayout()
+            self.summary_label=QLabel()
+            self.summary_label.setTextFormat(Qt.PlainText)
+            self.summary_label.setWordWrap(True)
+            footer.addWidget(self.summary_label,1)
+            box=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel)
+            self.ok_button=box.button(QDialogButtonBox.Ok)
+            self.cancel_button=box.button(QDialogButtonBox.Cancel)
+            self.cancel_button.setText('取消')
+            for btn in (self.ok_button,self.cancel_button):
+                btn.setAutoDefault(False); btn.setDefault(False)
+            box.accepted.connect(self.accept); box.rejected.connect(self.reject)
+            footer.addWidget(box)
+            layout.addLayout(footer)
+            self.workbench.state_changed.connect(self._sync_note_footer)
+            self._sync_note_footer()
+            return
+
+        self.setWindowTitle('确认导入到：'+track_name); self.resize(1050,600)
         layout.addWidget(QLabel('勾选需要导入的记录。商品 ID 可双击修改；缺失项会保留提示。原文件不移动。'))
         self.table=QTableWidget(len(items),6); self.table.setHorizontalHeaderLabels(['导入','ID','标题 / 名称','图片数','处理方式','需要核对'])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -137,7 +169,40 @@ class ImportPreview(QDialog):
         box=QDialogButtonBox(QDialogButtonBox.Ok|QDialogButtonBox.Cancel)
         box.button(QDialogButtonBox.Ok).setText('确认导入'); box.button(QDialogButtonBox.Cancel).setText('取消')
         box.accepted.connect(self.accept);box.rejected.connect(self.reject);layout.addWidget(box)
+
+    def _sync_note_footer(self):
+        if self.workbench is None:
+            return
+        counts=self.workbench.import_counts()
+        self.summary_label.setText(self.workbench.commit_summary_text())
+        if counts['sampling_only'] and not (counts['new'] or counts['version']):
+            self.ok_button.setText(f'确认更新随机池（{counts["sampling_only"]} 篇）')
+        elif counts['effective']==0 and counts['newly_excluded']>0:
+            self.ok_button.setText(f'确认并记住剔除（{counts["newly_excluded"]} 篇）')
+        else:
+            self.ok_button.setText(f'确认导入（{counts["effective"]} 篇）')
+        self.ok_button.setEnabled(counts['effective']>0 or counts['newly_excluded']>0)
+
+    def reject(self):
+        if self.workbench is not None and not self._confirmed_discard and self.workbench.has_modifications():
+            prompt=QMessageBox(self)
+            prompt.setWindowTitle('放弃预编辑改动')
+            prompt.setIcon(QMessageBox.Question)
+            prompt.setTextFormat(Qt.PlainText)
+            prompt.setText('当前已有预编辑或勾选改动，确定放弃并关闭吗？\n原 Excel 和 ZIP 文件不会被修改。')
+            discard=prompt.addButton('放弃修改',QMessageBox.DestructiveRole)
+            keep=prompt.addButton('继续编辑',QMessageBox.RejectRole)
+            prompt.setDefaultButton(keep)
+            prompt.setEscapeButton(keep)
+            prompt.exec()
+            if prompt.clickedButton()!=discard:
+                return
+            self._confirmed_discard=True
+        super().reject()
+
     def selected_items(self):
+        if self.workbench is not None:
+            return self.workbench.apply_all()
         for r,item in enumerate(self.items):
             item.selected=self.table.item(r,0).checkState()==Qt.Checked
             if item.kind=='product': item.external_id=self.table.item(r,1).text().strip(); item.title=self.table.item(r,2).text()
@@ -266,6 +331,9 @@ class LibraryWidget(QWidget):
         from .qianfan_ads_ui import QianfanAdsWidget
         self.qianfan_ads = QianfanAdsWidget(self)
         self.tabs.addTab(self.qianfan_ads, '推广计划')
+        from .qianfan_featured_ui import FeaturedNotesWidget
+        self.qianfan_featured = FeaturedNotesWidget(self)
+        self.tabs.addTab(self.qianfan_featured, '商品精选笔记')
         account,av=page('选择当前赛道绑定的一个窗口并连接。每次只发布当前一篇，发布后记录笔记与商品对应关系。')
         av.addWidget(QLabel('本次使用的比特浏览器窗口'))
         self.browser_choice=QComboBox();av.addWidget(self.browser_choice)
@@ -290,12 +358,19 @@ class LibraryWidget(QWidget):
         from .mobile_distribution_ui import MobileAccountsWidget
         self.mobile_accounts = MobileAccountsWidget(self, MobileDistribution(self.service))
         self.tabs.addTab(self.mobile_accounts, '账号管理')
-        self.navigation=WorkspaceNavigation(self,{
+        from .peer_collection_ui import PeerCollectionController
+        self.peer_collection = PeerCollectionController(self)
+        for peer_name, peer_widget in self.peer_collection.pages.items():
+            self.tabs.addTab(peer_widget, peer_name)
+        nav_pages = {
+            **self.peer_collection.pages,
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
             '账号管理':self.mobile_accounts,
-            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,'商品笔记':self.qianfan,'推广计划':self.qianfan_ads,
+            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,'商品笔记':self.qianfan,'商品精选笔记':self.qianfan_featured,'推广计划':self.qianfan_ads,
             '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
-            'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log})
+            'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log,
+        }
+        self.navigation=WorkspaceNavigation(self, nav_pages)
         layout.addWidget(self.navigation,1)
         self.processing_footer=QWidget();footer=QHBoxLayout(self.processing_footer)
         footer.setContentsMargins(24,8,24,8)
@@ -481,6 +556,7 @@ class LibraryWidget(QWidget):
             return
         track=self.current_track()
         if hasattr(self,'topic_library'):self.topic_library.refresh()
+        if hasattr(self,'peer_collection'):self.peer_collection.refresh_all_pages()
         self.production.browser.sync_binding()
         self.sync_track_list()
         self.production.clear()
@@ -564,6 +640,7 @@ class LibraryWidget(QWidget):
                        '\n'.join((r['title'] or '无标题') for r in records[:8])+
                        (f'\n\n同时删除 {len(tasks)} 个关联任务及本地制作和发布记录，详见下方。'
                         '\n图片文件和小红书上的帖子会保留。' if tasks else '\n\n图片文件和原始导入文件会保留。')+
+                       '\n已删除的笔记会记为「曾剔除」，后续再次导入时将自动跳过（可在导入预览的「曾剔除」中重新勾选恢复）。'+
                        '\n删除后无法直接撤销。')
         details='\n'.join(r['external_id']+' · '+(r['title'] or '无标题') for r in records)
         if tasks:
@@ -847,7 +924,15 @@ class LibraryWidget(QWidget):
         if dialog.exec()!=QDialog.Accepted:return
         selected=dialog.selected_items()
         def finish(report):
-            message=f"新增 {report['added']} 条，新增来源版本 {report['versions']} 条，跳过 {report['skipped']} 条。"
+            parts = [f"新增 {report['added']} 条"]
+            if report['versions']:
+                parts.append(f"新增来源版本 {report['versions']} 条")
+            parts.append(f"跳过 {report['skipped']} 条")
+            message = '，'.join(parts) + '。'
+            if report.get('excluded'):
+                message += f" 其中已记住剔除 {report['excluded']} 条，后续再次导入将自动跳过。"
+            if report.get('sampling_updated'):
+                message += f" 另有 {report['sampling_updated']} 条仅更新了随机池设置。"
             if report['failed']:message+='\n\n失败项：\n'+'\n'.join(r['item']+'：'+r['error'] for r in report['failed'])
             QMessageBox.information(self,'导入结果',message);self.refresh()
         self.busy(lambda:self.service.import_items(track,selected),finish)
@@ -863,7 +948,7 @@ class LibraryWidget(QWidget):
         target=Path(parent)/('助手恢复-'+datetime.now().strftime('%Y%m%d-%H%M%S'))
         def finish(path):
             if QMessageBox.question(self,'恢复完成','资料已恢复到：\n'+path+'\n\n现在切换到这份资料？')==QMessageBox.Yes:self.use_directory(path)
-        self.busy(lambda:Library.restore(archive,target),finish,operation='恢复资料')
+        self.busy(lambda:Library.restore(archive,target,original_root=self.runtime.root),finish,operation='恢复资料')
     def switch_directory(self):
         path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
         if path:self.use_directory(path)
@@ -877,6 +962,10 @@ class LibraryWidget(QWidget):
             self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if hasattr(self, 'qianfan_ads') and self.qianfan_ads.running:
             self.status.setText('千帆推广计划正在搭建，请先停止并等待结束后切换资料目录。');return
+        if hasattr(self, 'peer_collection') and self.peer_collection.running:
+            self.status.setText('批量采集正在进行，请先停止后再切换资料目录。');return
+        if self.qianfan_featured.running:
+            self.status.setText('商品精选笔记正在处理，请先停止后再切换资料目录。');return
         if self.production.processing.running or queue.running:
             self.status.setText('图片正在处理，请等待完成后切换资料目录。');return
         if flow.panel.codex_running:
@@ -937,6 +1026,9 @@ class LibraryWidget(QWidget):
             self.refresh_account_panel()
             if hasattr(self, 'qianfan_ads'):
                 self.qianfan_ads.reset_for_library()
+            if hasattr(self, 'peer_collection'):
+                self.peer_collection.reset_for_library()
+            self.qianfan_featured.reset_for_library()
         def failed(error):
             queue.restore_dispatch()
             QMessageBox.warning(self, '操作未完成', str(error))
@@ -951,6 +1043,9 @@ class LibraryWidget(QWidget):
         self.qianfan.cancel()
         if hasattr(self, 'qianfan_ads'):
             self.qianfan_ads.shutdown()
+        if hasattr(self, 'peer_collection'):
+            self.peer_collection.shutdown()
+        self.qianfan_featured.shutdown()
         self.production.pipeline_refresh_timer.stop()
         self.production.content_flow.local_queue.shutdown()
         self.production.content_flow.panel.shutdown()

@@ -50,6 +50,9 @@ class MainWindow(QMainWindow):
         if hasattr(self.library, 'qianfan_ads') and self.library.qianfan_ads.running:
             self.library.status.setText('千帆推广计划正在搭建，请先点击停止后再关闭。')
             event.ignore(); return
+        if hasattr(self.library, 'peer_collection') and self.library.peer_collection.running:
+            self.library.status.setText('批量采集正在进行，请先点击停止后再关闭。')
+            event.ignore(); return
         if self.library.production.processing.running:
             self.library.status.setText('图片正在处理，请等待本批完成后关闭。')
             event.ignore(); return
@@ -82,6 +85,7 @@ def main(argv=None) -> int:
     parser.add_argument("--data-dir", type=Path, help="指定独立数据目录（本次不读取或修改目录记忆）；默认使用上次选择")
     parser.add_argument("--self-test", type=Path, help="仅在全新目录内执行隔离启动检查")
     parser.add_argument("--self-test-live", action="store_true", help="在隔离自检中实际生成安卓实况")
+    parser.add_argument("--initial-data-dir", type=Path, help="源码快捷方式首次使用的资料目录")
     args = parser.parse_args(argv)
     if args.self_test_live and not args.self_test:
         parser.error("--self-test-live 需要 --self-test 指定全新目录")
@@ -101,7 +105,7 @@ def main(argv=None) -> int:
         from .startup import select_data_directory
         root, settings_path = select_data_directory(
             program_dir(), frozen=getattr(sys, 'frozen', False),
-            explicit=args.data_dir, self_test=args.self_test)
+            explicit=args.data_dir, self_test=args.self_test, initial=args.initial_data_dir)
         runtime = Runtime(root, settings_path=settings_path)
         from . import manual_notes
         if manual_notes.ENABLED:

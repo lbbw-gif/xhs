@@ -17,6 +17,11 @@ def test_remembered_directory_and_isolation(tmp_path):
     assert settings==tmp_path/'artifacts/gui-development/settings.json'
     assert select_data_directory(tmp_path,frozen=True,explicit=tmp_path/'explicit')==(tmp_path/'explicit',None)
     assert select_data_directory(tmp_path,frozen=True,self_test=tmp_path/'check')==(tmp_path/'check/data',None)
+    initial, prefs = select_data_directory(tmp_path, initial=tmp_path/'release-data')
+    assert initial == tmp_path/'release-data'
+    write_json(prefs, {'data_dir':str(root)})
+    assert select_data_directory(tmp_path, initial=tmp_path/'release-data') == (root,prefs)
+    assert select_data_directory(tmp_path, frozen=True, initial=tmp_path/'release-data') == (root, tmp_path/'settings.json')
 
 
 @pytest.mark.parametrize('value',[{'data_dir':'relative'}, {'data_dir':123}, {}, {'data_dir':'Z:/missing-library'}, 'bad json'])

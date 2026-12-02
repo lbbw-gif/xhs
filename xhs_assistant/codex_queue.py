@@ -22,6 +22,7 @@ class CodexQueue(QObject):
     changed = Signal()
     copy_ready = Signal(str)
     image_ready = Signal(str, str)
+    images_recovered = Signal(str, int)
     progress_tick = Signal(str)
 
     def __init__(self, primary, parent, *, primary_queue_owner=lambda: None):
@@ -32,6 +33,7 @@ class CodexQueue(QObject):
         self.data = json.loads(self.library.db.get(KEY, '{}'))
         self.enabled = False
         self.paused = False
+        self.waiting_for_recovery = False
         self.closing = False
         self.active = {}
         self._tick_marks = {}
@@ -197,6 +199,7 @@ class CodexQueue(QObject):
         pending = {item['draft']: item for item in history if item['state'] in PENDING}
         seq = max(self.data.get('next_seq', 0), max((item['seq'] for item in self.items), default=-1) + 1)
         items, entries, awaiting_recovery = [], [], []
+        resolved_drafts = set()
         updated_old = False
         seen = set()
         for record in records:
@@ -219,9 +222,14 @@ class CodexQueue(QObject):
                 batch = jobs.latest(draft)
                 if kind == 'redo' and not batch:
                     continue
-                if batch and self.primary.pending_handoff(batch['id']):
+                outcome = self.primary.auto_recover_pending(batch['id']) if batch else None
+                if outcome and outcome['recovered']:
+                    self.images_recovered.emit(batch['id'], outcome['recovered'])
+                if outcome and outcome['pending']:
                     awaiting_recovery.append(item['title'])
                     continue
+                if outcome and not outcome['busy']:
+                    resolved_drafts.add(draft)
                 # A queued item still owns its package until it leaves the queue.
                 if old:
                     detail, _ = jobs.compatible(batch)
@@ -286,9 +294,11 @@ class CodexQueue(QObject):
                 item.update(state='failed', error=str(exc), requires_resubmit=True)
             items.append(item)
         if not items and not updated_old:
+            for draft in resolved_drafts:
+                self.release_image_waiters(draft)
             if awaiting_recovery:
                 titles = '、'.join(f'「{title}」' for title in awaiting_recovery)
-                raise ValueError(f'笔记{titles}有图片待接收，请先点击“恢复已有图片”。')
+                raise ValueError(f'笔记{titles}有旧图未能自动恢复，请在该篇底部处理。')
             return (0, 0)
         merged = {item['id'] for item in items if item['state'] == 'queued' and item['draft'] in pending}
         if not append:
@@ -314,6 +324,8 @@ class CodexQueue(QObject):
             # Preserve each worker's association with the entry in the saved queue.
             for worker, (item, lane) in self.active.items():
                 self.active[worker] = (next(saved for saved in history if saved['id'] == item['id']), lane)
+        for draft in resolved_drafts:
+            self.release_image_waiters(draft)
         if not append or not self.paused:
             self.resume()
         else:
@@ -355,8 +367,10 @@ class CodexQueue(QObject):
                 raise CodexResubmitRequired('当前图片已更换，请核对后重新提交。')
         done = item['done']
         rounds = item['rounds'][done:]
-        remaining = [request for request in rounds
-                     if request['kind'] != 'image' or request['slot'] in media]
+        selected = {choice['slot_id'] for choice in jobs.choices(batch['id'])
+                    if choice['selected_id'] and not choice['redo']}
+        remaining = [request for request in rounds if request['kind'] != 'image' or
+                     (request['slot'] in media and (request.get('redo') or request['slot'] not in selected))]
         expected = item.get('expected', dict(copy=copy['revision']))
         if any(request['kind'] == 'copy' for request in remaining) and expected['copy'] != copy['revision']:
             raise CodexResubmitRequired('排队后图文已变化，请核对后重新提交。')
@@ -469,6 +483,7 @@ class CodexQueue(QObject):
         self.library.db.submit(assign).result()
 
     def pause(self):
+        self.waiting_for_recovery = False
         self.enabled = False
         self.paused = True
         self.timer.stop()
@@ -522,14 +537,40 @@ class CodexQueue(QObject):
         self.changed.emit()
         return True
 
+    def release_image_waiters(self, draft):
+        waiting = [item for item in self.items if item['state'] == 'waiting' and item.get('blocker_draft') == draft]
+        if not waiting:
+            return
+        for item in waiting:
+            item.update(state='queued', error='')
+            item.pop('blocker_draft', None)
+            item.pop('blocker_track', None)
+        if self.waiting_for_recovery:
+            self.enabled = True
+            self.paused = self.waiting_for_recovery = False
+        self.save()
+        self.changed.emit()
+        self.wake_after_primary()
+
+    def recover_batch(self, worker, batch):
+        outcome = worker.auto_recover_pending(batch['id'])
+        if outcome['recovered']:
+            self.images_recovered.emit(batch['id'], outcome['recovered'])
+        if not outcome['pending'] and not outcome['busy']:
+            self.release_image_waiters(batch['draft_id'])
+        return outcome
+
     def blocked_handoff(self, worker, batch):
-        if not batch['session_id']:
-            return None
         related = self.library.query("""SELECT id,draft_id,track_id FROM codex_batches
-                                      WHERE active=1 AND session_id=? AND id!=?
-                                      AND state IN ('failed','interrupted','needs_input','stopped')""",
+                                      WHERE active=1 AND session_id=? AND id!=? ORDER BY rowid""",
                                      (batch['session_id'], batch['id']))
-        return next((row for row in related if worker.pending_handoff(row['id'])), None)
+        for row in [batch, *related]:
+            outcome = self.recover_batch(worker, row)
+            if outcome['busy']:
+                return row, None
+            if outcome['pending']:
+                return row, outcome['reason']
+        return None
 
     def dispatch(self):
         if not self.enabled or self.primary_busy:
@@ -547,22 +588,27 @@ class CodexQueue(QObject):
                     lane = jobs.db.submit(lambda c: codex_sessions.lane_key(c, batch)).result()
                     if lane in occupied:
                         continue
-                    saved_rounds = jobs.rounds(batch['id']) if item.get('round_id') else []
-                    self.reconcile_remaining_rounds(item, batch, saved_rounds)
-                    if item['state'] == 'succeeded':
-                        continue
                     worker.override = self.primary.override
                     worker.generated_root = self.primary.generated_root
                     resolved=dict(batch)
                     resolved['session_id'] = batch['session_id'] or jobs.shared_session(batch['id']).get('session_id')
-                    blocker = batch if worker.pending_handoff(batch['id']) else self.blocked_handoff(worker, resolved)
-                    if blocker:
+                    blocked = self.blocked_handoff(worker, resolved)
+                    if blocked:
+                        blocker, reason = blocked
+                        if reason is None:
+                            self.timer.start(1000)
+                            continue
                         track, draft = blocker['track_id'], blocker['draft_id']
                         note = next(iter(jobs.production.list_drafts(track, draft_ids=[draft])), {})
                         title = note.get('copy_title') or note.get('name') or draft
                         item.update(blocker_draft=draft, blocker_track=track)
                         raise codex_sessions.SessionDeferred(
-                            f'同会话笔记「{title}」有图片待接收，请打开该笔记点击“恢复已有图片”后继续。')
+                            '有旧图未能自动恢复：'+reason if draft == item['draft'] else
+                            f'同会话另一篇「{title}」有旧图异常，处理后继续。')
+                    saved_rounds = jobs.rounds(batch['id']) if item.get('round_id') else []
+                    self.reconcile_remaining_rounds(item, batch, saved_rounds)
+                    if item['state'] == 'succeeded':
+                        continue
                     request = dict(item['rounds'][item['done']])
                     kind = request.pop('kind')
                     if kind == 'image' and any(entry['kind'] == 'image' for entry in item['rounds'][:item['done']]):
@@ -590,6 +636,7 @@ class CodexQueue(QObject):
                     occupied.add(lane)
                 break
         if not self.running and not any(item['state'] == 'queued' for item in self.items):
+            self.waiting_for_recovery = self.enabled and any(i.get("blocker_draft") and i["state"] == "waiting" for i in self.items)
             self.enabled = False
             self.paused = self.pending
         self.save()
@@ -609,6 +656,7 @@ class CodexQueue(QObject):
         else:
             item.update(state='failed', error=result.get('error', '本轮未完成，请核对后手动重试。'))
         if not self.running and not any(item['state'] == 'queued' for item in self.items):
+            self.waiting_for_recovery = self.enabled and any(i.get("blocker_draft") and i["state"] == "waiting" for i in self.items)
             self.enabled = False
             self.paused = self.pending
         self.save()

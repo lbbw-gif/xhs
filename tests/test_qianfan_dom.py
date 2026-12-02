@@ -269,3 +269,42 @@ def test_daily_collection_paginates_delight_goto_input_and_respects_disabled(pag
         assert len({entry['id'] for entry in result['entries']}) == 12
     else:
         assert result['reason'] == '找不到可用的分页控件。'
+
+
+def test_qianfan_reads_titleless_note_without_confusing_author_and_title(page):
+    note = '6b0e4e64000000002c03b64a'
+    missing_author_note = '6b0e4e64000000002c03b64b'
+    product = 'c' * 24
+    page.set_content(f"""
+        <base href="http://127.0.0.1/">
+        <div id="list"><div>共 1 条，1 页</div>
+          <div class="d-table" style="display:grid">
+            <div class="d-th" style="grid-row:1;grid-column:1">笔记信息</div>
+            <div class="d-th" style="grid-row:1;grid-column:2">关联商品</div>
+            <div class="d-th" style="grid-row:1;grid-column:3">发布时间</div>
+            <div class="d-td" style="grid-row:2;grid-column:1">
+              <a href="/discovery/item/{note}">
+                <span><svg></svg></span><br>
+                <span>Sylux.予光</span><br>笔记ID: {note}
+              </a>
+            </div>
+            <div class="d-td" style="grid-row:2;grid-column:2">
+              <a href="/app-datacenter/good-data/detail/{product}/goods/holder">商品</a>
+            </div>
+            <div class="d-td" style="grid-row:2;grid-column:3">2026-12-01 12:34:44</div>
+          </div>
+        </div>
+    """)
+    page.evaluate("() => { window.chrome = {runtime: {onMessage: {addListener() {}}}}; }")
+    page.add_script_tag(content=(Path(__file__).parents[1] / 'edge-qianfan/goods.js').read_text(encoding='utf-8'))
+    result = page.evaluate("() => readPage(document.querySelector('#list'), '2026-12-01')")
+    assert result['entries'] == [{
+        'id': note,
+        'account_name': 'Sylux.予光',
+        'title': '',
+        'published_at': '2026-12-01T12:34:44',
+        'products': [product],
+    }]
+    # Missing both title and author must still fail verification
+    err = page.evaluate(f"() => {{ try {{ parseNoteInfo(['笔记ID: {missing_author_note}'], '{missing_author_note}'); return ''; }} catch (e) {{ return e.message; }} }}")
+    assert err == '无法唯一核验发布账号昵称。'

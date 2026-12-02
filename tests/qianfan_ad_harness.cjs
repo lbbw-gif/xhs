@@ -701,6 +701,7 @@ async function testWorkerAdPlanFlow() {
   let onDisconnect;
   let pendingAd;
   let disconnectOnJobId = null;
+  let lostReceipt;
   const port = {
     onMessage: {addListener: cb => { notify = cb; }},
     onDisconnect: {addListener: cb => { onDisconnect = cb; }},
@@ -716,6 +717,10 @@ async function testWorkerAdPlanFlow() {
       sendNativeMessage: async (_, msg) => {
         if (msg.method === 'ad_next') return pendingAd || {};
         if (msg.method === 'ad_result') {
+          if (msg.id === 'ad-pub' && !lostReceipt) {
+            lostReceipt = msg;
+            throw new Error('temporary native transport failure');
+          }
           results.push(msg);
           pendingAd = undefined;
           return {accepted: true};
@@ -761,8 +766,9 @@ async function testWorkerAdPlanFlow() {
   // 2) submit=true + published closes tab cleanly
   pendingAd = {id: 'ad-pub', kind: 'ad_plan', submit: true};
   notify({id: 'ad-pub', kind: 'ad_plan'});
-  await tick();
-  await tick();
+  await new Promise(resolve => setTimeout(resolve, 650));
+  assert.deepEqual(results[1], lostReceipt);
+  assert.equal(sentAdJobs.filter(id => id === 'ad-pub').length, 1);
   assert.equal(results[1].result.state, 'published');
   assert.deepEqual(closedTabs, [2]);
 

@@ -375,9 +375,13 @@ def test_ad_plan_bridge_mailbox_isolation_and_offline_guard(tmp_path, monkeypatc
     assert fetched['id'] == job['id']
     assert fetched['kind'] == 'ad_plan'
     assert 'binding' not in fetched
+    assert edge.request(tmp_path, extension, binding, {'method': 'ad_next'}) == {}
 
     res = edge.request(tmp_path, extension, binding, {'method': 'ad_result', 'id': job['id'], 'result': {'state': 'published'}})
     assert res == {'accepted': True}
+    # Idempotent retry if the {accepted: True} reply was lost after the receipt was persisted
+    retry_res = edge.request(tmp_path, extension, binding, {'method': 'ad_result', 'id': job['id'], 'result': {'state': 'failed'}})
+    assert retry_res == {'accepted': True}
     assert json.loads(edge.ad_result_path(tmp_path, job['id']).read_text(encoding='utf-8')) == {'state': 'published'}
     edge.release_ad_plan(job)
 

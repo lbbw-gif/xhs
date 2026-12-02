@@ -67,6 +67,13 @@ def extra_note(library, production, track):
     return draft
 
 
+def test_clear_completed_keeps_stale_items(local_setup):
+    *_, queue = local_setup
+    queue.items.extend([{'state':'succeeded'}, {'state':'stale'}, {'state':'failed'}])
+    queue.clear_completed()
+    assert [item['state'] for item in queue.items] == ['stale','failed']
+
+
 def test_local_queue_runs_clean_live_confirm_automatically_with_default_anchor(local_setup, offline_live):
     library, production, track, draft, cleaner, queue = local_setup
     save_default_anchor(library, ANCHOR)

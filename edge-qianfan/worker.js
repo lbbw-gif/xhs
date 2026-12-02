@@ -4,11 +4,19 @@ const adManageUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standar
 const r2AdUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create?marketingDemand=1&from=manage';
 const r2AdManageUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=increment';
 const AD_JOB_KINDS = new Set(['ad_plan', 'ad_sync_plans', 'ad_append_notes']);
+const featuredUrl = 'https://ark.xiaohongshu.com/app-item/material/management';
+const PEER_SOURCE_PATTERNS = {
+  note_creation: 'https://ark.xiaohongshu.com/app-note/creation*',
+  content_square: 'https://chengfeng.xiaohongshu.com/microapp/creativity/inspire*',
+};
 const host = 'com.xhs_assistant.qianfan';
 let binding;
 let running = false;
 let wakePending = false;
 let wakeAdPending = false;
+let wakePeerPending = false;
+let wakeFeaturedPending = false;
+let featuredTask;
 let connection;
 let pushStorage = Promise.resolve();
 
@@ -23,6 +31,12 @@ function drainPending() {
   } else if (wakeAdPending) {
     wakeAdPending = false;
     void runAdPlan(true);
+  } else if (wakePeerPending) {
+    wakePeerPending = false;
+    void runPeerCollect(true);
+  } else if (wakeFeaturedPending) {
+    wakeFeaturedPending = false;
+    void runFeatured(true);
   }
 }
 
@@ -126,10 +140,15 @@ async function runAdPlan(pushed) {
       ? {state: 'failed', reason: '乘风计划列表页未返回同步结果。'}
       : {state: 'uncertain', reason: '乘风推广页面未返回执行结果，请在千帆推广管理核实。'};
     const payload = {...(result || fallback), dispatch};
-    closeTab = job.kind === 'ad_sync_plans'
+    let accepted = false;
+    for (let attempt = 0; attempt < 3 && !accepted; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 400 * attempt));
+      const receipt = await native('ad_result', {id: job.id, result: payload}).catch(() => null);
+      accepted = receipt?.accepted === true;
+    }
+    closeTab = accepted && (job.kind === 'ad_sync_plans'
       ? payload.state === 'synced'
-      : Boolean(job.submit) && payload.state === 'published';
-    await native('ad_result', {id: job.id, result: payload});
+      : Boolean(job.submit) && payload.state === 'published');
   } catch (error) {
     if (job?.id) {
       await native('ad_result', {id: job.id, result: {state: 'failed', reason: String(error)}})
@@ -142,12 +161,154 @@ async function runAdPlan(pushed) {
   }
 }
 
+async function runPeerCollect(pushed) {
+  if (!binding) return;
+  if (running) {
+    wakePeerPending ||= Boolean(pushed);
+    return;
+  }
+  running = true;
+  let job;
+  try {
+    job = await native('peer_next');
+    if (!job?.id) return;
+    const pattern = PEER_SOURCE_PATTERNS[job.source];
+    if (!pattern) {
+      await native('peer_result', {
+        id: job.id,
+        result: {state: 'failed', reason: `暂不支持自动采集该入口：${job.source}`},
+      });
+      return;
+    }
+    const tabs = await chrome.tabs.query({url: pattern});
+    const isSquare = job.source === 'content_square';
+    const name = isSquare ? '内容广场' : '笔记经营';
+    const focused = await chrome.windows.getLastFocused({windowTypes: ['normal']}).catch(() => null);
+    const activeTab = tabs.find(t => focused?.id >= 0 && t.windowId === focused.id && t.active);
+    const activeMatches = tabs.filter(t => t.active);
+    const targetTab = isSquare ? (
+      activeTab || (activeMatches.length === 1 ? activeMatches[0] : null) || (tabs.length === 1 ? tabs[0] : null)
+    ) : (
+      activeTab || tabs.find(t => t.active) ||
+      tabs.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0]
+    );
+    if (!targetTab) {
+      await native('peer_result', {
+        id: job.id,
+        result: {
+          state: 'failed',
+          reason: isSquare
+            ? (tabs.length ? '检测到多个「内容广场」标签页，请先切到要采集的页面。'
+              : '请先在 Edge 打开「内容广场」并选好筛选条件，再点击开始采集。')
+            : '未检测到已打开的「笔记经营」网页。请先在 Edge 打开“笔记经营”并选好筛选条件，再点击开始采集。',
+        },
+      });
+      return;
+    }
+    if (isSquare && !targetTab.active) {
+      await chrome.tabs.update(targetTab.id, {active: true});
+    }
+    let ready = false;
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const ping = await chrome.tabs.sendMessage(targetTab.id, {kind: 'peer_ping', source: job.source});
+        if (ping?.ready) {
+          ready = true;
+          break;
+        }
+      } catch {}
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+
+    let result;
+    if (!ready) {
+      result = {
+        state: 'failed',
+        reason: `已找到「${name}」标签页，但扩展脚本尚未生效。请刷新该网页后重新采集。`,
+      };
+    } else {
+      try {
+        result = await chrome.tabs.sendMessage(targetTab.id, {
+          kind: 'peer_collect',
+          id: job.id,
+          source: job.source,
+          ...(isSquare ? {maxItems: job.max_items ?? 0} : {}),
+        });
+      } catch (error) {
+        result = {
+          state: 'failed',
+          ...(isSquare ? {interrupted: true} : {}),
+          reason: `「${name}」页面在采集期间断开连接或被刷新，请重试。`,
+        };
+      }
+    }
+    await native('peer_result', {
+      id: job.id,
+      result: result || {state: 'failed', reason: '页面未返回采集结果。'},
+    });
+  } catch (error) {
+    if (job?.id) {
+      await native('peer_result', {
+        id: job.id,
+        result: {state: 'failed', reason: String(error?.message || error)},
+      }).catch(() => {});
+    }
+  } finally {
+    running = false;
+    drainPending();
+  }
+}
+
+async function runFeatured(pushed) {
+  if (!binding) return;
+  if (running) {
+    wakeFeaturedPending ||= Boolean(pushed);
+    return;
+  }
+  running = true;
+  let job, tab;
+  try {
+    job = await native('featured_next');
+    if (!job?.id) return;
+    tab = await chrome.tabs.create({url: featuredUrl, active: false});
+    featuredTask = {id: job.id, tab: tab.id};
+    const deadline = Date.now() + 25000;
+    let ready = false;
+    while (!ready && Date.now() < deadline) {
+      try {
+        ready = (await chrome.tabs.sendMessage(tab.id, {kind: 'featured_ping'}))?.ready === true;
+      } catch {}
+      if (!ready) await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    if (!ready) throw new Error('未能打开精选笔记工作页。请确认千帆已登录并重载扩展。');
+    const result = await chrome.tabs.sendMessage(tab.id, job);
+    if (!result?.status) throw new Error('精选笔记工作页未返回结果。');
+    await native('featured_finish', {id: job.id, event: result});
+  } catch (error) {
+    if (job?.id) await native('featured_finish', {
+      id: job.id, event: {status: 'failed', reason: String(error?.message || error)},
+    }).catch(() => {});
+  } finally {
+    featuredTask = undefined;
+    if (tab?.id !== undefined) {
+      const live = await chrome.tabs.get(tab.id).catch(() => null);
+      if (live?.url?.split(/[?#]/)[0] === featuredUrl) await chrome.tabs.remove(tab.id).catch(() => {});
+    }
+    running = false;
+    drainPending();
+  }
+}
+
 function connect() {
   if (connection || !binding) return;
   const port = chrome.runtime.connectNative(host);
   connection = port;
   port.onMessage.addListener(job => {
-    if (AD_JOB_KINDS.has(job?.kind) && job?.id) {
+    if (job?.kind === 'featured_notes' && job?.id) {
+      void runFeatured(true);
+    } else if (job?.kind === 'peer_collect' && job?.id) {
+      void runPeerCollect(true);
+    } else if (AD_JOB_KINDS.has(job?.kind) && job?.id) {
       void runAdPlan(true);
     } else if (job?.id) {
       void collect(true);
@@ -168,6 +329,8 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name !== 'qianfan') return;
   if (!connection) {
     wakeAdPending = true;
+    wakePeerPending = true;
+    wakeFeaturedPending = true;
     void collect();
     connect();
   }
@@ -193,12 +356,24 @@ function updatePushStorage(work) {
   return result;
 }
 
+async function readPushStore() {
+  // The desktop receiver publishes its readiness on a five-second timer.
+  for (let attempt = 0; ; attempt++) {
+    const result = await native('push_store').catch(() => null);
+    if (result?.state && result.state !== 'unavailable') return result;
+    if (attempt === 6) return result?.state ? result : {
+      state: 'unavailable', error: '无法连接小红书助手，请核对千帆扩展绑定。'
+    };
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
 async function sendProduct(message) {
   const saved = await chrome.storage.local.get('binding');
   binding ??= saved.binding;
   if (!binding) return {state: 'unavailable', error: '请先在扩展设置中绑定小红书助手。'};
   const {method, store, product} = message;
-  if (method === 'push_store') return native(method);
+  if (method === 'push_store') return readPushStore();
 
   const productId = method === 'push_product' ? product?.id : message.productId;
   if (typeof store !== 'string' || !store || !/^[a-f0-9]{24}$/.test(productId)) {
@@ -224,6 +399,18 @@ async function sendProduct(message) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (['featured_heartbeat', 'featured_intent', 'featured_outcome'].includes(message?.method)) {
+    if (!featuredTask || sender.tab?.id !== featuredTask.tab || message.id !== featuredTask.id ||
+        sender.frameId !== 0 || sender.url?.split(/[?#]/)[0] !== featuredUrl) return;
+    native(message.method, {id: message.id, event: message.event})
+      .then(reply, () => reply({accepted: false}));
+    return true;
+  }
+  if (message?.method === 'peer_progress' && sender.tab && sender.frameId === 0) {
+    native('peer_progress', {id: message.id, progress: message.progress})
+      .then(reply, () => reply({cancelled: false}));
+    return true;
+  }
   if (!['push_store', 'push_product', 'push_status'].includes(message?.method) ||
       !sender.tab || sender.frameId !== 0 ||
       sender.url?.split(/[?#]/)[0] !== 'https://ark.xiaohongshu.com/app-item/list/shelf') return;

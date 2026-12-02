@@ -124,10 +124,10 @@ def test_notes_missing_dimension_duplicate_and_versions(lib,tmp_path):
     key=next(n['id'] for n in lib.list_notes(track) if n['external_id']=='n1')
     book(workbook,[['n1','变更标题','更新正文','话题','a.png','']])
     changed=lib.preview(track,'note',workbook,folder)
-    assert changed[0].status=='新增来源版本'
-    assert lib.import_items(track,changed)['versions']==1
+    assert changed[0].status=='重复，跳过' and not changed[0].selected
+    assert lib.import_items(track,changed)['versions']==0
     versions=lib.note_versions(key)
-    assert len(versions)==2 and versions[1]['body']=='正文'
+    assert len(versions)==1 and versions[0]['body']=='正文'
 
 def test_ambiguous_names_are_not_guessed(tmp_path):
     folder=tmp_path/'images';picture(folder/'a'/'same.png');picture(folder/'b'/'same.png','blue')

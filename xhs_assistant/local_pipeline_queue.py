@@ -200,7 +200,7 @@ class LocalPipelineQueue(QObject):
         return True
 
     def clear_completed(self):
-        self.items[:] = [item for item in self.items if item['state'] in PENDING | {'failed'}]
+        self.items[:] = [item for item in self.items if item['state'] not in ('succeeded', 'cancelled', 'skipped')]
         self.save()
         self.changed.emit()
 

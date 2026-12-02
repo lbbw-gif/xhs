@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 import pytest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QPushButton, QMessageBox
 from xhs_assistant.codex_jobs import CodexJobs
 from xhs_assistant.codex_queue import CodexQueue
 from xhs_assistant.codex_runtime import CodexRuntime,settings
@@ -10,7 +10,7 @@ from xhs_assistant.content_progress import ContentProgress
 from test_codex_formal import sample,fake,wait
 from test_codex_queue import notes, pump
 from test_production_ui import APP, settle
-from test_content_workflow_stages import workspace
+from test_content_workflow_stages import workspace, finish_images
 
 
 def setup(sample,tmp_path,mode='ok'):
@@ -144,12 +144,9 @@ def test_queue_retry_skips_recovered_image(sample, tmp_path, monkeypatch, retry_
         if retry_before_recovery:
             assert queue.retry_failed([item['id']]) == 1
             pump(lambda: not queue.enabled)
-            assert item['state'] == 'waiting'
+            assert item['state'] == 'succeeded'
         candidate = runner.recover_handoff(record['id'])
-        if retry_before_recovery:
-            queue.resume()
-            pump(lambda: not queue.pending)
-        else:
+        if not retry_before_recovery:
             assert queue.retry_failed([item['id']]) == 0
         assert item['state'] == 'succeeded' and item['done'] == 1
         assert jobs.rounds(batch['id']) == [record]
@@ -177,7 +174,7 @@ def test_old_failed_round_without_receipt_can_be_recovered_read_only_then_receiv
     # Emulate a previous app rejecting a typo before publication, while leaving the real file.
     import xhs_assistant.codex_image_handoff as handoff
     real_collect=handoff.collect
-    handoff.collect=lambda *args:(_ for _ in ()).throw(ValueError('legacy typo rejection'))
+    handoff.collect=lambda *args, **kw:(_ for _ in ()).throw(ValueError('legacy typo rejection'))
     try:runner.start(batch['id'],'image',slot=slot);wait(runner)
     finally:handoff.collect=real_collect
     record=jobs.rounds(batch['id'])[0];assert record['state']=='failed'
@@ -206,12 +203,13 @@ def test_image_recovery_button_restores_candidate_and_keeps_double_review_gate(w
     assert not p.recover_image.isHidden() and p.recover_image.isEnabled()
     p.recover_image.click();APP.processEvents()
     assert len(p.jobs.images(p.batch['id']))==1
-    assert p.recover_image.isHidden() and '已有图片已恢复' in p.flow.message.text()
+    assert p.recover_image.isHidden() and '已自动恢复 1 张' in p.status_label.text()
     assert len(p.jobs.rounds(p.batch['id']))==2 and not p.flow.primary.isEnabled()
 
 
-def test_waiting_row_names_and_opens_blocking_note_and_prevents_duplicate_submission(workspace, monkeypatch):
-    _, host, ui, panel = workspace
+@pytest.mark.parametrize('changed_copy', [False, True])
+def test_shared_session_recovers_or_offers_inline_resolution(workspace, monkeypatch, changed_copy):
+    window, host, ui, panel = workspace
     from xhs_assistant import codex_image_handoff as handoff
 
     track, blocker = ui.copy.track, ui.copy.key
@@ -235,29 +233,110 @@ def test_waiting_row_names_and_opens_blocking_note_and_prevents_duplicate_submis
     assert panel.recover_image.isEnabled() and not panel.recover_image.isHidden()
     assert not panel.confirm_generate.isEnabled()
 
+    if changed_copy:
+        ui.copy.editors['body'].setPlainText('修改后的正文')
+        assert ui.copy.flush()
     queue = panel.bulk
     assert queue.submit([other], 'bundle', ['title']) == (1, 2)
     pump(lambda: not queue.enabled)
     item, = queue.items
-    assert item['state'] == 'waiting' and title in item['error']
-    assert (item['blocker_track'], item['blocker_draft']) == (track, blocker)
-    with pytest.raises(ValueError, match='恢复已有图片'):
-        queue.submit([panel.current_record()], 'image', [])
-    panel.generate_images()
-    assert '恢复已有图片' in panel.action_error
-    assert queue.items == [item] and len(panel.jobs.rounds(batch)) == 1
-
-    ui.reload(other['id'])
-    settle(host)
-    assert panel.key == other['id']
-    dialog = panel.flow.pipeline_bar.show_details(0)
-    cell = dialog.tables[0].cellWidget(0, 5)
-    recovery, = [button for button in cell.findChildren(QPushButton) if button.text() == '去恢复图片']
-    recovery.click()
-    settle(host)
-    assert panel.key == blocker and panel.recover_image.objectName() == 'flowPrimary'
-    panel.recover_image.click()
-    assert not panel.runtime.pending_handoff(batch)
-    queue.resume()
-    pump(lambda: not queue.pending)
+    if changed_copy:
+        assert item['state'] == 'waiting' and title in item['error']
+        assert (item['blocker_track'], item['blocker_draft']) == (track, blocker)
+        ui.reload(other['id'])
+        settle(host)
+        assert panel.key == other['id']
+        assert panel.recover_image.text() == '去处理该篇' and panel.recover_image.isVisible()
+        assert panel.ignore_image.isHidden() and '同会话另一篇' in panel.status_label.text()
+        dialog = panel.flow.pipeline_bar.show_details(0)
+        cell = dialog.tables[0].cellWidget(0, 5)
+        assert any(button.text() == '去处理' for button in cell.findChildren(QPushButton))
+        dialog.close()
+        panel.recover_image.click()
+        settle(host)
+        assert panel.key == blocker and '有旧图未能自动恢复' in panel.status_label.text()
+        assert panel.recover_image.text() == '重试恢复' and panel.ignore_image.isVisible()
+        for width, height in [(1180, 800), (1440, 900)]:
+            window.resize(width, height)
+            APP.processEvents()
+            assert panel.status_label.toolTip() == panel.status_label.text()
+            assert panel.status_label.geometry().right() < panel.recover_image.geometry().left()
+            assert panel.recover_image.geometry().right() < panel.ignore_image.geometry().left()
+            assert panel.ignore_image.mapTo(window, panel.ignore_image.rect().topRight()).x() < width
+            assert [b for b in window.findChildren(QPushButton, 'flowPrimary') if b.isVisible()] == [panel.recover_image]
+        monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.Yes)
+        panel.ignore_image.click()
+        assert panel.ignore_image.isHidden() and panel.recover_image.isHidden()
+        assert not panel.jobs.images(batch)
+        pump(lambda: not queue.pending)
+        panel.confirm_current_copy()
+        panel.generate_images()
+        finish_images(panel)
+        assert len(panel.jobs.images(batch)) == len(panel.slots)
+        assert len(panel.jobs.rounds(batch)) == 1 + len(panel.slots)
+    else:
+        assert len(panel.jobs.images(batch)) == 1
+        assert len(panel.jobs.rounds(batch)) == 1
     assert item['state'] == 'succeeded' and 'blocker_draft' not in item
+    assert not panel.runtime.pending_handoff(batch)
+
+
+@pytest.mark.parametrize('damage', ['exit_code', 'result', 'completion'])
+def test_incomplete_legacy_image_does_not_block(sample, tmp_path, monkeypatch, damage):
+    _, _, _, jobs, batch, runner, slot = setup(sample, tmp_path, 'wrong_path')
+    from xhs_assistant import codex_image_handoff as handoff
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff, 'collect', lambda *args, **kw: (_ for _ in ()).throw(ValueError('旧版路径错误')))
+        runner.start(batch['id'], 'image', slot=slot)
+        wait(runner)
+    directory = jobs.directory(batch['id'])/'rounds/0001-image'
+    events = directory/'events.jsonl'
+    with events.open('a', encoding='utf-8') as stream:
+        stream.write(json.dumps(dict(type='turn.completed'))+'\n')
+    assert runner.pending_handoff(batch['id'])
+    if damage == 'exit_code':
+        path = directory/'process.json'
+        value = json.loads(path.read_text(encoding='utf-8'))
+        path.write_text(json.dumps(dict(value, exit_code=1)), encoding='utf-8')
+    elif damage == 'result':
+        (directory/'result.json').unlink()
+    else:
+        events.write_text('\n'.join(line for line in events.read_text(encoding='utf-8').splitlines()
+                                    if 'turn.completed' not in line), encoding='utf-8')
+    assert runner.pending_handoff(batch['id']) is None
+    assert not jobs.images(batch['id']) and not (directory/'image-receipt.json').exists()
+
+
+def test_enqueue_retries_local_audit_without_duplicate_generation(sample, tmp_path, monkeypatch):
+    _, track, _, jobs, batch, runner, slot = setup(sample, tmp_path)
+    from xhs_assistant import codex_image_handoff as handoff, storage
+
+    def fail_manifest(path, value):
+        if path.name == 'image-result.json':
+            raise OSError('模拟写入失败')
+        storage.write_json(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(handoff, 'write_json', fail_manifest)
+        runner.start(batch['id'], 'image', slot=slot)
+        wait(runner)
+    runner.override = lambda *args: pytest.fail('本地恢复不应启动生成')
+    record, = jobs.rounds(batch['id'])
+    write_json = storage.write_json
+
+    def fail_audit(path, value):
+        if path.name == 'handoff-recovery.json':
+            raise OSError('模拟恢复记录写入失败')
+        write_json(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, 'write_json', fail_audit)
+        outcome = runner.auto_recover_pending(batch['id'])
+        assert outcome['pending']['id'] == record['id'] and not jobs.images(batch['id'])
+    queue = CodexQueue(runner, None)
+    try:
+        assert queue.submit(jobs.production.list_drafts(track), 'image', []) == (0, 0)
+        assert jobs.rounds(batch['id']) == [record] and len(jobs.images(batch['id'])) == 1
+        assert runner.auto_recover_pending(batch['id'])['recovered'] == 0
+    finally:
+        queue.shutdown()

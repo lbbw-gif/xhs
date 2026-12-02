@@ -186,11 +186,11 @@ def test_start_failure_remains_visible_across_all_refreshes(tmp_path,monkeypatch
 def test_restart_recovers_second_image_then_generates_only_third(tmp_path,monkeypatch,old_version):
     import xhs_assistant.codex_image_handoff as handoff
     root=tmp_path/'data'
-    with opened(root,tmp_path) as (_,_,_,p,identity):
-        first=first_image(p)
-        with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch:
+        with opened(root,tmp_path) as (_,_,_,p,identity):
+            first=first_image(p)
             if old_version:
-                patch.setattr(handoff,'collect',lambda *a:(_ for _ in ()).throw(ValueError('旧版路径拼错拒收')))
+                patch.setattr(handoff,'collect',lambda *a, **kw:(_ for _ in ()).throw(ValueError('旧版路径拼错拒收')))
             else:
                 original=handoff.write_json
                 def fail(path,value):
@@ -198,26 +198,22 @@ def test_restart_recovers_second_image_then_generates_only_third(tmp_path,monkey
                     return original(path,value)
                 patch.setattr(handoff,'write_json',fail)
             p.runtime.start(p.batch['id'],'image',slot=p.slots[1]['id']);wait(p.runtime)
-        record=p.jobs.rounds(p.batch['id'])[-1]
-        directory=p.jobs.directory(p.batch['id'])/f"rounds/{record['ordinal']:04d}-image"
-        if old_version:
-            with (directory/'events.jsonl').open('a',encoding='utf-8') as stream:stream.write(json.dumps(dict(type='turn.completed'))+'\n')
-        original_process=(directory/'process.json').read_bytes()
-        if not old_version:
-            for file in p.runtime.generated_root.rglob('*.png'):file.unlink()
+            record=p.jobs.rounds(p.batch['id'])[-1]
+            directory=p.jobs.directory(p.batch['id'])/f"rounds/{record['ordinal']:04d}-image"
+            if old_version:
+                with (directory/'events.jsonl').open('a',encoding='utf-8') as stream:stream.write(json.dumps(dict(type='turn.completed'))+'\n')
+            original_process=(directory/'process.json').read_bytes()
+            if not old_version:
+                for file in p.runtime.generated_root.rglob('*.png'):file.unlink()
     with opened(root,tmp_path,identity) as (_,_,_,p,_):
-        assert not p.recover_image.isHidden()
         before=len(p.jobs.rounds(p.batch['id']))
-        override=p.runtime.override
-        p.runtime.override=lambda *args:pytest.fail('Pending reception must block generation')
-        p.confirm_generate.click();p.flow.refresh();APP.processEvents()
-        assert '恢复已有图片' in p.flow.message.text() and '恢复已有图片' in p.status_label.text()
-        assert len(p.jobs.rounds(p.batch['id']))==before
-        p.recover_image.click();APP.processEvents()
+        assert before == record['ordinal']
+        audit=json.loads((directory/'handoff-recovery.json').read_text(encoding='utf-8'))
+        assert audit['ai_requests']==0 and audit['round_id']==record['id']
         assert len(p.jobs.images(p.batch['id']))==2 and p.recover_image.isHidden()
         assert not p.flow.primary.isEnabled() and (directory/'process.json').read_bytes()==original_process
         assert p.jobs.round(record['id'])==record
-        p.runtime.override=override;p.confirm_generate.click();finish_images(p)
+        p.confirm_generate.click();finish_images(p)
         assert len(p.jobs.images(p.batch['id']))==3 and len(p.jobs.rounds(p.batch['id']))==before+1
         assert p.jobs.rounds(p.batch['id'])[-1]['slot_id']==p.slots[2]['id']
         assert next(v for v in p.jobs.images(p.batch['id']) if v['id']==first['id'])==first

@@ -382,3 +382,48 @@ def test_main_image_action_errors_remain_visible(tmp_path,monkeypatch):
         assert 'synthetic image save failure' in ui.saved.text() and ui.saved.isVisible()
         assert ui.saved.parentWidget() is flow.footer
     finally:w.close();h.close_service()
+
+
+def test_adopt_copy_allowed_after_source_delete_and_resample(sample):
+    from xhs_assistant.importers import Candidate
+    from xhs_assistant.material_sampling import MaterialSampling
+    _, library, track, draft = sample
+    library.import_items(track, [
+        Candidate('note', 'alt-note', '随机新标题', '备用正文内容', '耳饰', source_key='alt-note', fingerprint='alt-1')
+    ])
+    jobs = CodexJobs(library)
+    batch = jobs.prepare(track, draft, settings(library))['id']
+    copy_round = jobs.start_round(batch, 'copy', fields=['title', 'body'])
+    jobs.finish_round(copy_round['id'], result(jobs, copy_round, title='旧二创标题', body='二创正文'))
+    candidate = jobs.copies(batch)[0]
+
+    # 1. Permanently delete source title, then resample a new title into left-hand copy.
+    copy = Copywriting(library)
+    state = copy.get(track, draft)
+    source = state['sources']['title']
+    copy.delete_source_text(track, draft, state['current']['revision'], 'title', source['id'], source['title'])
+    sampler = MaterialSampling(Production(library))
+    sampled = sampler.candidate(track, draft, 'title', (1, 1))
+    sampler.adopt(track, draft, sampled)
+    assert copy.get(track, draft)['current']['title'] == '随机新标题'
+
+    # 2. Paste the resampled title into the right-hand Codex candidate and adopt directly.
+    values = json.loads(candidate['values_json'])
+    values['title'] = '随机新标题'
+    jobs.save_copy(candidate['id'], candidate['revision'], values)
+    jobs.adopt_copy(batch, candidate['id'])
+    final = copy.get(track, draft)['current']
+    assert final['title'] == '随机新标题'
+    assert final['body'] == '二创正文'
+
+    # 3. Legacy random reference adoption on the left also stays compatible with the candidate.
+    candidate2_round = jobs.start_round(batch, 'copy', fields=['title'])
+    jobs.finish_round(candidate2_round['id'], result(jobs, candidate2_round, title='第二轮二创标题'))
+    candidate2 = jobs.copies(batch)[0]
+    library.import_items(track, [
+        Candidate('note', 'alt-note-2', '又一个随机标题', '又一个正文', '耳饰', source_key='alt-note-2', fingerprint='alt-2')
+    ])
+    preview = copy.random_preview(track, ['title'])
+    copy.adopt_reference(track, draft, copy.get(track, draft)['current']['revision'], preview)
+    jobs.adopt_copy(batch, candidate2['id'])
+    assert copy.get(track, draft)['current']['title'] == '第二轮二创标题'

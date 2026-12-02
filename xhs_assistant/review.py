@@ -24,7 +24,7 @@ class Review:
         self.db = library.db
 
     @staticmethod
-    def _snapshot(c, track, key):
+    def _snapshot(c, track, key, *, include_audits=True):
         draft = rows(c, 'SELECT * FROM drafts WHERE id=? AND track_id=?', (key, track))
         if not draft: raise ValueError('任务不属于当前赛道。')
         draft = draft[0]
@@ -43,7 +43,8 @@ class Review:
                 'copy': {f: copy[f] for f in ('title', 'body', 'topics')}, 'images': images}
         from . import manual_notes
         from .content_audits import status
-        result['content_audits'] = status(c,key)
+        if include_audits:
+            result['content_audits'] = status(c,key)
         if manual_notes.ENABLED:
             if product['id'] != 'manual-notes:' + track:
                 raise ValueError('手动笔记版只处理本版新建的无商品笔记。')

@@ -16,9 +16,9 @@ def sha(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
-def zip_entries(archive):
+def zip_entries(archive, *, limit_import_size=True):
     entries = archive.infolist()
-    if len(entries) > 20000 or sum(i.file_size for i in entries) > MAX_BYTES:
+    if limit_import_size and (len(entries) > 20000 or sum(i.file_size for i in entries) > MAX_BYTES):
         raise ValueError('压缩包过大：最多 20000 个文件、解压后 2GB。请分批导入。')
     seen = set()
     for info in entries:
@@ -31,7 +31,7 @@ def zip_entries(archive):
         key = unicodedata.normalize('NFC', name).casefold()
         if key in seen: raise ValueError('压缩包存在重名条目。')
         seen.add(key)
-        if info.file_size > 200 * 1024**2:
+        if limit_import_size and info.file_size > 200 * 1024**2:
             raise ValueError('压缩包单文件超过 200MB。')
     return entries
 
@@ -67,6 +67,25 @@ class Candidate:
     status: str = '新增'
     selected: bool = True
     image_match: str = ''
+    sampling: dict = field(default_factory=dict)
+    existing_note_id: str = ''
+    existing_fingerprints: set = field(default_factory=set)
+    existing_sampling: dict = field(default_factory=dict)
+    previously_excluded: bool = False
+    excluded_reason: str = ''
+    record_exclusion: bool = False
+
+
+def note_fingerprint(title, body, topics, link, images, warnings):
+    digests = []
+    for image in images:
+        digest = image.digest
+        if not digest:
+            digest = hashlib.sha256(image.read()).hexdigest()
+            image.digest = digest
+        digests.append(digest)
+    payload = [title, body, topics, link, digests, list(warnings)]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
 
 
 def image_index(path):
@@ -171,8 +190,7 @@ def preview_notes(workbook, attachments):
             key = item.external_id.strip() or item.link.strip()
             if not key: key = 'content:'+hashlib.sha256((item.title+'\0'+item.body).encode()).hexdigest()
             item.source_key = key
-            payload = [item.title,item.body,item.topics,item.link,[i.digest for i in item.images],item.warnings]
-            item.fingerprint = hashlib.sha256(json.dumps(payload,ensure_ascii=False).encode()).hexdigest()
+            item.fingerprint = note_fingerprint(item.title, item.body, item.topics, item.link, item.images, item.warnings)
             candidates.append(item)
     if not found: raise ValueError('没有找到包含“笔记标题”和“笔记内容/笔记正文”的工作表。')
     if not candidates: raise ValueError('表格中没有笔记记录。')

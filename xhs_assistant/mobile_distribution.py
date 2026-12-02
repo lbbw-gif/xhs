@@ -57,6 +57,35 @@ def publication_topics(copy):
     return ' '.join('#' + topic for topic in parse_topics(copy['topics']))
 
 
+def managed_account_folders(c, root):
+    """Record only account destinations located in the library's own phone tree."""
+    base = (root / '手机分发').resolve()
+    managed = {}
+    for account in get_meta(c, ACCOUNTS, []):
+        folder = Path(account['folder']).resolve()
+        if folder != base and folder.is_relative_to(base):
+            managed[account['id']] = folder.relative_to(base).as_posix()
+    return managed
+
+
+def restore_account_folders(c, target, managed):
+    accounts = get_meta(c, ACCOUNTS, [])
+    base = target / '手机分发'
+    changed = False
+    for account in accounts:
+        relative = managed.get(account['id'])
+        if relative is None:
+            continue
+        folder = (base / relative).resolve()
+        if Path(relative).is_absolute() or folder == base or not folder.is_relative_to(base):
+            raise ValueError('备份中的手机分发目录无效。')
+        folder.mkdir(parents=True, exist_ok=True)
+        account['folder'] = str(folder)
+        changed = True
+    if changed:
+        set_meta(c, ACCOUNTS, accounts)
+
+
 def stage_media(staged, files, hashes, target_format):
     if target_format:
         _, exiftool, presets_path = tool_paths()

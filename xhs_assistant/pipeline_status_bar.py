@@ -291,7 +291,8 @@ class QueueDetailsDialog(QDialog):
             states = {item['state'] for item in queue.items}
             pause.setEnabled(bool(states & (LOCAL_RUNNING | {'queued', 'waiting'} if local else AI_PENDING)))
             retry.setEnabled(any(queue.can_retry(item) for item in queue.items))
-            clear.setEnabled(bool(states & {'succeeded', 'cancelled', 'stale', 'skipped'}))
+            clearable = {'succeeded', 'cancelled', 'skipped'} if local else {'succeeded', 'cancelled', 'stale', 'skipped'}
+            clear.setEnabled(bool(states & clearable))
             table.setRowCount(len(queue.items))
             for row, item in enumerate(queue.items):
                 self.render_row(table, row, item, queue, local)
@@ -334,7 +335,7 @@ class QueueDetailsDialog(QDialog):
             make_button('打开笔记', lambda: self.bar.flow.select_pipeline_note(item['track'], item['draft']), actions)
         elif not local and state in ('queued', 'waiting'):
             if state == 'waiting' and item.get('blocker_draft') and item.get('blocker_track'):
-                recovery = make_button('去恢复图片', lambda: self.open_recovery_note(item), actions)
+                recovery = make_button('去处理', lambda: self.open_recovery_note(item), actions)
                 recovery.setToolTip(error)
             make_button('取消', lambda: queue.cancel_item(item['id']), actions)
         elif local and state == 'needs_location':
