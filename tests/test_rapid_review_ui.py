@@ -347,18 +347,18 @@ def test_close_suspends_local_dispatch_during_save_prompt(workspace, monkeypatch
     assert queue.timer.isActive()
     ui.copy.editors['body'].setPlainText('关闭前编辑的正文')
     assert ui.copy.dirty
-    host.plan_workspace.dirty = True
     prompts = []
 
-    def answer(*_):
+    def save_before_close():
         prompts.append(True)
         APP.processEvents()
         queue.dispatch()
         assert queue.dispatch_suspended and not queue.running and not attempts
-        return QMessageBox.Yes if proceed else QMessageBox.No
+        return proceed
 
-    monkeypatch.setattr(QMessageBox, 'question', answer)
-    assert window.close() == proceed and prompts == [True]
+    with monkeypatch.context() as patch:
+        patch.setattr(ui.copy, 'can_leave', save_before_close)
+        assert window.close() == proceed and prompts == [True]
     if proceed:
         assert queue.closing and not queue.timer.isActive() and not attempts
         assert queue.state_for(draft)['state'] == 'queued'
@@ -366,7 +366,6 @@ def test_close_suspends_local_dispatch_during_save_prompt(workspace, monkeypatch
         assert not queue.dispatch_suspended and not queue.paused
         pump(lambda: queue.state_for(draft)['state'] == 'needs_location')
         assert attempts == [draft]
-        host.plan_workspace.dirty = False
 
 
 @pytest.mark.parametrize('open_succeeds', [True, False])
@@ -403,10 +402,10 @@ def test_switch_directory_suspends_old_dispatch_and_refreshes_both_queues(worksp
             raise OSError('模拟新库打开失败')
         return Runtime(*args, **kwargs)
 
-    def leave_prompt(*_):
+    def save_before_switch():
         APP.processEvents()
         assert old_local.dispatch_suspended and not old_local.running and not attempts
-        return QMessageBox.Yes
+        return True
 
     observed = []
     refresh = host.refresh_all
@@ -417,13 +416,13 @@ def test_switch_directory_suspends_old_dispatch_and_refreshes_both_queues(worksp
         return refresh(*args)
 
     warnings = []
-    host.plan_workspace.dirty = True
     monkeypatch.setattr('xhs_assistant.library_ui.Runtime', open_runtime)
-    monkeypatch.setattr(QMessageBox, 'question', leave_prompt)
     monkeypatch.setattr(QMessageBox, 'warning', lambda _, title, error: warnings.append(error))
     monkeypatch.setattr(host, 'refresh_all', observe_cutover)
     try:
-        host.use_directory(target)
+        with monkeypatch.context() as patch:
+            patch.setattr(ui.copy, 'can_leave', save_before_switch)
+            host.use_directory(target)
         pump(entered.is_set)
         old_local.dispatch()
         APP.processEvents()

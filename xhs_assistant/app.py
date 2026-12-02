@@ -44,9 +44,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         flow=self.library.production.content_flow
-        if self.library.production.browser.running:
-            self.library.status.setText('浏览器正在操作，请先停止并等待结束后关闭。')
-            event.ignore(); return
         if hasattr(self.library, 'qianfan_ads') and self.library.qianfan_ads.running:
             self.library.status.setText('千帆推广计划正在搭建，请先点击停止后再关闭。')
             event.ignore(); return
@@ -68,8 +65,6 @@ class MainWindow(QMainWindow):
                 event.ignore(); return
             if self.library.future is not None:
                 QMessageBox.information(self, "正在处理", "请等当前导入、保存或备份完成后再关闭。")
-                event.ignore(); return
-            if not self.library.plan_workspace.can_leave():
                 event.ignore(); return
             self.library.production.pipeline_refresh_timer.stop()
             queue.shutdown()

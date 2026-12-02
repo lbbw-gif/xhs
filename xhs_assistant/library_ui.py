@@ -286,7 +286,6 @@ class LibraryWidget(QWidget):
 
     def build_navigation(self, layout, product, note, settings):
         from .navigation_ui import WorkspaceNavigation
-        from .development_safety import BLOCKED_REASON
         def page(text):
             widget=QWidget(); box=QVBoxLayout(widget); box.setContentsMargins(20,20,20,20);box.setSpacing(16)
             hint=QLabel(text);hint.setWordWrap(True);box.addWidget(hint)
@@ -296,9 +295,8 @@ class LibraryWidget(QWidget):
         button('新建赛道',self.add_track,actions)
         self.rename_track_button=button('重命名',self.rename_track,actions)
         self.delete_track_button=button('删除赛道',self.delete_track,actions)
-        self.bind_track_button=button('绑定浏览器序号',self.bind_track_browser,actions)
         self.switch_track_button=button('切换赛道',self.select_managed_track,actions);actions.addStretch()
-        self.track_list=QTableWidget(0,6);self.track_list.setHorizontalHeaderLabels(['赛道名称','商品数','对标笔记数','任务数','状态','比特序号'])
+        self.track_list=QTableWidget(0,5);self.track_list.setHorizontalHeaderLabels(['赛道名称','商品数','对标笔记数','任务数','状态'])
         self.track_list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.track_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.track_list.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -306,7 +304,7 @@ class LibraryWidget(QWidget):
         self.track_list.horizontalHeader().setSectionResizeMode(0,QHeaderView.Stretch)
         self.track_list.horizontalHeader().setMinimumSectionSize(100)
         self.track_list.horizontalHeaderItem(0).setTextAlignment(Qt.AlignLeft|Qt.AlignVCenter)
-        for col in range(1,6):self.track_list.horizontalHeader().setSectionResizeMode(col,QHeaderView.ResizeToContents)
+        for col in range(1,5):self.track_list.horizontalHeader().setSectionResizeMode(col,QHeaderView.ResizeToContents)
         self.track_list.setShowGrid(False);self.track_list.setAlternatingRowColors(True)
         self.track_list.setStyleSheet('QTableWidget { border: 1px solid #dce3ed; } QTableWidget::item:selected { background: #e8f0ff; color: #172b4d; }')
         tv.addWidget(self.track_list,1)
@@ -318,11 +316,6 @@ class LibraryWidget(QWidget):
         from .topic_ui import TopicLibrary
         self.topic_library=TopicLibrary(self);self.tabs.addTab(self.topic_library,'话题库')
         plan=ProductionPlanWidget(self.production);self.plan_form=plan
-        from .publish_workspace import PublishWorkspace
-        fill=PublishWorkspace(self.production);self.publish_workspace=fill
-        self.tabs.addTab(fill,'发布笔记')
-        from .publication_plans_ui import PublicationPlansWidget
-        self.plan_workspace=PublicationPlansWidget(self);self.tabs.addTab(self.plan_workspace,'发布计划')
         from .publication_history_ui import PublicationHistoryWidget
         self.publication_history=PublicationHistoryWidget(self);self.tabs.addTab(self.publication_history,'发布记录')
         from .qianfan_ui import QianfanWidget
@@ -334,21 +327,10 @@ class LibraryWidget(QWidget):
         from .qianfan_featured_ui import FeaturedNotesWidget
         self.qianfan_featured = FeaturedNotesWidget(self)
         self.tabs.addTab(self.qianfan_featured, '商品精选笔记')
-        account,av=page('选择当前赛道绑定的一个窗口并连接。每次只发布当前一篇，发布后记录笔记与商品对应关系。')
-        av.addWidget(QLabel('本次使用的比特浏览器窗口'))
-        self.browser_choice=QComboBox();av.addWidget(self.browser_choice)
-        self.browser_choice.currentIndexChanged.connect(self.production.browser.selection_changed)
-        self.account_summary=QLabel('尚未连接。启动软件不会自动连接浏览器。')
-        self.account_summary.setTextFormat(Qt.PlainText);self.account_summary.setWordWrap(True);av.addWidget(self.account_summary)
-        self.account_connect=button('连接所选窗口',self.production.browser.connect_selected,av)
-        button('返回发布笔记',lambda:self.navigate('发布笔记'),av);av.addStretch()
-        self.tabs.addTab(account,'窗口连接')
         general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
         self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);gv.addWidget(self.shop_name)
         button('修改店铺名称',self.rename_shop,gv)
         button('手机分发账号', self.manage_mobile_accounts, gv)
-        from .input_timing_ui import InputTimingWidget
-        self.input_timing=InputTimingWidget(self);gv.addWidget(self.input_timing)
         gv.addStretch();self.tabs.addTab(general,'通用设置')
         ai,ai_v=page('配置文案改写与本地图片处理。AI 配置中的“测试连接”会请求真实模型服务。')
         button('文案改写配置',self.production.copy.settings,ai_v)
@@ -366,8 +348,8 @@ class LibraryWidget(QWidget):
             **self.peer_collection.pages,
             '商品库':product,'对标笔记':note,'话题库':self.topic_library,'管理赛道':tracks,
             '账号管理':self.mobile_accounts,
-            '任务编排':self.production,'发布计划':self.plan_workspace,'发布笔记':fill,'发布记录':self.publication_history,'商品笔记':self.qianfan,'商品精选笔记':self.qianfan_featured,'推广计划':self.qianfan_ads,
-            '窗口连接':account,'执行日志':self.operation_log,'通用设置':general,
+            '任务编排':self.production,'商品笔记':self.qianfan,'商品精选笔记':self.qianfan_featured,
+            '推广计划':self.qianfan_ads,'发布记录':self.publication_history,'通用设置':general,
             'AI 与图片处理配置':ai,'数据与备份':settings,'操作日志':self.operation_log,
         }
         self.navigation=WorkspaceNavigation(self, nav_pages)
@@ -379,12 +361,6 @@ class LibraryWidget(QWidget):
         button('返回图片处理',lambda:self.navigate('任务编排'),footer)
         self.processing_footer_stop=button('停止后续',self.stop_processing,footer)
         layout.addWidget(self.processing_footer);self.processing_footer.hide()
-        self.browser_footer=QWidget();bf=QHBoxLayout(self.browser_footer);bf.setContentsMargins(24,8,24,8)
-        self.browser_footer_text=QLabel();self.browser_footer_text.setWordWrap(True);self.browser_footer_text.setTextFormat(Qt.PlainText)
-        bf.addWidget(self.browser_footer_text,1)
-        button('返回发布工作台',lambda:self.navigate('发布笔记'),bf)
-        self.browser_footer_stop=button('停止后续操作',self.production.browser.request_stop,bf)
-        layout.addWidget(self.browser_footer);self.browser_footer.hide()
 
     def manage_mobile_accounts(self):
         self.navigate('账号管理')
@@ -395,23 +371,6 @@ class LibraryWidget(QWidget):
             self.mobile_accounts.service = MobileDistribution(self.service)
             self.mobile_accounts.feedback.clear()
         self.mobile_accounts.refresh()
-
-    def refresh_account_panel(self):
-        if not hasattr(self,'account_summary'): return
-        panel=self.production.browser;account=panel.bound_account
-        panel.sync_binding()
-        self.browser_choice.setEnabled(not panel.running)
-        self.account_connect.setEnabled(not panel.running and self.browser_choice.currentData() is not None)
-        account=panel.bound_account
-        self.account_summary.setText(('已连接 '+str(account['sequence'])+' 号窗口')
-                                     if account else panel.status.text())
-
-    def update_browser_footer(self):
-        if not hasattr(self,'browser_footer'):return
-        panel=self.production.browser
-        self.browser_footer.setVisible(panel.running)
-        self.browser_footer_text.setText(panel.status.text())
-        self.browser_footer_stop.setEnabled(panel.cancel.isEnabled())
 
     def update_processing_footer(self):
         if not hasattr(self,'processing_footer'):return
@@ -465,7 +424,6 @@ class LibraryWidget(QWidget):
         item=self.selected_managed_track()
         self.rename_track_button.setEnabled(item is not None)
         self.delete_track_button.setEnabled(item is not None)
-        self.bind_track_button.setEnabled(item is not None)
         self.switch_track_button.setEnabled(item is not None and item.data(Qt.UserRole)!=self.current_track())
 
     def render_tracks(self, records):
@@ -474,7 +432,7 @@ class LibraryWidget(QWidget):
         self.track_list.setRowCount(0)
         for record in records:
             row=self.track_list.rowCount();self.track_list.insertRow(row)
-            for col,value in enumerate((record['name'],record['products'],record['notes'],record['tasks'],'',record['browser_sequence'] or '未绑定')):
+            for col,value in enumerate((record['name'],record['products'],record['notes'],record['tasks'],'')):
                 item=QTableWidgetItem(str(value));self.track_list.setItem(row,col,item)
                 if col in (1,2,3):item.setTextAlignment(Qt.AlignCenter)
             self.track_list.item(row,0).setData(Qt.UserRole,record['id'])
@@ -546,18 +504,13 @@ class LibraryWidget(QWidget):
             self.tracks.blockSignals(False);self.sync_track_list();self.path_label.setText('当前数据目录：\n'+str(self.runtime.root));self.refresh()
         self.busy(self.service.overview,finish)
     def refresh(self,*args,pipeline_note=None):
-        if hasattr(self,'plan_workspace') and self.plan_workspace.context != self.plan_workspace.current_context():
-            if not self.plan_workspace.can_leave():
-                with QSignalBlocker(self.tracks):self.tracks.setCurrentIndex(self.tracks.findData(self.plan_workspace.context[1]))
-                return
-            self.plan_workspace.context_changed()
         if not self.production.flush_copy():
             with QSignalBlocker(self.tracks): self.tracks.setCurrentIndex(self.tracks.findData(self.production.copy.track))
             return
         track=self.current_track()
         if hasattr(self,'topic_library'):self.topic_library.refresh()
         if hasattr(self,'peer_collection'):self.peer_collection.refresh_all_pages()
-        self.production.browser.sync_binding()
+        self.publication_history.ensure_context()
         self.sync_track_list()
         self.production.clear()
         self.products=[];self.notes=[];self.product_paths={};self.render_lists()
@@ -653,8 +606,8 @@ class LibraryWidget(QWidget):
         def success(count):
             self.refresh()
             if tasks:
-                self.publish_workspace.refresh()
                 self.qianfan.refresh()
+                if self.publication_history.isVisible():self.publication_history.refresh()
             message=f'已删除 {count} 篇对标笔记'
             if tasks:
                 message+=f'和 {len(tasks)} 个关联任务'
@@ -821,23 +774,6 @@ class LibraryWidget(QWidget):
         name,ok=QInputDialog.getText(self,'重命名赛道','名称',text=item.text())
         if ok:self.busy(lambda:self.service.save_track(name,track),lambda _:self.refresh_all())
 
-    def bind_track_browser(self):
-        item=self.selected_managed_track()
-        if item is None or self.future is not None:return
-        if self.production.browser.running:
-            self.status.setText('请等待浏览器操作结束后修改绑定。');return
-        from .browser_sequences import parse_sequences, format_sequences
-        track=item.data(Qt.UserRole);old=self.service.track_browser_sequences(track)
-        value,ok=QInputDialog.getText(self,'绑定浏览器序号',
-            '赛道：'+item.text()+'\n窗口序号：1 或 1~4 或 1,3,4，可混用范围和列表。\n同一窗口可绑定多个赛道；留空解除绑定。保存不会连接浏览器。',text=format_sequences(old))
-        if not ok:return
-        try:sequences=parse_sequences(value)
-        except ValueError as exc:
-            QMessageBox.warning(self,'无法保存',str(exc));return
-        def success(_):
-            self.refresh_managed_tracks();self.production.browser.notify_workspace()
-        self.busy(lambda:self.service.bind_track_browsers(track,sequences),success,operation='保存赛道浏览器绑定')
-
     def delete_track(self):
         item=self.selected_managed_track()
         if item is None or self.future is not None:return
@@ -953,13 +889,9 @@ class LibraryWidget(QWidget):
         path=QFileDialog.getExistingDirectory(self,'选择已有助手数据目录或空目录')
         if path:self.use_directory(path)
     def use_directory(self,path):
-        if getattr(self.runtime,'publication_simulation',False):
-            self.status.setText('隔离验收期间不能切换到其他资料目录。'); return
         if self.future is not None:return
         flow = self.production.content_flow
         queue = flow.local_queue
-        if self.production.browser.running:
-            self.status.setText('浏览器正在操作，请先停止并等待结束后切换资料目录。');return
         if hasattr(self, 'qianfan_ads') and self.qianfan_ads.running:
             self.status.setText('千帆推广计划正在搭建，请先停止并等待结束后切换资料目录。');return
         if hasattr(self, 'peer_collection') and self.peer_collection.running:
@@ -974,8 +906,6 @@ class LibraryWidget(QWidget):
             return
         submitted = False
         try:
-            if not self.plan_workspace.can_leave():
-                return
             if not self.production.copy.can_leave() or not flow.panel.flush():
                 self.status.setText('暂不能切换资料目录：请处理制作页的保存提示，或等待当前 AI 请求结束。')
                 return
@@ -1012,7 +942,6 @@ class LibraryWidget(QWidget):
             self.production.skill_workspace.suspend()
             old=self.runtime;self.runtime=new;self.service=Library(new)
             self.production.processing.media.switch_library(self.service)
-            self.plan_workspace.context_changed()
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
             from .copywriting import Copywriting
             from .production import Production
@@ -1022,8 +951,6 @@ class LibraryWidget(QWidget):
             old.close()
             self.production.skill_workspace.timer.start()
             self.refresh_all()
-            self.publish_workspace.refresh()
-            self.refresh_account_panel()
             if hasattr(self, 'qianfan_ads'):
                 self.qianfan_ads.reset_for_library()
             if hasattr(self, 'peer_collection'):
@@ -1049,10 +976,8 @@ class LibraryWidget(QWidget):
         self.production.pipeline_refresh_timer.stop()
         self.production.content_flow.local_queue.shutdown()
         self.production.content_flow.panel.shutdown()
-        self.plan_workspace.shutdown()
         self.production.skill_workspace.shutdown()
         self.operation_log.shutdown()
-        self.production.browser.shutdown()
         self.production.processing.shutdown()
         self.production.copy.shutdown()
         self.pool.shutdown(wait=True)

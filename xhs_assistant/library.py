@@ -52,7 +52,7 @@ class Library:
                 'tracks':self.track_overview()}
 
     def track_overview(self):
-        return self.query('''SELECT t.*, NULL AS browser_sequence,
+        return self.query('''SELECT t.*,
             (SELECT count(*) FROM products p WHERE p.track_id=t.id) AS products,
             (SELECT count(*) FROM notes n WHERE n.track_id=t.id) AS notes,
             (SELECT count(*) FROM drafts d WHERE d.track_id=t.id) AS tasks
@@ -82,11 +82,6 @@ class Library:
             c.execute('DELETE FROM tracks WHERE id=?',(track,))
         with self.lock:self.db.submit(delete).result()
 
-    def bind_track_browser(self, track, sequence):
-        if sequence is not None and (type(sequence) is not int or not 0<sequence<=2147483647):
-            raise ValueError('浏览器序号必须是正整数。')
-        self.bind_track_browsers(track, [] if sequence is None else [sequence])
-
     def bind_track_browsers(self, track, sequences):
         if any(type(v) is not int or not 0<v<=2147483647 for v in sequences) or len(sequences)>100:
             raise ValueError('请输入最多 100 个正整数窗口序号。')
@@ -114,10 +109,6 @@ class Library:
             JOIN tracks t ON t.id=b.track_id WHERE b.sequence IN
             (SELECT sequence FROM track_browser_bindings GROUP BY sequence HAVING count(*)>1)
             ORDER BY b.sequence,t.name''')
-
-    def track_browser_sequence(self, track):
-        found=self.query('SELECT sequence FROM track_browser_bindings WHERE track_id=?',(track,))
-        return found[0]['sequence'] if found else None
 
     def save_shop(self, name):
         if not name.strip(): raise ValueError('请输入店铺名称。')

@@ -297,7 +297,7 @@ class ImagePreview(QLabel):
 class ProductionWidget(QWidget):
     def __init__(self, host):
         super().__init__(); self.host = host; self.records = []; self.stats = {}; self.detail = None; self.generation = 0; self.pending_slot = None
-        self.active_product = None; self.active_filter = '制作中'; self.active_queue_only = False
+        self.active_product = None; self.active_filter = '制作中'
         from .production_layout import build_workspace
         build_workspace(self)
         self.pipeline_refresh_timer = QTimer(self, singleShot=True, interval=50)
@@ -327,27 +327,6 @@ class ProductionWidget(QWidget):
                 self.loading_cover.setGeometry(QRect(self.workspaces.mapTo(self,QPoint(0,0)),self.workspaces.size()))
         return super().eventFilter(watched, event)
 
-    def add_to_queue(self):
-        if not self.flush_copy(): return
-        from .publication_plan import PublicationPlan
-        chosen = self.checked_tasks(); keys = [r['id'] for r in chosen]
-        if not keys: self.queue_hint.setText('请先勾选任务。'); return
-        repeats = [r['id'] for r in chosen if r.get('publication_status') == '已发布']
-        if repeats and QMessageBox.question(self, '再次加入', f'其中 {len(repeats)} 篇已经发布过，是否仍加入本次清单？') != QMessageBox.Yes: return
-        try:
-            count = PublicationPlan(self.host.service).add(self.host.current_track(), keys, repeats)
-            self.refresh_review_states(); self.queue_hint.success(f'已加入清单 {count} 篇')
-        except Exception as exc: self.queue_hint.setText(str(exc))
-
-    def remove_from_queue(self):
-        if not self.flush_copy(): return
-        from .publication_plan import PublicationPlan
-        try:
-            PublicationPlan(self.host.service).remove(self.host.current_track(), [r['id'] for r in self.checked_tasks()])
-        except ValueError as exc:
-            self.queue_hint.setText(str(exc)); return
-        self.refresh_review_states(); self.filter_product(); self.queue_hint.success('已移出清单')
-
     def checked_tasks(self):
         return [self.tasks.item(i).data(Qt.UserRole) for i in range(self.tasks.count())
                 if self.tasks.item(i).checkState() == Qt.Checked]
@@ -357,8 +336,8 @@ class ProductionWidget(QWidget):
 
     def delete_tasks(self, records):
         if self.host.future is not None:return
-        if self.processing.running or self.browser.running or not self.copy.can_leave():
-            self.queue_hint.setText('请等待图片处理、AI 请求或浏览器填写结束后再删除任务。');return
+        if self.processing.running or not self.copy.can_leave():
+            self.queue_hint.setText('请等待图片处理或 AI 请求结束后再删除任务。');return
         if not records:
             self.queue_hint.setText('请先勾选要删除的任务。');return
         if not self.flush_copy():return
@@ -368,10 +347,10 @@ class ProductionWidget(QWidget):
         prompt.setText(f'确定删除 {len(keys)} 个本地任务？\n\n'+
                        '\n'.join((r.get('copy_title') or '未填写标题')+' · '+r['id'][:8] for r in records[:8])+
                        ('\n其余任务见详细信息。' if len(records)>8 else '')+
-                       '\n\n将删除本地笔记及其发布历史，并移出本次清单。'
+                       '\n\n将删除本地笔记及其发布历史。'
                        '\n同时清理仅供本批笔记使用的最终确认成稿图及应用内对应的安卓 Live。'
                        '\n对标原图、商品参考图和已分发到手机同步目录的文件保留。此操作无法直接撤销。'
-                       '\n小红书上的帖子会保留。待核实、正在处理或被未结束发布计划占用的任务不能删除。')
+                       '\n小红书上的帖子会保留。待核实或正在处理的任务不能删除。')
         prompt.setDetailedText('\n'.join(r['id']+' · '+(r.get('copy_title') or '未填写标题') for r in records))
         yes=prompt.addButton('删除任务',QMessageBox.AcceptRole)
         cancel=prompt.addButton('取消',QMessageBox.RejectRole)
@@ -429,7 +408,7 @@ class ProductionWidget(QWidget):
 
     def matches_task_filter(self, record):
         mode = self.task_filter.currentData()
-        return (mode == 'all' or record.get('task_category') == mode) and (not self.queue_only.isChecked() or record.get('in_queue'))
+        return mode == 'all' or record.get('task_category') == mode
 
     def visible_task_records(self, subset=None):
         product = self.products.currentData()
@@ -574,7 +553,7 @@ class ProductionWidget(QWidget):
         if record is None:
             return False
         if not any(self.tasks.item(i).data(Qt.UserRole)['id'] == key for i in range(self.tasks.count())):
-            with QSignalBlocker(self.products), QSignalBlocker(self.task_filter), QSignalBlocker(self.queue_only), QSignalBlocker(self.search):
+            with QSignalBlocker(self.products), QSignalBlocker(self.task_filter), QSignalBlocker(self.search):
                 product_index = self.products.findData(record['product_id'])
                 if product_index >= 0:
                     self.products.setCurrentIndex(product_index)
@@ -583,7 +562,6 @@ class ProductionWidget(QWidget):
                     filter_index = self.task_filter.findData('all')
                 if filter_index >= 0:
                     self.task_filter.setCurrentIndex(filter_index)
-                self.queue_only.setChecked(False)
                 self.search.clear()
             self.filter_product(select=False)
         for index in range(self.tasks.count()):
@@ -594,8 +572,7 @@ class ProductionWidget(QWidget):
 
     def sync_task_categories(self):
         # Keep working through the current list when a confirmation or dispatch moves a note.
-        if (self.task_filter.currentData() != self.active_filter or self.products.currentData() != self.active_product
-                or self.queue_only.isChecked() != self.active_queue_only): return
+        if (self.task_filter.currentData() != self.active_filter or self.products.currentData() != self.active_product): return
         current = next((r for r in self.records if r['id'] == self.copy.key), None)
         old = self.tasks.currentItem()
         old_record = old.data(Qt.UserRole) if old else None
@@ -725,7 +702,6 @@ class ProductionWidget(QWidget):
         if not self.flush_copy():
             with QSignalBlocker(self.products): self.products.setCurrentIndex(self.products.findData(self.active_product))
             with QSignalBlocker(self.task_filter): self.task_filter.setCurrentIndex(self.task_filter.findData(self.active_filter))
-            with QSignalBlocker(self.queue_only): self.queue_only.setChecked(self.active_queue_only)
             return
         if self.pipeline_refresh_timer.isActive():
             self.pipeline_refresh_timer.stop()
@@ -741,7 +717,6 @@ class ProductionWidget(QWidget):
         selected = self.copy.key
         self.copy.clear_view(); self.clear_detail()
         self.active_product = self.products.currentData(); self.active_filter = self.task_filter.currentData()
-        self.active_queue_only = self.queue_only.isChecked()
         with QSignalBlocker(self.tasks):
             self.tasks.clear()
             for r in self.visible_task_records():
@@ -757,17 +732,16 @@ class ProductionWidget(QWidget):
     def render_summary(self):
         self.empty_tasks.setVisible(self.tasks.count() == 0)
         self.empty_tasks.setText('没有符合搜索条件的任务。\n可清空右上角的搜索词。' if self.search.text().strip()
-                                 else '当前筛选下暂无笔记。\n可切换分类、取消“仅看本次清单”，或新建笔记。')
+                                 else '当前筛选下暂无笔记。\n可切换分类或新建笔记。')
         s = self.stats.get(self.products.currentData())
         if s:
             published = (f"已采集 {s['collected']} 篇，补采未完成" if s['published'] is None
                          else f"{s['published']} 篇（截至 {s['through']}）")
             records = [r for r in self.records if r['product_id'] == self.products.currentData()]
-            queued = sum(bool(r.get('in_queue')) for r in records)
             from .task_status import TASK_FILTERS
             counts = ' · '.join(f"{label} {sum(r.get('task_category') == value for r in records)}"
                                 for label, value in TASK_FILTERS if value != 'all')
-            self.summary.setText(f'历史发布：{published}　当前任务：{counts}　｜　本次清单 {queued}')
+            self.summary.setText(f'历史发布：{published}　当前任务：{counts}')
         else: self.summary.setText('先在商品库添加当前赛道的商品。')
 
     def new_plan(self):
@@ -794,8 +768,7 @@ class ProductionWidget(QWidget):
         with QSignalBlocker(self.search), QSignalBlocker(self.task_filter):
             self.search.clear()
             self.task_filter.setCurrentIndex(self.task_filter.findData('制作中'))
-        with QSignalBlocker(self.queue_only): self.queue_only.setChecked(False)
-        self.active_filter='制作中'; self.active_queue_only=False
+        self.active_filter='制作中'
         self.reload(keys[0], product_id=product_id)
 
     def resample(self, kind):

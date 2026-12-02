@@ -1,7 +1,7 @@
 """Layout for the real production workspace; business controllers remain shared."""
 from PySide6.QtCore import Qt, QSize
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget, QCheckBox, QLineEdit)
+    QPushButton, QSplitter, QScrollArea, QDialog, QSizePolicy, QFrame, QMenu, QStackedWidget, QLineEdit)
 
 
 def build_workspace(ui):
@@ -11,7 +11,6 @@ def build_workspace(ui):
     from .task_table import TaskTable
     from .image_processing_ui import ProcessingPanel
     from .copy_ui import CopyWorkbench
-    from .browser_fill_ui import BrowserPanel
 
     layout = QVBoxLayout(ui); layout.setContentsMargins(12,12,12,12); layout.setSpacing(12)
     top = QHBoxLayout(); layout.addLayout(top)
@@ -41,11 +40,8 @@ def build_workspace(ui):
     from .task_status import TASK_FILTERS
     for label, value in TASK_FILTERS:
         ui.task_filter.addItem(label, value)
-    ui.task_filter.setToolTip('已分发表示至少一次成功写入手机同步目录。已发布以采集或网页发布结果为准。')
+    ui.task_filter.setToolTip('已分发表示已通过扫码领取或写入手机同步目录；已发布以千帆商品笔记对账结果为准。')
     tasks.addWidget(ui.task_filter)
-    ui.queue_only = QCheckBox('仅看本次清单'); tasks.addWidget(ui.queue_only)
-    ui.queue_only.setToolTip('与上方状态筛选同时生效；选择“全部”可查看本次清单中的所有笔记。')
-    ui.queue_only.toggled.connect(ui.filter_product)
     checks=QHBoxLayout();tasks.addLayout(checks)
     ui.check_all=button('全选',lambda:ui.check_tasks(True),checks)
     ui.uncheck_all=button('清空勾选',lambda:ui.check_tasks(False),checks)
@@ -53,8 +49,6 @@ def build_workspace(ui):
     checks.addStretch()
     ui.tasks=TaskTable(compact=True);ui.tasks.setMinimumHeight(120);tasks.addWidget(ui.tasks,1)
     ui.empty_tasks=QLabel('暂无任务\n请先选择商品，再点击“新建笔记”。');ui.empty_tasks.setWordWrap(True);tasks.addWidget(ui.empty_tasks)
-    queue=QHBoxLayout();tasks.addLayout(queue)
-    button('加入本次清单',ui.add_to_queue,queue);button('移出清单',ui.remove_from_queue,queue);queue.addStretch()
     ui.queue_hint=StatusHint();ui.queue_hint.setWordWrap(True);tasks.addWidget(ui.queue_hint)
     ui.workspace.addWidget(ui.task_pane)
 
@@ -129,10 +123,8 @@ def build_workspace(ui):
     ui.copy=CopyWorkbench(ui,ui.host.service,None,[],None,embedded=True)
     ui.copy.setObjectName('copyCard');ui.copy.setMinimumWidth(460);ui.upper.addWidget(ui.copy)
     ui.upper.setSizes([520,760])
-    ui.browser=BrowserPanel(ui);ui.browser.hide()  # Controller kept; no account controls in content editing.
 
     ui.processing.start.hide()  # Production proceeds one note at a time.
-    # The publication shortcut lives on the confirmation page.
     layout.addWidget(ui.processing.progress);layout.addWidget(ui.processing.progress_bar)
     layout.addWidget(ui.workspace,1)
     ui.loading_cover=QWidget(ui);ui.loading_cover.setFocusPolicy(Qt.StrongFocus)

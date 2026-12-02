@@ -248,15 +248,15 @@ class ContentWorkspace:
                 b.setEnabled(detail is not None)
                 b.setAccessibleName(title+'，'+hint)
             ready = all(state.get(k) for k in ('copy_valid','images','clean'))
-            action = ['确认文案并继续', '采用全部成品并继续', '整篇去除暗水印', '确认成稿并加入清单'][self.index]
+            action = ['确认文案并继续', '采用全部成品并继续', '整篇去除暗水印', '确认成稿'][self.index]
             if self.index == 2:
                 action = '检查整篇成稿' if state.get('clean') else f'处理选中图片（{len(self.clean_cards.selected())} 张）'
-            if self.index == 3 and state.get('review'): action = '加入本次清单' if not state.get('queued') else '已确认并加入清单'
+            if self.index == 3 and state.get('review'): action = '已确认成稿'
             self.primary.setText(action)
             enabled = bool(detail) and ui.host.future is None and not ui.copy.fill_locked
             if self.index in (1,2,3) and ui.processing.running: enabled = False
             if self.index == 0 and (ui.copy.future is not None or not (state.get('copy_edited') or ui.copy.dirty)): enabled = False
-            if self.index == 3: enabled = enabled and ready and not (state.get('review') and state.get('queued'))
+            if self.index == 3: enabled = enabled and ready and not state.get('review')
             image_error = ui.skill_workspace.adoption_plan()[1] if self.index == 1 else ''
             if image_error: enabled = False
             self.primary.setEnabled(enabled)
@@ -266,7 +266,7 @@ class ContentWorkspace:
             messages = ['标题、正文、话题 · 自动保存，确认后进入图片制作',
                 image_error or '默认采用各图当前展示的成品；只有不满意的图片才勾选“需要重做”',
                 f"已处理 {state.get('processed',0)} / {state.get('total',0)} 张 · 原图和成品版本保留",
-                '核对最终图片与文案后确认 · 加入清单不会立即发布']
+                '核对最终图片与文案后确认成稿。']
             if self.index == 0 and not (state.get('copy_edited') or ui.copy.dirty):
                 messages[0] = '请先手动编辑文案，或采用 AI 改写结果，再继续。'
             self.message.setText(messages[self.index] if detail else '选择商品并新建笔记，或选择左侧已有笔记。')
@@ -402,12 +402,10 @@ class ContentWorkspace:
     def finish(self, draft):
         ui = self.ui
         from .review import Review
-        from .publication_plan import PublicationPlan
         revision = ui.copy.current['revision']; product = dict(ui.detail['product'])
         continue_making = ui.task_filter.currentData() == '制作中'
         def work():
             Review(ui.host.service).finish(draft['track_id'], draft['id'], draft['revision'], revision, product)
-            PublicationPlan(ui.host.service).add(draft['track_id'], [draft['id']])
         def ready(_):
             ui.refresh_review_states(follow_current=not continue_making)
             if continue_making:
@@ -418,10 +416,10 @@ class ContentWorkspace:
                 else:
                     ui.filter_product()
                 if remaining and not ui.tasks.count():
-                    with QSignalBlocker(ui.search), QSignalBlocker(ui.queue_only):
-                        ui.search.clear();ui.queue_only.setChecked(False)
+                    with QSignalBlocker(ui.search):
+                        ui.search.clear()
                     ui.filter_product()
-            self.refresh(); self.message.setText('本篇成稿已确认并加入本次清单，尚未发布。')
+            self.refresh(); self.message.setText('本篇成稿已确认。')
         ui.host.busy(work, ready, lambda exc: self.message.setText('未完成确认：'+str(exc)), controls=ui.local_controls()+[ui.copy,self.primary])
 
     def copy_history(self):

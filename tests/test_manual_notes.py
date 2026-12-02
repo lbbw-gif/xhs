@@ -119,7 +119,7 @@ def test_manual_ui_create_and_reference_handoff(manual,monkeypatch):
         dialog=ReferenceDialog(p,p.detail,{})
         assert dialog.instructions.toPlainText()==''
         assert '参考图' in dialog.windowTitle()
-        assert not p.browser.bound_account
+        assert not hasattr(p, 'browser')
         assert h.navigation.current=='任务编排'
         APP.processEvents();window.grab().save(str(tmp/'manual-ui.png'))
         dialog.close()

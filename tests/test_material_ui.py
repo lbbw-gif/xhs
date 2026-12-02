@@ -17,7 +17,6 @@ def test_direct_create_clears_filters_and_selects_first(tmp_path):
         keys=h.service.query('SELECT id FROM drafts ORDER BY rowid')
         assert p.copy.key==keys[0]['id'] and p.tasks.count()==3
         assert not p.search.text() and p.task_filter.currentData()=='制作中'
-        assert not p.queue_only.isChecked()
         assert p.queue_hint.text()=='已创建 3 篇笔记。'
         assert len(p.resample_button.menu().actions())==6
         assert p.copy.random_button.isHidden() and p.copy.random_topics_button.isHidden()

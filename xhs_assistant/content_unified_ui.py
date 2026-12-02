@@ -1428,7 +1428,6 @@ class ContentWorkspace(LegacyFlow):
         ui.workspaces.insertWidget(0,self.panel)
         self.buttons[1].hide();self.history_button.hide();self.copy_preview.hide()
         self.setup_live_stage()
-        self.web_queue = action('加入网页版发布清单', self.add_current_to_web, self.footer.layout())
         self.mobile_dispatch = action('分发到手机', self.distribute_mobile, self.footer.layout())
         self.mobile_dispatch.setObjectName('flowPrimary')
         self.live_export = action('', self.advance_live, self.footer.layout())
@@ -1842,14 +1841,12 @@ class ContentWorkspace(LegacyFlow):
             enabled=bool(detail) and ui.host.future is None and not ui.processing.running and not ui.copy.fill_locked and not busy
             self.mobile_dispatch.setVisible(confirmed)
             self.mobile_dispatch.setEnabled(enabled)
-            self.web_queue.setVisible(self.index == 3 and confirmed)
-            self.web_queue.setEnabled(enabled and not state.get('queued'))
             self.primary.setVisible(not confirmed and (self.index != LIVE_STAGE or live_done))
             if self.index==0:enabled=enabled and combined
             elif self.index==LIVE_STAGE:enabled=enabled and live_done and not self.live_running
             elif self.index!=2:enabled=enabled and live_done and not confirmed
             if self.index!=2:self.primary.setEnabled(bool(enabled))
-            self.message.setText(('文案：'+('已审核' if state.get('copy') else '待审核')+'　图片：'+('全部已审核' if state.get('images') else '待审核')+'　两项完成后才能继续') if detail and self.index==0 else self.clean_progress_text() if self.index==2 else '成稿已确认，请选择分发或加入网页版发布清单。' if confirmed else '核对最终图片与文案后确认成稿。' if detail else '选择一篇笔记开始')
+            self.message.setText(('文案：'+('已审核' if state.get('copy') else '待审核')+'　图片：'+('全部已审核' if state.get('images') else '待审核')+'　两项完成后才能继续') if detail and self.index==0 else self.clean_progress_text() if self.index==2 else '核对最终图片与文案后确认成稿。' if detail else '选择一篇笔记开始')
             ui.processing.setVisible(self.index==2);ui.single_processing.setVisible(self.index==2)
             if self.index==2:self.clean_cards.refresh()
             self.live_export.setVisible(self.index == LIVE_STAGE and not live_done)
@@ -1878,7 +1875,7 @@ class ContentWorkspace(LegacyFlow):
                 self.message.setText('暂未生成图片，需补充信息：'+self.panel.batch['message'])
             if self.index==0 and self.panel.action_error:self.message.setText(self.panel.action_error)
             if confirmed:
-                self.message.setText('成稿已确认，可以分发到手机。')
+                self.message.setText('成稿已确认，请点击「分发到手机」扫码领取或写入同步目录。')
             self.preview_slots=self.panel.slots
             if detail:
                 from .topics import parse_topics
@@ -1951,7 +1948,7 @@ class ContentWorkspace(LegacyFlow):
 
             ui.host.busy(lambda: service.prepare_pickup(*context, accounts[0]), show_pickup,
                          lambda exc: self.message.setText(str(exc)),
-                         controls=ui.local_controls() + [self.mobile_dispatch, self.web_queue])
+                         controls=ui.local_controls() + [self.mobile_dispatch])
             return
 
         def done(results):
@@ -1962,19 +1959,7 @@ class ContentWorkspace(LegacyFlow):
 
         ui.host.busy(lambda: service.distribute(*context, accounts), done,
                      lambda exc: self.message.setText(str(exc)),
-                     controls=ui.local_controls() + [self.mobile_dispatch, self.web_queue])
-
-    def add_current_to_web(self):
-        from .publication_plan import PublicationPlan
-        ui = self.ui
-        if self.index != 3 or not self.state.get('mobile_confirmed') or not ui.flush_copy():
-            return
-        draft = ui.detail['draft']
-        plan = PublicationPlan(ui.host.service)
-        ui.host.busy(lambda: plan.add(draft['track_id'], [draft['id']]),
-                     lambda _: ui.refresh_review_states(),
-                     lambda exc: self.message.setText(str(exc)),
-                     controls=ui.local_controls() + [self.mobile_dispatch, self.web_queue])
+                     controls=ui.local_controls() + [self.mobile_dispatch])
 
     def adapt(self):
         if not self.ready:return super().adapt()

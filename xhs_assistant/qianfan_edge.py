@@ -674,7 +674,7 @@ def enqueue_peer_collect(source_key, settings, *, timeout_seconds=300, max_items
     extension = str(settings.get('extension') or '').strip()
     binding = settings.get('binding')
     if not valid_binding(binding):
-        raise ValueError('请先在「发布工作台 → 商品笔记 → 配置 Edge」或此处配置 Edge 扩展绑定码。')
+        raise ValueError('请先在「笔记运营 → 商品笔记 → 配置 Edge」或此处配置 Edge 扩展绑定码。')
     if not re.fullmatch('[a-p]{32}', extension):
         raise ValueError('请输入 Edge 扩展管理页显示的扩展 ID。')
     moment = datetime.now(BEIJING)

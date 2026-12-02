@@ -24,15 +24,15 @@ class PublicationHistoryWidget(QWidget):
         self.state=QComboBox()
         for label,value in [('已发布','succeeded'),('待核实','uncertain'),('发布失败','failed'),('全部结果','')]:self.state.addItem(label,value)
         filters.addWidget(self.state);filters.addWidget(QLabel('搜索'))
-        self.search=QLineEdit();self.search.setPlaceholderText('商品 ID、标题、商品或窗口');self.search.setClearButtonEnabled(True)
+        self.search=QLineEdit();self.search.setPlaceholderText('商品 ID、标题、商品或账号');self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName('搜索发布记录');filters.addWidget(self.search,1)
         refresh=QPushButton('刷新');refresh.clicked.connect(self.refresh);filters.addWidget(refresh)
         split=QSplitter(Qt.Vertical);layout.addWidget(split,1)
-        self.table=QTableWidget(0,7);self.table.setHorizontalHeaderLabels(['提交时间','结果','笔记标题','商品 ID','商品','账号','窗口'])
+        self.table=QTableWidget(0,6);self.table.setHorizontalHeaderLabels(['提交时间','结果','笔记标题','商品 ID','商品','账号'])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers);self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection);self.table.setWordWrap(False);self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for i,width in enumerate((165,75,225,220,170,130,60)):self.table.setColumnWidth(i,width)
+        for i,width in enumerate((165,75,225,220,170,130)):self.table.setColumnWidth(i,width)
         self.table.setAccessibleName('发布记录');split.addWidget(self.table)
         self.detail=QPlainTextEdit();self.detail.setReadOnly(True);self.detail.setPlaceholderText('选择一条记录，查看商品、账号及发布结果。')
         split.addWidget(self.detail);split.setSizes([400,145])
@@ -72,7 +72,7 @@ class PublicationHistoryWidget(QWidget):
             self.status.setText('发布记录读取失败，请稍后刷新。');return
         self.table.setRowCount(len(self.records))
         for row,r in enumerate(self.records):
-            values=(display_time(r['submitted_at']),r['status'],r['title'],r['product_id'],r['product_name'],r['account_name'],r['window'])
+            values=(display_time(r['submitted_at']),r['status'],r['title'],r['product_id'],r['product_name'],r['account_name'])
             for col,value in enumerate(values):
                 item=QTableWidgetItem(value or '未记录');item.setToolTip(value or '历史记录未保存此字段，不推测关联。');self.table.setItem(row,col,item)
             if r['record_id']==identity:self.table.setCurrentCell(row,0)
@@ -91,7 +91,7 @@ class PublicationHistoryWidget(QWidget):
         self.detail.setPlainText('\n'.join([f"{r['status']} · {r['title'] or '标题未记录'}",
             f"商品 ID：{r['product_id'] or '未记录'}",
             f"商品：{r['product_name'] or '未记录'}",
-            f"账号：{r['account_name'] or '未记录'}（{r['account_id'] or '未记录'}）  窗口：{r['window'] or '未记录'}",
+            f"账号：{r['account_name'] or '未记录'}（{r['account_id'] or '未记录'}）",
             f"提交时间：{display_time(r['submitted_at'])}    任务：{r['draft_id']}",
             r['message']]))
 

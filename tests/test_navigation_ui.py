@@ -1,16 +1,13 @@
 from concurrent.futures import Future
-from pathlib import Path
-from unittest.mock import Mock
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QInputDialog
+from PySide6.QtWidgets import QInputDialog, QPushButton
 
 from tests.test_library_ui import APP, settle
 from tests.test_operation_log_ui import settle_log
 from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
 from xhs_assistant.navigation_ui import GROUPS
-from xhs_assistant import caopanshou_publication
 
 
 def test_navigation_retains_instances_and_group_selection(tmp_path):
@@ -18,11 +15,17 @@ def test_navigation_retains_instances_and_group_selection(tmp_path):
     try:
         settle(h); window.showMaximized(); APP.processEvents()
         identities={name:id(page) for name,page in h.navigation.pages.items()}
-        for names in GROUPS.values():
-            for name in names:
-                assert h.navigate(name)
+        assert tuple(GROUPS) == ('批量采集', '资料管理', '内容制作', '笔记运营', '系统设置')
+        assert GROUPS['笔记运营'] == ('商品笔记', '商品精选笔记', '推广计划', '发布记录')
+        assert h.navigation.pages['商品精选笔记'] is h.qianfan_featured
+        for group, names in GROUPS.items():
+            h.navigation.buttons[group].click()
+            assert h.navigation.buttons[group].isChecked()
+            assert [h.navigation.items.item(i).text() for i in range(h.navigation.items.count())] == list(names)
+            for row, name in enumerate(names):
+                h.navigation.items.setCurrentRow(row)
                 APP.processEvents()
-                if name in ('操作日志','填写记录'):settle_log(h.operation_log)
+                if name == '操作日志':settle_log(h.operation_log)
                 assert h.navigation.title.text()==name
                 assert h.tabs.currentWidget() is h.navigation.pages[name]
                 assert h.tracks.isVisible()
@@ -98,23 +101,22 @@ def test_library_account_page_reads_current_library_on_entry(tmp_path):
         other.close()
 
 
-def test_account_ui_does_not_read_configuration_or_start_work(tmp_path,monkeypatch):
-    window=MainWindow(Runtime(tmp_path/'data'));h=window.library
+def test_web_publication_pages_and_settings_are_removed(tmp_path):
+    window = MainWindow(Runtime(tmp_path / 'data'))
+    host = window.library
     try:
-        settle(h)
-        load=Mock(side_effect=AssertionError('must not read real config'))
-        monkeypatch.setattr(caopanshou_publication,'bind_window',load)
-        panel=h.production.browser
-        panel.settings()
-        assert '绑定浏览器窗口' in panel.status.text()
-        panel.fill()
-        assert panel.current_adapter is None
-        assert not panel.running
-        panel.fill()
-        assert not panel.running and not panel.start.isEnabled()
-        assert '请先到窗口连接页连接赛道所选窗口' in panel.status.text();load.assert_not_called()
-        h.navigate('填写记录');settle_log(h.operation_log)
-        assert h.operation_log.source.currentText()=='全部操作'
-        h.navigate('操作日志');settle_log(h.operation_log)
-        assert h.operation_log.source.currentText()=='全部操作'
-    finally:window.close();h.close_service()
+        settle(host)
+        removed = ('发布计划', '发布笔记', '窗口连接', '执行日志', '账号连接', '发布前填写', '填写记录')
+        for name in removed:
+            assert name not in host.navigation.pages and not host.navigate(name)
+        assert not (set(removed) & {host.tabs.tabText(i) for i in range(host.tabs.count())})
+        assert not any(hasattr(host, name) for name in ('publish_workspace', 'plan_workspace', 'input_timing', 'browser_footer'))
+        assert not hasattr(host.production, 'browser')
+        assert host.navigate('通用设置')
+        assert [b.text() for b in host.tabs.currentWidget().findChildren(QPushButton)] == ['修改店铺名称', '手机分发账号']
+        assert host.navigate('操作日志')
+        settle_log(host.operation_log)
+        assert host.operation_log.source.currentText() == '全部操作'
+    finally:
+        window.close()
+        host.close_service()

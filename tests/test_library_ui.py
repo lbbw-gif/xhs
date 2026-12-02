@@ -203,19 +203,23 @@ def test_notes_delete_ui_then_product_and_track_complete_flow(tmp_path,monkeypat
     finally:window.close();w.close_service()
 
 
-def test_bind_track_ui_edits_selected_without_connecting(tmp_path,monkeypatch):
-    runtime=Runtime(tmp_path/'data');window=MainWindow(runtime);w=window.library
+def test_track_manager_omits_legacy_binding_controls(tmp_path):
+    window = MainWindow(Runtime(tmp_path / 'data'))
+    host = window.library
     try:
-        settle(w);a=w.service.save_track('A');b=w.service.save_track('B');w.refresh_all(a);settle(w)
-        w.track_list.setCurrentCell(1,0)
-        monkeypatch.setattr(QInputDialog,'getText',lambda *a,**k:('7',True))
-        w.bind_track_button.click();settle(w)
-        assert w.current_track()==a and w.service.track_browser_sequence(b)==7
-        assert w.track_list.item(1,5).text()=='未绑定' and w.production.browser.bound_account is None
-        monkeypatch.setattr(QInputDialog,'getText',lambda *a,**k:('',True))
-        w.bind_track_button.click();settle(w)
-        assert w.service.track_browser_sequence(b) is None
-    finally:window.close();w.close_service()
+        settle(host)
+        track = host.service.save_track('测试赛道')
+        host.service.bind_track_browsers(track, [7])
+        host.refresh_all(track)
+        settle(host)
+        assert host.navigate('管理赛道')
+        assert [host.track_list.horizontalHeaderItem(i).text() for i in range(host.track_list.columnCount())] == [
+            '赛道名称', '商品数', '对标笔记数', '任务数', '状态']
+        assert not hasattr(host, 'bind_track_button')
+        assert host.track_list.item(0, 4).text() == '当前使用'
+    finally:
+        window.close()
+        host.close_service()
 
 
 def test_product_count_tracks_search_and_refresh(tmp_path):

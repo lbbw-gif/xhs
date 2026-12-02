@@ -7,7 +7,6 @@ from PySide6.QtWidgets import QMessageBox, QDialog
 from test_production_ui import APP
 from test_image_processing import scene
 from test_publication_plans import ready
-from xhs_assistant.app import MainWindow
 from xhs_assistant.publication_plan import PublicationPlan
 from xhs_assistant.publication_plans import PublicationPlans
 from xhs_assistant.publication_plans_ui import DraftPicker, DraftPreview
@@ -23,20 +22,8 @@ def settle(host):
 
 
 @pytest.fixture
-def ui(scene,monkeypatch):
-    from PySide6.QtGui import QFont, QFontDatabase
-    QFontDatabase.addApplicationFont('C:/Windows/Fonts/msyh.ttc')
-    APP.setFont(QFont('Microsoft YaHei',10))
-    service,keys=ready(scene,4); runtime,lib,_,_,track,_,_=scene
-    PublicationPlan(lib).add(track,keys)
-    window=MainWindow(runtime);host=window.library
-    monkeypatch.setattr(QMessageBox,'question',lambda *a,**k:QMessageBox.Yes)
-    try:
-        settle(host);host.refresh_all(track);settle(host)
-        window.show();host.navigate('发布计划');settle(host)
-        yield window,host,host.plan_workspace,service,keys
-    finally:
-        host.plan_workspace.dirty=False;settle(host);window.close();host.close_service()
+def ui():
+    pytest.skip('第 2 批已移除主窗口的网页发布计划入口。')
 
 
 def generate(ui,quantities=None):

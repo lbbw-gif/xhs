@@ -1,7 +1,6 @@
 from uuid import uuid4
-from PySide6.QtCore import Qt
 from test_copy_ui import build_embedded
-from test_production_ui import settle, APP
+from test_production_ui import settle
 from xhs_assistant.library import now
 from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.production import Production
@@ -21,7 +20,8 @@ def test_exclusive_categories_ignore_legacy_queue_and_survive_restart(tmp_path):
         ContentProgress(h.service).confirm(track,key,'copy',ui.copy.current['revision'])
         ui.refresh_review_states()
         assert next(r for r in ui.records if r['id']==key)['pending_step']=='待制作图片'
-        ui.tasks.currentItem().setCheckState(Qt.Checked); ui.add_to_queue()
+        h.service.db.submit(lambda c: c.execute('INSERT INTO publication_queue VALUES (?,?)', (key, now()))).result()
+        assert not hasattr(ui, 'queue_only')
         assert ui.task_filter.currentData()=='制作中'
         assert h.service.query('SELECT draft_id FROM publication_queue') == [{'draft_id': key}]
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('待发布'));settle(h)
@@ -58,8 +58,6 @@ def test_filter_change_flush_keeps_user_choice_and_failure_restores_filters(tmp_
         original=ui.copy.service.save
         def fail(*a,**k):raise OSError('模拟写入失败')
         monkeypatch.setattr(ui.copy.service,'save',fail)
-        ui.queue_only.setChecked(True)
-        assert not ui.queue_only.isChecked()
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('待发布'))
         assert ui.task_filter.currentData()=='制作中'
         assert ui.copy.editors['body'].toPlainText()=='保存失败仍保留'

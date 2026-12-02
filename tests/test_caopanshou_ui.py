@@ -1,5 +1,7 @@
 import time
 import json
+
+import pytest
 from PySide6.QtWidgets import QPushButton
 from tests.test_production_ui import APP, settle
 from test_image_processing import scene
@@ -7,8 +9,10 @@ from test_caopanshou_publication import ready
 from xhs_assistant.app import MainWindow
 from xhs_assistant.publication_history import PublicationHistory
 from xhs_assistant.caopanshou_publication import load_config
+from xhs_assistant.input_timing_ui import InputTimingWidget
 
 
+@pytest.mark.skip(reason='第 2 批已移除主窗口的单篇网页发布入口。')
 def test_release_requires_explicit_connection_then_dispatches_real_adapter(scene,monkeypatch):
     ready(scene);_,lib,_,_,track,key,_=scene
     lib.bind_track_browsers(track,[1,2])
@@ -53,6 +57,7 @@ def test_release_requires_explicit_connection_then_dispatches_real_adapter(scene
         settle(host);window.close();host.close_service()
 
 
+@pytest.mark.skip(reason='第 2 批已移除主窗口的单篇网页发布入口。')
 def test_single_publish_settings_history_and_no_implicit_connection(scene,tmp_path,monkeypatch):
     ready(scene);_,lib,_,_,track,key,_=scene
     monkeypatch.setattr('xhs_assistant.caopanshou_publication.bind_window',lambda *a:(_ for _ in ()).throw(AssertionError('implicit bind')))
@@ -88,14 +93,13 @@ def test_binding_settings_reload_and_save_error(scene,tmp_path,monkeypatch):
     APP.setFont(QFont('Microsoft YaHei',10))
     window=MainWindow(scene[0]);host=window.library
     try:
-        settle(host);window.show();window.resize(1440,900);host.navigate('通用设置');APP.processEvents()
-        widget=host.input_timing
+        settle(host)
+        widget=InputTimingWidget(host);widget.show();APP.processEvents()
         assert not hasattr(widget,'speed') and not hasattr(widget,'after')
         assert [widget.window_action.itemData(i) for i in range(widget.window_action.count())] == ['minimize', 'keep']
         widget.window_action.setCurrentIndex(widget.window_action.findData('minimize'))
         widget.bind_product.setChecked(False);widget.save.click()
         assert '已保存' in widget.status.text()
-        host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
         assert not widget.bind_product.isChecked()
         assert widget.window_action.currentData() == 'minimize'
         assert load_config(host.service.root)['after_publish_window'] == 'minimize'
@@ -104,24 +108,22 @@ def test_binding_settings_reload_and_save_error(scene,tmp_path,monkeypatch):
         widget.bind_product.setChecked(True);widget.save.click()
         assert '保存失败' in widget.status.text()
         assert load_config(host.service.root)['bind_product'] is False
-        assert not host.production.browser.running
-        assert window.grab().save(str(tmp_path/'binding-settings.png'))
+        assert widget.grab().save(str(tmp_path/'binding-settings.png'))
+        widget.close()
     finally:
         settle(host);window.close();host.close_service()
 
 
-def test_binding_toggle_autosaves_before_navigation_and_reloads_after_restart(scene):
-    from xhs_assistant.input_timing_ui import InputTimingWidget
+def test_binding_toggle_autosaves_and_new_widget_reloads(scene):
     from xhs_assistant.caopanshou_publication import task_fields
     from xhs_assistant.publication import Publication
     from xhs_assistant.publication_simulation import SIMULATED_ACCOUNT
     ready(scene)
     window=MainWindow(scene[0]);host=window.library
     try:
-        settle(host);window.show();host.navigate('通用设置');APP.processEvents()
-        widget=host.input_timing
+        settle(host)
+        widget=InputTimingWidget(host);widget.show();APP.processEvents()
         widget.bind_product.click()  # No separate save click.
-        host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
         assert not widget.bind_product.isChecked()
         assert load_config(host.service.root)['bind_product'] is False
         reloaded=InputTimingWidget(host)
@@ -135,30 +137,29 @@ def test_binding_toggle_autosaves_before_navigation_and_reloads_after_restart(sc
         assert load_config(host.service.root)['bind_product'] is True
         widget.window_action.setCurrentIndex(widget.window_action.findData('minimize'))
         assert load_config(host.service.root)['after_publish_window']=='minimize'
-        reloaded.close()
+        reloaded.close();widget.close()
     finally:
         settle(host);window.close();host.close_service()
 
 
-def test_autosave_failure_keeps_selection_on_navigation_until_retry(scene,monkeypatch):
+def test_autosave_failure_keeps_selection_until_retry(scene,monkeypatch):
     from xhs_assistant import publication_settings
     window=MainWindow(scene[0]);host=window.library
     try:
-        settle(host);window.show();host.navigate('通用设置');APP.processEvents()
-        widget=host.input_timing
+        settle(host)
+        widget=InputTimingWidget(host);widget.show();APP.processEvents()
         def denied(*a,**kw):raise OSError('read-only fixture')
         with monkeypatch.context() as patch:
             patch.setattr(publication_settings,'write_json',denied)
             widget.bind_product.click()
             assert '保存失败' in widget.status.text()
             assert load_config(host.service.root)['bind_product'] is True
-            host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
             assert not widget.bind_product.isChecked()
             assert '保存失败' in widget.status.text()
         widget.save.click()
         assert load_config(host.service.root)['bind_product'] is False
-        host.navigate('商品库');host.navigate('通用设置');APP.processEvents()
         assert not widget.bind_product.isChecked()
+        widget.close()
     finally:
         settle(host);window.close();host.close_service()
 
@@ -166,7 +167,6 @@ def test_autosave_failure_keeps_selection_on_navigation_until_retry(scene,monkey
 def test_settings_loading_never_autosaves_defaults_or_another_directory(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from xhs_assistant import publication_settings
-    from xhs_assistant.input_timing_ui import InputTimingWidget
     first=tmp_path/'first';second=tmp_path/'second'
     first.mkdir();second.mkdir()
     publication_settings.save_config(first,{'bind_product':False,'after_publish_window':'minimize'})

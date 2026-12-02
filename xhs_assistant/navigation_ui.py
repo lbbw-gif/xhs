@@ -9,7 +9,7 @@ GROUPS = {
     '批量采集': ('采集总览', '笔记经营', '内容广场', '搜索运营', '商品机会', '趋势热点', '内容题材'),
     '资料管理': ('对标笔记', '话题库', '商品库', '管理赛道', '账号管理'),
     '内容制作': ('任务编排',),
-    '发布工作台': ('发布计划', '发布笔记', '发布记录', '商品笔记', '商品精选笔记', '推广计划', '窗口连接', '执行日志'),
+    '笔记运营': ('商品笔记', '商品精选笔记', '推广计划', '发布记录'),
     '系统设置': ('通用设置', 'AI 与图片处理配置', '数据与备份', '操作日志'),
 }
 
@@ -65,7 +65,6 @@ class WorkspaceNavigation(QWidget):
         self.section = QLabel(); self.section.setObjectName('sectionCaption'); side.addWidget(self.section)
         self.items = QListWidget(); self.items.setObjectName('secondaryNav'); self.items.setSpacing(3)
         self.items.currentTextChanged.connect(self.navigate); side.addWidget(self.items, 1)
-        hint = QLabel('发布使用当前赛道所选窗口'); hint.setWordWrap(True); hint.setObjectName('sidebarHint'); side.addWidget(hint)
         body.addWidget(self.sidebar)
 
         content = QWidget(); cv = QVBoxLayout(content); cv.setContentsMargins(20, 16, 20, 12); cv.setSpacing(10)
@@ -87,7 +86,6 @@ class WorkspaceNavigation(QWidget):
         return [self.top_controls, self.items]
 
     def navigate(self, name):
-        name = {'账号连接': '窗口连接', '发布前填写': '发布笔记', '填写记录': '执行日志'}.get(name, name)
         if name not in self.pages:
             return False
         # Programmatic callers must respect the same operation lock as clicks.
@@ -95,9 +93,6 @@ class WorkspaceNavigation(QWidget):
             self.restore_selection()
             return False
         if name != self.current and self.current and not self.host.production.flush_copy():
-            self.restore_selection()
-            return False
-        if name != self.current and self.current == '发布计划' and not self.host.plan_workspace.can_leave():
             self.restore_selection()
             return False
         group = next(g for g, names in GROUPS.items() if name in names)
@@ -119,8 +114,6 @@ class WorkspaceNavigation(QWidget):
             self.host.refresh_mobile_accounts()
         if name == '话题库':
             self.host.topic_library.refresh()
-        if name == '窗口连接':
-            self.host.refresh_account_panel()
         self.search_box.setVisible(name in ('商品库', '对标笔记'))
         if name == '商品笔记':
             self.host.qianfan.refresh()
@@ -130,7 +123,7 @@ class WorkspaceNavigation(QWidget):
             self.host.qianfan_featured.refresh()
         if name == '发布记录':
             self.host.publication_history.refresh()
-        if name in ('执行日志', '操作日志'):
+        if name == '操作日志':
             log = self.host.operation_log
             log.source.setCurrentText('全部操作')
             log.changed()
@@ -150,7 +143,7 @@ class WorkspaceNavigation(QWidget):
         page = self.host.tabs.widget(index)
         if self.pages.get(self.current) is page:
             return
-        name = '操作日志' if page is self.host.operation_log else next((n for n, w in self.pages.items() if w is page), None)
+        name = next((n for n, w in self.pages.items() if w is page), None)
         if name and not self.navigate(name):
             with QSignalBlocker(self.host.tabs):
                 self.host.tabs.setCurrentWidget(self.pages[self.current])
@@ -168,7 +161,6 @@ QLabel#pageTitle { font-size: 20px; font-weight: 600; color: #1D3A34; }
 QLabel#muted { color: #5F716B; font-size: 13px; }
 QLabel#shopBadge { color: #4A5D57; font-size: 13px; padding: 3px 10px; background: #F3F7F5; border: 1px solid #E1EAE5; border-radius: 11px; }
 QLabel#sectionCaption { color: #6B7D77; font-size: 12px; font-weight: 600; padding: 2px 10px 4px 10px; }
-QLabel#sidebarHint { color: #7C8C87; font-size: 12px; padding: 6px 10px; background: #F7F9F8; border-radius: 7px; }
 QPushButton { background: #FFFFFF; color: #34483E; border: 1px solid #DCE5DF; border-radius: 7px; padding: 7px 12px; }
 QPushButton:hover { background: #EDF5F0; border-color: #9BBCAC; }
 QPushButton:pressed, QPushButton:checked { background: #E6F4F0; color: #1D5E52; border-color: #246E60; }

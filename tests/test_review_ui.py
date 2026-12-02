@@ -3,7 +3,7 @@ from threading import Event
 from uuid import uuid4
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QPushButton, QMessageBox
+from PySide6.QtWidgets import QPushButton
 from tests.test_production_ui import APP, seed, settle
 from xhs_assistant.app import MainWindow
 from xhs_assistant.storage import Runtime
@@ -38,7 +38,7 @@ def test_switch_keeps_page_enabled_and_discards_outgoing_detail(tmp_path, monkey
     finally:release.set();settle(host);window.close();host.close_service()
 
 
-def test_filters_and_persistent_queue_do_not_fabricate_publication(tmp_path,monkeypatch):
+def test_category_filters_follow_publication_receipts(tmp_path):
     window=MainWindow(Runtime(tmp_path/'data'));host=window.library;ui=host.production
     try:
         external_id = 'a' * 24
@@ -53,21 +53,17 @@ def test_filters_and_persistent_queue_do_not_fabricate_publication(tmp_path,monk
         assert all(r['publication_status']=='未发布' for r in ui.service.list_drafts(track))
         host.service.db.submit(lambda c:c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',(uuid4().hex,keys[0],'succeeded','synthetic receipt',now()))).result()
         ui.reload();settle(host);assert ui.tasks.count()==2
-        ui.check_tasks(True);ui.add_to_queue()
-        assert len(host.service.query('SELECT * FROM publication_queue'))==2
+        ui.check_tasks(True)
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('已发布'));settle(host)
         assert ui.tasks.count()==1 and not ui.checked_tasks()
-        ui.check_tasks(True)
-        monkeypatch.setattr(QMessageBox,'question',lambda *args:QMessageBox.No);ui.add_to_queue()
-        assert len(host.service.query('SELECT * FROM publication_queue'))==2
-        monkeypatch.setattr(QMessageBox,'question',lambda *args:QMessageBox.Yes);ui.add_to_queue()
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(host)
-        ui.queue_only.setChecked(True);settle(host);assert ui.tasks.count()==3
-        ui.check_tasks(True);ui.remove_from_queue();settle(host);assert ui.tasks.count()==0
+        assert ui.tasks.count()==3
+        assert not hasattr(ui, 'queue_only')
+        assert not host.service.query('SELECT * FROM publication_queue')
         assert len(ui.service.list_drafts(track))==3
         assert all(host.tabs.tabText(i)!='待发布成稿库' for i in range(host.tabs.count()))
         host.tabs.setCurrentWidget(ui);window.show();APP.processEvents()
-        assert not any(b.isVisible() and b.text() in ('图片版本','将此结果设为当前图片','完成制作并入库') for b in ui.findChildren(QPushButton))
+        assert not any(b.isVisible() and b.text() in ('图片版本','将此结果设为当前图片','完成制作并入库','加入本次清单','移出清单') for b in ui.findChildren(QPushButton))
     finally:window.close();host.close_service()
 
 

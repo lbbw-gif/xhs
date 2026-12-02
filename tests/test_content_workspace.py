@@ -287,7 +287,7 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert ui.tasks.count()==1 and flow.index==0
         open_confirmed_note()
         assert flow.state['mobile_confirmed'] and 'queued' not in flow.state
-        assert flow.mobile_dispatch.isVisible() and flow.web_queue.isVisible()
+        assert flow.mobile_dispatch.isVisible() and not hasattr(flow, 'web_queue')
         from image_menu_helpers import menu_action
         old_order = [s['id'] for s in ui.active_slots()]
         menu_action(preview.image_menu, 'cover', 1).trigger()
@@ -324,9 +324,8 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
             flow.switch(stage)
             assert flow.mobile_dispatch.isVisible() and flow.mobile_dispatch.isEnabled()
             assert flow.primary.isHidden()
-        assert flow.footer.layout().indexOf(flow.mobile_dispatch) > flow.footer.layout().indexOf(flow.web_queue)
         flow.switch(0)
-        assert flow.index == 0 and '可以分发到手机' in flow.message.text()
+        assert flow.index == 0 and flow.message.text() == '成稿已确认，请点击「分发到手机」扫码领取或写入同步目录。'
         flow.mobile_dispatch.click();settle(h)
         sent, = account_folder.iterdir()
         assert (sent/'发布文案.txt').is_file()
@@ -336,12 +335,11 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         dialog.close()
         assert not h.service.query('SELECT * FROM publication_queue')
         flow.switch(3)
-        flow.web_queue.click();settle(h)
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
         ui.tasks.setCurrentRow(next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id']==keys[0]));settle(h)
         assert all(flow.state[k] for k in ('copy','images','clean','review'))
         assert 'queued' not in flow.state
-        assert h.service.query('SELECT draft_id FROM publication_queue') == [{'draft_id': keys[0]}]
+        assert not h.service.query('SELECT * FROM publication_queue')
         assert not h.service.query('SELECT * FROM publication_records')
         w.grab().save(str(tmp_path/'review.png'))
         flow.switch(0);APP.processEvents();w.grab().save(str(tmp_path/'copy.png'))
