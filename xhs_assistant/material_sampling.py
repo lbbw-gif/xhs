@@ -123,8 +123,6 @@ class MaterialSampling:
             copy = Copywriting.require(c, track, key)
             if draft[0]['revision'] != candidate['image_revision'] or copy['revision'] != candidate['copy_revision']:
                 raise ValueError('候选已过期，文案或图片已变化，请重新取材。')
-            if c.execute("SELECT 1 FROM browser_fill_attempts WHERE draft_id=? AND state='running'", (key,)).fetchone():
-                raise ValueError('当前笔记正在填写，暂不能采用。')
             if 'images' in values and c.execute("SELECT 1 FROM image_jobs WHERE draft_id=? AND state IN ('queued','running')", (key,)).fetchone():
                 raise ValueError('当前笔记正在处理图片，暂不能换图。')
             validate_tokens(c,track,candidate.get('sampling_tokens',{}))

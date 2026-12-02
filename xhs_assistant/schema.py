@@ -141,8 +141,44 @@ def migrate(conn, path, version):
             conn.execute('ALTER TABLE topic_preferences ADD COLUMN maximum INTEGER')
             conn.execute('UPDATE topic_preferences SET maximum=quantity')
         if version < 17:
-            from .publication_plans import install
-            install(conn)
+            statements = [
+                """CREATE TABLE publication_plans (
+                    id TEXT PRIMARY KEY, track_id TEXT NOT NULL REFERENCES tracks(id),
+                    state TEXT NOT NULL CHECK(state IN ('ready','running','paused','completed','cancelled')),
+                    revision INTEGER NOT NULL CHECK(revision>0), started INTEGER NOT NULL CHECK(started IN (0,1)),
+                    simulation INTEGER NOT NULL CHECK(simulation IN (0,1)),
+                    gap_min INTEGER NOT NULL CHECK(gap_min>=0), gap_max INTEGER NOT NULL CHECK(gap_max>=gap_min AND gap_max<=1440),
+                    cursor INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL, updated TEXT NOT NULL)""",
+                "CREATE UNIQUE INDEX publication_plan_current ON publication_plans(track_id) WHERE state NOT IN ('completed','cancelled')",
+                """CREATE TABLE publication_plan_windows (
+                    plan_id TEXT NOT NULL REFERENCES publication_plans(id), sequence INTEGER NOT NULL CHECK(sequence>0),
+                    position INTEGER NOT NULL CHECK(position>=0), quantity INTEGER NOT NULL CHECK(quantity>=0),
+                    profile_id TEXT NOT NULL DEFAULT '', held_reason TEXT NOT NULL DEFAULT '',
+                    next_due TEXT NOT NULL DEFAULT '', drawn_gap INTEGER,
+                    PRIMARY KEY(plan_id,sequence), UNIQUE(plan_id,position))""",
+                """CREATE TABLE publication_plan_items (
+                    id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES publication_plans(id),
+                    draft_id TEXT NOT NULL REFERENCES drafts(id), sequence INTEGER NOT NULL,
+                    position INTEGER NOT NULL CHECK(position>=0), snapshot TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed','uncertain','stale','cancelled')),
+                    attempt_id TEXT UNIQUE REFERENCES browser_fill_attempts(id), message TEXT NOT NULL DEFAULT '',
+                    UNIQUE(plan_id,draft_id), UNIQUE(id,draft_id),
+                    FOREIGN KEY(plan_id,sequence) REFERENCES publication_plan_windows(plan_id,sequence))""",
+                """CREATE TABLE publication_reservations (
+                    draft_id TEXT PRIMARY KEY REFERENCES drafts(id), item_id TEXT NOT NULL UNIQUE,
+                    FOREIGN KEY(item_id,draft_id) REFERENCES publication_plan_items(id,draft_id))""",
+                """CREATE TABLE publication_draft_targets (
+                    draft_id TEXT PRIMARY KEY REFERENCES drafts(id), sequence INTEGER NOT NULL CHECK(sequence>0),
+                    profile_id TEXT NOT NULL, simulation INTEGER NOT NULL CHECK(simulation IN (0,1)), created TEXT NOT NULL)""",
+                """CREATE TABLE publication_item_images (
+                    item_id TEXT NOT NULL REFERENCES publication_plan_items(id),
+                    version_id TEXT NOT NULL REFERENCES image_versions(id), asset_id TEXT NOT NULL REFERENCES assets(id),
+                    PRIMARY KEY(item_id,version_id))""",
+                """CREATE TABLE publication_execution_owner (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), plan_id TEXT NOT NULL UNIQUE REFERENCES publication_plans(id))""",
+            ]
+            for sql in statements:
+                conn.execute(sql.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS ').replace('CREATE UNIQUE INDEX ', 'CREATE UNIQUE INDEX IF NOT EXISTS '))
         if version < 18:
             import json
             for product_id, raw in conn.execute('SELECT product_id,value FROM skill_preferences').fetchall():

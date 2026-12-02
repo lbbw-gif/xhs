@@ -262,7 +262,7 @@ def test_same_batch_interval_is_per_window_and_starts_at_execution_end(scene):
     assert scheduler.next_item()['item']['sequence'] == 1
 
 
-def test_same_batch_wait_survives_pause_and_runtime_restart(scene):
+def test_same_batch_wait_survives_restart_but_released_items_cannot_be_claimed(scene):
     from xhs_assistant.storage import Runtime
     from xhs_assistant.library import Library
     keys = ready(scene, 2)
@@ -282,10 +282,12 @@ def test_same_batch_wait_survives_pause_and_runtime_restart(scene):
     try:
         restored = Library(reopened)
         plan = PublicationPlans(restored).get(track, pid)
+        assert not restored.query('SELECT * FROM publication_reservations')
         resumed = PublicationScheduler(restored, track, pid, {1: account}, clock=lambda: instant + timedelta(minutes=5))
         resumed.start(plan['revision'])
         assert resumed.next_item() == {'kind': 'wait', 'seconds': 1200}
         resumed.clock = lambda: instant + timedelta(minutes=25)
-        assert resumed.next_item()['kind'] == 'attempt'
+        assert resumed.next_item()['kind'] == 'skip'
+        assert len(restored.query('SELECT id FROM browser_fill_attempts')) == 1
     finally:
         reopened.close()

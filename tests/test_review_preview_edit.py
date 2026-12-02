@@ -119,7 +119,7 @@ def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkey
         assert flow.index==3 and flow.primary.isEnabled()
         image_versions = [s['adopted_version_id'] for s in ui.active_slots()]
         flow.primary.click(); settle(h)
-        assert flow.index == 3 and flow.state['copy'] and flow.state['mobile_confirmed'] and not flow.state['queued']
+        assert flow.index == 3 and flow.state['copy'] and flow.state['mobile_confirmed'] and 'queued' not in flow.state
         assert ui.task_filter.currentData() == '待发布'
         assert image_versions == [s['adopted_version_id'] for s in ui.active_slots()]
         confirmation = h.service.query('SELECT copy_revision FROM content_confirmations WHERE draft_id=?', (key,))[0]

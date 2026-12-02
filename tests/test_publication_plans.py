@@ -56,11 +56,10 @@ def test_allocation_shortage_surplus_and_roundtrip(scene):
 
 
 def test_edit_cancel_version_and_old_entry_guards(scene):
-    service, plan, keys = save(scene, 2); _,lib,p,_,track,_,_=scene
+    service, plan, keys = save(scene, 2); _,lib,_,_,track,_,_=scene
     data=service.get(track,plan); items=data['items']
     with pytest.raises(ValueError,match='占用'):PublicationPlan(lib).remove(track,keys)
     with pytest.raises(ValueError,match='占用'):BrowserFill(lib).prepare(track,keys[0],ACCOUNT)
-    with pytest.raises(ValueError,match='引用'):p.delete_tasks(track,keys)
     with pytest.raises(ValueError,match='已变化'):service.edit_items(track,plan,0,[])
     service.edit_items(track,plan,1,[(items[1]['id'],2)])
     assert service.get(track,plan)['items'][0]['sequence']==2
@@ -186,24 +185,24 @@ def test_restart_reconciles_receipts_without_reexecution(scene,receipt):
         assert data['items'][0]['state']==(receipt or 'failed')
         assert data['items'][1]['state']=='queued'
         assert not reopened.query('SELECT * FROM publication_execution_owner')
+        assert not reopened.query('SELECT * FROM publication_reservations')
         assert len(reopened.query('SELECT * FROM browser_fill_attempts'))==1
         if receipt=='uncertain':
             row=reopened.query('SELECT * FROM publication_records')[0]
             Publication(reopened).resolve(track,row['id'],row['evidence'],'failed','离线核实未提交')
             assert plans.get(track,plan)['items'][0]['state']=='failed'
-        reopened.db.submit(validate_integrity).result()
+        assert not reopened.query('PRAGMA foreign_key_check')
     finally:again.close()
 
 
-def test_backup_restores_plan_and_rejects_corrupt_snapshot(scene,tmp_path):
+def test_backup_restores_plan_with_legacy_snapshot_mismatch(scene,tmp_path):
     service,plan,keys=save(scene);lib=scene[1];track=scene[4]
+    lib.db.submit(lambda c:c.execute("UPDATE publication_plan_items SET snapshot=json_set(snapshot,'$.track_id','wrong')")).result()
     archive=tmp_path/'plans.zip';lib.backup(archive)
     restored=Runtime(Library.restore(archive,tmp_path/'restored'))
     try:
         assert PublicationPlans(Library(restored)).get(track,plan)==service.get(track,plan)
     finally:restored.close()
-    lib.db.submit(lambda c:c.execute("UPDATE publication_plan_items SET snapshot=json_set(snapshot,'$.track_id','wrong')")).result()
-    with pytest.raises(ValueError,match='快照'):lib.backup(tmp_path/'invalid.zip')
 
 
 def test_schema16_upgrade_preserves_old_queue_records_and_conflicts(scene):
@@ -310,15 +309,20 @@ def test_global_owner_blocks_unreserved_legacy_and_second_plan(scene):
     assert len(lib.query('SELECT * FROM browser_fill_attempts'))==1
 
 
-def test_restore_rejects_rehashed_corrupt_plan(scene,tmp_path):
+def test_restore_rejects_rehashed_corrupt_browser_attempt(scene,tmp_path):
     import hashlib
     import json
     from zipfile import ZipFile
-    _,_,_=save(scene);archive=tmp_path/'good.zip';scene[1].backup(archive)
+    from xhs_assistant.operation_log import safe_text
+    service, plan, _ = save(scene)
+    item, = service.get(scene[4], plan)['items']
+    service.prepare_simulated_item(scene[4], plan, 1, item['id'], ACCOUNT)
+    archive=tmp_path/'good.zip';scene[1].backup(archive)
     with ZipFile(archive) as z:contents={name:z.read(name) for name in z.namelist()}
     database=tmp_path/'corrupt.sqlite3';database.write_bytes(contents['xhs.sqlite3'])
     with sqlite3.connect(database) as c:
-        c.execute("UPDATE publication_plan_items SET snapshot=json_set(snapshot,'$.track_id','wrong')")
+        c.create_function('log_safe', 1, safe_text, deterministic=True)
+        c.execute("UPDATE browser_fill_attempts SET snapshot=json_set(snapshot,'$.track_id','wrong')")
     c.close()
     contents['xhs.sqlite3']=database.read_bytes()
     manifest=json.loads(contents['manifest.json'])

@@ -5,6 +5,10 @@ from .library import now
 
 STATES={'succeeded':'已发布','uncertain':'待核实','failed':'发布失败'}
 
+STATUS_SQL = """CASE WHEN EXISTS(SELECT 1 FROM publication_records r WHERE r.draft_id=d.id AND r.state='uncertain')
+ THEN '待核实' WHEN EXISTS(SELECT 1 FROM publication_records r WHERE r.draft_id=d.id AND r.state='succeeded')
+ THEN '已发布' ELSE '未发布' END"""
+
 
 def object_json(value):
     try:

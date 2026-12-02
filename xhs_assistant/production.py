@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from .library import encode, now, rows
 from .review import STATE_SQL
-from .publication_plan import STATUS_SQL
+from .publication_history import STATUS_SQL
 from .field_sampling import tokens
 
 REORDER_REASON = '调整图片顺序 / 首图'
@@ -43,7 +43,6 @@ class Production:
 
     def delete_task_records(self, c, track, keys, *, source_cascade=False):
         """Delete task records in the caller's transaction."""
-        from .publication_plans import remove_task_history
         items = set()
         final_assets, source_assets, live_files = set(), set(), []
         for key in keys:
@@ -53,10 +52,9 @@ class Production:
                 raise ValueError('Codex 正在处理，请先停止后再删除任务。')
             if not source_cascade and c.execute("SELECT 1 FROM publication_records WHERE draft_id=? AND state='uncertain'", (key,)).fetchone():
                 raise ValueError('包含发布结果待核实的任务，不能删除；整批任务均已保留。')
-            for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'"),
-                                  ('browser_fill_attempts', "'running'")):
+            for table, states in (('copy_jobs', "'running'"), ('image_jobs', "'queued','running'")):
                 if c.execute(f'SELECT 1 FROM {table} WHERE draft_id=? AND state IN ({states})', (key,)).fetchone():
-                    raise ValueError('任务正在处理或填写，请停止并等待结束后再删除；整批任务均已保留。')
+                    raise ValueError('任务正在处理，请停止并等待结束后再删除；整批任务均已保留。')
             items.add(draft[0])
         for key in keys:
             if not source_cascade:
@@ -78,7 +76,33 @@ class Production:
                     files = live.current_files(versions, verify=True, check_location=False)
                     live_files.extend(path for path in files
                                       if path.parent == live.output and path.resolve() == path)
-            remove_task_history(c, key, detach_idle=source_cascade)
+            # These legacy tables still reference drafts, attempts and image versions.
+            c.execute('DELETE FROM publication_reservations WHERE draft_id=?', (key,))
+            for item, plan, sequence in c.execute('''SELECT id,plan_id,sequence
+                    FROM publication_plan_items WHERE draft_id=?''', (key,)).fetchall():
+                c.execute('DELETE FROM publication_item_images WHERE item_id=?', (item,))
+                c.execute('DELETE FROM publication_plan_items WHERE id=?', (item,))
+                if not c.execute('SELECT 1 FROM publication_plan_items WHERE plan_id=?', (plan,)).fetchone():
+                    c.execute('DELETE FROM publication_execution_owner WHERE plan_id=?', (plan,))
+                    c.execute('DELETE FROM publication_plan_windows WHERE plan_id=?', (plan,))
+                    c.execute('DELETE FROM publication_plans WHERE id=?', (plan,))
+                    continue
+                siblings = c.execute('''SELECT id FROM publication_plan_items WHERE plan_id=? AND sequence=?
+                                        ORDER BY position,id''', (plan,sequence)).fetchall()
+                c.executemany('UPDATE publication_plan_items SET position=? WHERE id=?',
+                              [(position, sibling[0]) for position, sibling in enumerate(siblings)])
+                c.execute('UPDATE publication_plan_windows SET quantity=? WHERE plan_id=? AND sequence=?',
+                          (len(siblings),plan,sequence))
+                state, = c.execute('''UPDATE publication_plans SET revision=revision+1,updated=?,
+                    state=CASE WHEN state='paused' AND started=1 AND NOT EXISTS (
+                        SELECT 1 FROM publication_plan_items WHERE plan_id=publication_plans.id
+                        AND state IN ('queued','running','uncertain')) THEN 'completed' ELSE state END
+                    WHERE id=? RETURNING state''', (now(),plan)).fetchone()
+                if state == 'completed':
+                    c.execute('DELETE FROM publication_execution_owner WHERE plan_id=?', (plan,))
+                    c.execute('''DELETE FROM publication_reservations WHERE item_id IN
+                        (SELECT id FROM publication_plan_items WHERE plan_id=?)''', (plan,))
+            c.execute('DELETE FROM publication_draft_targets WHERE draft_id=?', (key,))
             c.execute('DELETE FROM app_meta WHERE key IN (?,?,?)',
                       ('image_creative:'+key, 'photo_location:'+key, 'image_guidance:'+key))
             c.execute('''DELETE FROM app_meta WHERE key IN (
@@ -262,7 +286,6 @@ class Production:
         records = self.library.query(f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
             {PROGRESS_COLUMNS},
             {STATE_SQL} AS review_state, {STATUS_SQL} AS publication_status,
-            EXISTS(SELECT 1 FROM publication_queue q WHERE q.draft_id=d.id) AS in_queue,
             (SELECT title FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_title,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1) AS image_count,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count

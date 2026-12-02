@@ -286,7 +286,7 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert ui.task_filter.currentData()=='制作中' and ui.copy.key==keys[1]
         assert ui.tasks.count()==1 and flow.index==0
         open_confirmed_note()
-        assert flow.state['mobile_confirmed'] and not flow.state['queued']
+        assert flow.state['mobile_confirmed'] and 'queued' not in flow.state
         assert flow.mobile_dispatch.isVisible() and flow.web_queue.isVisible()
         from image_menu_helpers import menu_action
         old_order = [s['id'] for s in ui.active_slots()]
@@ -334,12 +334,14 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         assert '上次分发：20' in dialog.accounts.item(0).text()
         assert '上次分发：暂无记录' in dialog.accounts.item(1).text()
         dialog.close()
-        assert not flow.state['queued']
+        assert not h.service.query('SELECT * FROM publication_queue')
         flow.switch(3)
         flow.web_queue.click();settle(h)
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
         ui.tasks.setCurrentRow(next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id']==keys[0]));settle(h)
-        assert all(flow.state[k] for k in ('copy','images','clean','review','queued'))
+        assert all(flow.state[k] for k in ('copy','images','clean','review'))
+        assert 'queued' not in flow.state
+        assert h.service.query('SELECT draft_id FROM publication_queue') == [{'draft_id': keys[0]}]
         assert not h.service.query('SELECT * FROM publication_records')
         w.grab().save(str(tmp_path/'review.png'))
         flow.switch(0);APP.processEvents();w.grab().save(str(tmp_path/'copy.png'))

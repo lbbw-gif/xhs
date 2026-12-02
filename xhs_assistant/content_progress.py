@@ -20,7 +20,6 @@ class ContentProgress:
                 EXISTS(SELECT 1 FROM image_jobs j WHERE j.slot_id=s.id AND j.output_version=s.adopted_version_id AND j.state='succeeded') AS processed
                 FROM image_slots s WHERE draft_id=? AND active=1 ORDER BY s.position,s.rowid""", (key,))
             reviewed = bool(c.execute('SELECT 1 FROM reviews WHERE draft_id=? AND valid=1', (key,)).fetchone())
-            queued = bool(c.execute('SELECT 1 FROM publication_queue WHERE draft_id=?', (key,)).fetchone())
             jobs = rows(c, "SELECT state FROM image_jobs WHERE draft_id=? ORDER BY rowid DESC", (key,))
             copy_ok = bool(copy['title'].strip() and copy['body'].strip() and count_title(copy['title']) <= 20)
             made = sum(bool(s['adopted_version_id']) for s in slots)
@@ -33,7 +32,7 @@ class ContentProgress:
                 copy_edited=edited,
                 images=audits['images'],
                 clean=bool(total and clean == total), review=reviewed and copy_ok and audits['copy'] and audits['images'],
-                copy_valid=copy_ok, total=total, made=made, processed=clean, queued=queued,
+                copy_valid=copy_ok, total=total, made=made, processed=clean,
                 unprocessed=[i for i,s in enumerate(slots,1) if not s['processed']],
                 running=any(j['state'] in ('running','queued') for j in jobs),
                 copy_revision=copy['revision'], image_revision=draft[0]['revision'])

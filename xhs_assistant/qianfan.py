@@ -194,9 +194,6 @@ def note_identity(value):
 def associate(c, note, draft, snapshot):
     if note['draft_id'] or c.execute('SELECT 1 FROM qianfan_notes WHERE draft_id=?', (draft,)).fetchone():
         raise ValueError('笔记或成稿已有回执。')
-    if c.execute('SELECT 1 FROM publication_reservations WHERE draft_id=?', (draft,)).fetchone() or c.execute(
-            "SELECT 1 FROM browser_fill_attempts WHERE draft_id=? AND state='running'", (draft,)).fetchone():
-        raise ValueError('成稿正在发布或被发布计划占用。')
     for record in rows(c, "SELECT * FROM publication_records WHERE state IN ('succeeded','uncertain')"):
         identity = json.loads(record['evidence']).get('note_id')
         if record['draft_id'] == draft or identity == note['id']:
@@ -207,7 +204,6 @@ def associate(c, note, draft, snapshot):
     c.execute('UPDATE qianfan_notes SET draft_id=? WHERE id=?', (draft, note['id']))
     c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
               (uuid4().hex, draft, 'succeeded', encode(evidence), now()))
-    c.execute('DELETE FROM publication_queue WHERE draft_id=?', (draft,))
 
 
 def reconcile(c):

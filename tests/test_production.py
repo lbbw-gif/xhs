@@ -63,21 +63,61 @@ def test_delete_tasks_refuses_uncertain_publication_and_rolls_back_batch(setup):
     assert len(s.list_drafts(track))==2
 
 
-@pytest.mark.parametrize('kind',['copy','browser','image'])
+@pytest.mark.parametrize('kind',['copy','image'])
 def test_delete_tasks_refuses_active_jobs(setup,kind):
     lib,s,track,_,product,_=setup;keys=create(s,track,product,2)
     key=keys[1]
     def seed(c):
         if kind=='copy':
             c.execute("INSERT INTO copy_jobs VALUES ('job',?,'{}','{}','running','','now','now')",(key,))
-        elif kind=='browser':
-            c.execute("INSERT INTO browser_fill_attempts VALUES ('job',?,'{}','running','','','{}','now','now')",(key,))
         else:
             slot=c.execute('SELECT id,source_asset_id FROM image_slots WHERE draft_id=? LIMIT 1',(key,)).fetchone()
             c.execute("INSERT INTO image_jobs VALUES ('job',?,?,?,NULL,NULL,'queued','','{}','now','now')",(key,*slot))
     lib.db.submit(seed).result()
-    with pytest.raises(ValueError,match='正在处理或填写'):s.delete_tasks(track,keys)
+    with pytest.raises(ValueError,match='正在处理'):s.delete_tasks(track,keys)
     assert len(s.list_drafts(track))==2
+
+
+def test_backup_and_reopen_release_legacy_ownership_preserving_receipts(setup, tmp_path):
+    from xhs_assistant.publication_history import PublicationHistory
+
+    lib, production, track, _, product, _ = setup
+    pending, published = create(production, track, product, 2)
+    snapshot = dict(draft_id=pending, track_id=track, product={'id': product}, images=[])
+
+    def seed(c):
+        c.execute("INSERT INTO browser_fill_attempts VALUES ('attempt',?,?,'running','','','{}','now','now')",
+                  (pending, json.dumps(snapshot)))
+        c.executemany("INSERT INTO publication_records VALUES (?,?,?,'{}','now')",
+                      [('attempt', pending, 'uncertain'), ('published', published, 'succeeded')])
+        c.execute("INSERT INTO publication_plans VALUES ('legacy',?,'running',1,1,0,0,0,0,'now','now')", (track,))
+        c.execute("INSERT INTO publication_plan_windows(plan_id,sequence,position,quantity) VALUES ('legacy',1,0,1)")
+        c.execute("""INSERT INTO publication_plan_items VALUES
+            ('legacy-item','legacy',?,1,0,'legacy snapshot','running','attempt','')""", (pending,))
+        c.execute("INSERT INTO publication_execution_owner VALUES (1,'legacy')")
+        c.execute("INSERT INTO publication_reservations VALUES (?,'legacy-item')", (pending,))
+
+    lib.db.submit(seed).result()
+    evidence = lib.query('SELECT * FROM publication_records ORDER BY id')
+    archive = tmp_path / 'legacy.zip'
+    lib.backup(archive)
+    root = Library.restore(archive, tmp_path / 'restored')
+    for _ in range(2):
+        runtime = Runtime(root)
+        try:
+            restored = Library(runtime)
+            assert restored.query('SELECT * FROM publication_records ORDER BY id') == evidence
+            assert restored.query('SELECT * FROM publication_reservations') == []
+            assert restored.query('SELECT * FROM publication_execution_owner') == []
+            assert restored.query('SELECT state FROM browser_fill_attempts') == [{'state': 'interrupted'}]
+            assert restored.query('SELECT state,revision FROM publication_plans') == [{'state': 'paused', 'revision': 2}]
+            assert restored.query('SELECT state FROM publication_plan_items') == [{'state': 'uncertain'}]
+            assert restored.query('PRAGMA foreign_key_check') == []
+            assert {r['id']: r['publication_status'] for r in Production(restored).list_drafts(track)} == {
+                pending: '待核实', published: '已发布'}
+            assert {r['record_id'] for r in PublicationHistory(restored).list(track, state='')} == {'attempt', 'published'}
+        finally:
+            runtime.close()
 
 
 def test_qianfan_daily_dispatch_migration_keeps_legacy_evidence(setup, tmp_path):
@@ -147,6 +187,15 @@ def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch, mode):
     snapshot = {'copy': {'title': title}, 'product': {'external_id': external}, 'images': []}
     def seed(c):
         c.execute('UPDATE products SET external_id=? WHERE id=?', (external, product))
+        c.execute("INSERT INTO browser_fill_attempts VALUES ('attempt',?,'{}','running','','','{}','now','now')", (draft,))
+        c.execute("INSERT INTO publication_plans VALUES ('legacy',?,'running',1,1,0,0,0,0,'now','now')", (track,))
+        c.execute("INSERT INTO publication_plan_windows(plan_id,sequence,position,quantity) VALUES ('legacy',1,0,1)")
+        c.execute("""INSERT INTO publication_plan_items VALUES
+            ('legacy-item','legacy',?,1,0,'{}','running','attempt','')""", (draft,))
+        c.execute("INSERT INTO publication_execution_owner VALUES (1,'legacy')")
+        c.execute("INSERT INTO publication_reservations VALUES (?,'legacy-item')", (draft,))
+        c.execute("INSERT INTO publication_queue VALUES (?,'now')", (draft,))
+        c.execute("INSERT INTO publication_draft_targets VALUES (?,1,'legacy-profile',0,'now')", (draft,))
         c.execute('INSERT INTO qianfan_dispatch VALUES (?,?,?,?,?,?,?)',
                   (draft, 'v1', '123', external, title, published, json.dumps(snapshot)))
         if mode != 'id':
@@ -167,10 +216,16 @@ def test_qianfan_reconciliation_is_idempotent(setup, monkeypatch, mode):
         assert not lib.query('SELECT * FROM publication_records')
         return
     assert len(lib.query('SELECT * FROM publication_records')) == 1
+    assert lib.query('SELECT draft_id FROM publication_queue') == [{'draft_id': draft}]
     assert s.statistics(track, product, 5)['suggested'] == 4
     s.delete_tasks(track, [draft])
     assert lib.query('SELECT draft_id FROM qianfan_notes WHERE id=?', (entry['id'],)) == [{'draft_id': None}]
     assert s.statistics(track, product, 5)['published'] == 1
+    for table in ('publication_plans', 'publication_plan_items', 'publication_plan_windows',
+                  'publication_draft_targets', 'publication_execution_owner', 'publication_reservations',
+                  'browser_fill_attempts', 'publication_queue'):
+        assert lib.query(f'SELECT * FROM {table}') == []
+    assert lib.query('PRAGMA foreign_key_check') == []
 
 
 @pytest.mark.parametrize('sent_at,dispatch_title,second_draft,linked', [

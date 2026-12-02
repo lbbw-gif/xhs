@@ -244,13 +244,19 @@ def test_track_browser_binding_exclusive_persistent_and_deleted_with_track(lib):
     with pytest.raises(ValueError,match='其他赛道'):lib.bind_track_browser(second,7)
     lib.bind_track_browser(second,8)
     assert lib.track_browser_sequence(first)==7 and lib.track_browser_sequence(second)==8
-    assert {r['browser_sequence'] for r in lib.track_overview()}=={'7','8'}
+    assert all(r['browser_sequence'] is None for r in lib.track_overview())
     for value in (0,-1,True,'7',2147483648):
         with pytest.raises(ValueError):lib.bind_track_browser(first,value)
     lib.bind_track_browser(first,None)
     assert lib.track_browser_sequence(first) is None
+    def seed_empty_plan(c):
+        c.execute("INSERT INTO publication_plans VALUES ('legacy',?,'paused',1,1,0,0,0,0,'now','now')", (second,))
+        c.execute("INSERT INTO publication_plan_windows(plan_id,sequence,position,quantity) VALUES ('legacy',8,0,0)")
+        c.execute("INSERT INTO publication_execution_owner VALUES (1,'legacy')")
+    lib.db.submit(seed_empty_plan).result()
     lib.delete_track(second)
-    assert lib.query('SELECT * FROM track_browser_bindings')==[]
+    for table in ('track_browser_bindings', 'publication_plans', 'publication_plan_windows', 'publication_execution_owner'):
+        assert lib.query(f'SELECT * FROM {table}') == []
     assert lib.query('PRAGMA foreign_key_check')==[]
 
 

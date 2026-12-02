@@ -9,7 +9,7 @@ from xhs_assistant.storage import Runtime
 from xhs_assistant.library import Library
 
 
-def test_exclusive_categories_queue_intersection_and_restart(tmp_path):
+def test_exclusive_categories_ignore_legacy_queue_and_survive_restart(tmp_path):
     w,h,ui,track,_,_,keys=build_embedded(tmp_path)
     try:
         assert [ui.task_filter.itemText(i) for i in range(ui.task_filter.count())] == [
@@ -23,8 +23,7 @@ def test_exclusive_categories_queue_intersection_and_restart(tmp_path):
         assert next(r for r in ui.records if r['id']==key)['pending_step']=='待制作图片'
         ui.tasks.currentItem().setCheckState(Qt.Checked); ui.add_to_queue()
         assert ui.task_filter.currentData()=='制作中'
-        ui.queue_only.setChecked(True);settle(h)
-        assert ui.tasks.count()==1 and ui.copy.key==key
+        assert h.service.query('SELECT draft_id FROM publication_queue') == [{'draft_id': key}]
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('待发布'));settle(h)
         assert ui.tasks.count()==0 and ui.empty_tasks.isVisible()
         # A later uncertain attempt takes precedence over an older success.
@@ -33,12 +32,11 @@ def test_exclusive_categories_queue_intersection_and_restart(tmp_path):
                 (uuid4().hex,key,s,'synthetic test',now()))).result()
         ui.reload();settle(h)
         record=next(r for r in ui.records if r['id']==key)
-        assert record['task_category']=='待核实' and record['in_queue']
+        assert record['task_category']=='待核实' and 'in_queue' not in record
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('待核实'));settle(h)
         assert ui.tasks.count()==1
         ui.task_filter.setCurrentIndex(ui.task_filter.findData('all'));settle(h)
-        assert ui.tasks.count()==1
-        ui.queue_only.setChecked(False);settle(h);assert ui.tasks.count()==2
+        assert ui.tasks.count()==2
         archive=tmp_path/'backup.zip';h.service.backup(archive);Library.restore(archive,tmp_path/'restored')
         restored=Runtime(tmp_path/'restored')
         try:

@@ -121,6 +121,22 @@ class Database:
             self._executor.shutdown(wait=True)
 
 
+def release_legacy_web_publication(conn: sqlite3.Connection) -> None:
+    """Release stale scheduler ownership without replaying any publication work."""
+    from .library import now
+
+    stamp = now()
+    conn.execute("""UPDATE browser_fill_attempts SET state='interrupted',updated=?,
+        message='上次填写中断，请先检查浏览器已有内容；未自动重试。' WHERE state='running'""", (stamp,))
+    conn.execute("""UPDATE publication_plan_items AS i SET state=COALESCE(
+        (SELECT r.state FROM publication_records r WHERE r.id=i.attempt_id AND r.draft_id=i.draft_id),
+        'failed') WHERE i.state='running'""")
+    conn.execute("""UPDATE publication_plans SET state='paused',revision=revision+1,updated=?
+        WHERE state='running'""", (stamp,))
+    conn.execute('DELETE FROM publication_execution_owner')
+    conn.execute('DELETE FROM publication_reservations')
+
+
 class Runtime:
     def __init__(self, root: Path, *, settings_path: Path | None = None):
         from PySide6.QtCore import QLockFile
@@ -166,9 +182,7 @@ class Runtime:
             self.db.submit(lambda c: c.execute("UPDATE provenance_checks SET state='interrupted',message='上次检测中断；未自动重发，请手动补检测。' WHERE state IN ('queued','running')")).result()
             self.db.submit(lambda c: c.execute("UPDATE image_jobs SET state='interrupted',message='上次运行中断，请手动重试。' WHERE state IN ('queued','running')")).result()
             self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET state='interrupted',error='上次运行中断；未自动重试，请核对后手动重新发起。' WHERE state='running'")).result()
-            self.db.submit(lambda c: c.execute("UPDATE browser_fill_attempts SET state='interrupted',message='上次填写中断，请先检查浏览器已有内容；未自动重试。' WHERE state='running'")).result()
-            from .publication_plans import recover
-            self.db.submit(recover).result()
+            self.db.submit(release_legacy_web_publication).result()
             self.db.set("launch_count", str(int(self.db.get("launch_count", "0")) + 1))
             from .operation_log import OperationLog
             OperationLog(self.db).record('系统','已启动','操作日志与当前资料目录一同保存。').result()

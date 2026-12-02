@@ -52,9 +52,7 @@ class Library:
                 'tracks':self.track_overview()}
 
     def track_overview(self):
-        return self.query('''SELECT t.*,
-            (SELECT group_concat(sequence,'、') FROM
-                (SELECT sequence FROM track_browser_bindings b WHERE b.track_id=t.id ORDER BY sequence)) AS browser_sequence,
+        return self.query('''SELECT t.*, NULL AS browser_sequence,
             (SELECT count(*) FROM products p WHERE p.track_id=t.id) AS products,
             (SELECT count(*) FROM notes n WHERE n.track_id=t.id) AS notes,
             (SELECT count(*) FROM drafts d WHERE d.track_id=t.id) AS tasks
@@ -65,8 +63,6 @@ class Library:
             c.execute('BEGIN IMMEDIATE')
             if not c.execute('SELECT 1 FROM tracks WHERE id=?',(track,)).fetchone():
                 raise ValueError('赛道不存在，请刷新后重试。')
-            if c.execute('SELECT 1 FROM publication_plans WHERE track_id=?',(track,)).fetchone():
-                raise ValueError('赛道有发布计划或历史记录，不能删除。')
             counts=[(label,c.execute(f'SELECT count(*) FROM {table} WHERE track_id=?',(track,)).fetchone()[0])
                     for table,label in (('products','商品'),('notes','对标笔记'),('drafts','任务'))]
             if any(count for _,count in counts):
@@ -75,6 +71,12 @@ class Library:
             c.execute('DELETE FROM production_plans WHERE track_id=? AND NOT EXISTS '
                       '(SELECT 1 FROM plan_items WHERE plan_id=production_plans.id)',(track,))
             c.execute('DELETE FROM copy_preferences WHERE track_id=?',(track,))
+            # A track without drafts can still have empty legacy plans.
+            for plan, in c.execute('''SELECT id FROM publication_plans p WHERE track_id=?
+                    AND NOT EXISTS (SELECT 1 FROM publication_plan_items WHERE plan_id=p.id)''', (track,)).fetchall():
+                c.execute('DELETE FROM publication_execution_owner WHERE plan_id=?', (plan,))
+                c.execute('DELETE FROM publication_plan_windows WHERE plan_id=?', (plan,))
+                c.execute('DELETE FROM publication_plans WHERE id=?', (plan,))
             c.execute('DELETE FROM track_browser_bindings WHERE track_id=?',(track,))
             c.execute('DELETE FROM excluded_notes WHERE track_id=?',(track,))
             c.execute('DELETE FROM tracks WHERE id=?',(track,))
@@ -704,8 +706,6 @@ class Library:
             temporary=destination.with_name(destination.name+'.'+uuid4().hex+'.tmp')
             try:
                 def snapshot(c):
-                    from .publication_plans import validate_integrity
-                    validate_integrity(c)
                     with closing(sqlite3.connect(database)) as target: c.backup(target)
                 self.db.submit(snapshot).result()
                 files.insert(0,('xhs.sqlite3',database))
@@ -784,9 +784,6 @@ class Library:
                         for key,request_sha in c.execute('SELECT id,request_sha FROM codex_batches'):
                             if files.get('codex-jobs/'+key+'/request.json')!=request_sha:
                                 raise ValueError('Codex 任务包缺失或请求哈希不符。')
-                    if manifest['schema'] >= 17:
-                        from .publication_plans import validate_integrity
-                        validate_integrity(c)
                     if manifest['schema'] >= 14:
                         for key,request_sha in c.execute('SELECT id,request_sha FROM skill_batches'):
                             if files.get('skill-jobs/'+key+'/request.json')!=request_sha:

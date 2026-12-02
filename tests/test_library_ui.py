@@ -211,7 +211,7 @@ def test_bind_track_ui_edits_selected_without_connecting(tmp_path,monkeypatch):
         monkeypatch.setattr(QInputDialog,'getText',lambda *a,**k:('7',True))
         w.bind_track_button.click();settle(w)
         assert w.current_track()==a and w.service.track_browser_sequence(b)==7
-        assert w.track_list.item(1,5).text()=='7' and w.production.browser.bound_account is None
+        assert w.track_list.item(1,5).text()=='未绑定' and w.production.browser.bound_account is None
         monkeypatch.setattr(QInputDialog,'getText',lambda *a,**k:('',True))
         w.bind_track_button.click();settle(w)
         assert w.service.track_browser_sequence(b) is None
