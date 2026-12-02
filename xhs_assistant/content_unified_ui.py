@@ -238,15 +238,23 @@ class UnifiedPanel(QWidget):
         bulk_menu.addAction('查看双队列详情…',self.show_bulk)
         bulk_menu.aboutToShow.connect(self.update_bulk_redos)
         self.product_label=text('选择笔记开始');self.product_label.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred);tools.addWidget(self.product_label,1)
-        more=QPushButton('更多处理方式');menu=QMenu(more);more.setMenu(menu);tools.addWidget(more)
-        self.references=menu.addAction('商品参考与修图要求',self.edit_references)
+        more=QPushButton('更多处理方式');menu=QMenu(more);menu.setToolTipsVisible(True);more.setMenu(menu);tools.addWidget(more)
+        self.references=menu.addAction('商品参考图与修图要求',self.edit_references)
+        self.references.setToolTip('设置当前商品的参考图、尺寸规格与修图要求')
         self.settings_button=menu.addAction('Codex 设置',self.configure)
-        menu.addAction('原文字 API 改写',self.api_copy)
-        menu.addAction('旧图片任务包与采用',self.legacy_images)
-        menu.addAction('直接使用当前文案（跳过 AI）',self.confirm_current_copy)
-        menu.addAction('审核确认当前全部图片（导入 / 旧包）',self.confirm_current_images)
-        menu.addAction('重新准备 Codex 任务包',self.new_batch)
-        self.restore_images_action=menu.addAction('恢复上一任务包的图片候选',self.restore_previous_images)
+        self.settings_button.setToolTip('配置 Codex 模型、推理强度和超时时间')
+        menu.addSeparator()
+        skip_copy=menu.addAction('直接审核通过当前文案（不走 AI）',self.confirm_current_copy)
+        skip_copy.setToolTip('不调用 AI 改写，直接把当前编辑器里的文案标为已审核')
+        skip_images=menu.addAction('直接审核通过当前图片（不走 AI）',self.confirm_current_images)
+        skip_images.setToolTip('不调用 AI 生图，直接把当前全部成品图标为已审核')
+        menu.addSeparator()
+        rebuild_batch=menu.addAction('重建 AI 任务（同步最新改动）',self.new_batch)
+        rebuild_batch.setToolTip('修改商品信息、参考图或文案后，重新打包一轮 Codex 生成任务')
+        self.restore_images_action=menu.addAction('恢复上一轮 AI 图片候选',self.restore_previous_images)
+        self.restore_images_action.setToolTip('找回重建任务前上一轮已生成的图片候选与重做勾选')
+        legacy_pkg=menu.addAction('查看历史修图包（旧版）',self.legacy_images)
+        legacy_pkg.setToolTip('打开旧版手动修图任务包面板，查看或采用历史修图成品')
         menu.aboutToShow.connect(self.update_restore_images_action)
         self.more=more
         self.splitter=QSplitter(Qt.Horizontal);self.splitter.setChildrenCollapsible(False)
@@ -1004,7 +1012,7 @@ class UnifiedPanel(QWidget):
             if not self.flush():return
             stage=self.workflow_state()
             if not(stage['reviewing'] or stage['copy']):
-                raise ValueError('请先生成并检查文案；如不使用 AI，请从“更多处理方式”选择“直接使用当前文案（跳过 AI）”。')
+                raise ValueError('请先生成并检查文案；如不使用 AI，请从“更多处理方式”选择“直接审核通过当前文案（不走 AI）”。')
             enqueue = self.should_queue_ai()
             if not enqueue:
                 self.queue_creative = (image_creative.snapshot(self.ui.host.service, self.key)
@@ -1351,15 +1359,9 @@ class UnifiedPanel(QWidget):
 
     def edit_references(self):self.ui.skill_workspace.edit_references()
 
-    def api_copy(self):
-        if not self.ui.detail or not self.ui.flush_copy():return
-        from .copy_ui import CopyWorkbench
-        dialog=CopyWorkbench(self.ui.host,self.ui.host.service,self.ui.copy.track,[self.ui.copy.key],self.ui.copy.key)
-        dialog.exec();dialog.shutdown();self.ui.copy.switch_task();self.flow.refresh()
-
     def legacy_images(self):
         if not self.ui.detail or not self.ui.flush_copy():return
-        panel=self.ui.skill_workspace;parent=panel.parentWidget();dialog=QDialog(self);dialog.setWindowTitle('旧图片任务包与采用');dialog.resize(1150,760)
+        panel=self.ui.skill_workspace;parent=panel.parentWidget();dialog=QDialog(self);dialog.setWindowTitle('历史修图包（旧版）');dialog.resize(1150,760)
         box=QVBoxLayout(dialog);box.addWidget(panel);panel.show();panel.adopt_button.show();action('关闭',dialog.accept,box)
         dialog.exec();panel.adopt_button.hide();panel.setParent(parent);parent.layout().addWidget(panel);panel.show();self.flow.refresh()
 
