@@ -1,7 +1,6 @@
-"""Text revisions, immutable request inputs and explicit adoption of AI candidates."""
+"""Text revisions, reference sampling and copy persistence."""
 import json
 import random
-import time
 from uuid import uuid4
 
 from .library import encode, now, rows
@@ -39,7 +38,6 @@ class Copywriting:
     def __init__(self, library):
         self.library = library
         self.db = library.db
-        self.job_progress = {}
 
     @staticmethod
     def require(c, track, key):
@@ -194,98 +192,3 @@ class Copywriting:
             values['topics']=', '.join(t['name'] for t in sample['items']); sources['topics']=sample
         from .field_sampling import tokens
         return dict(values=values,sources=sources,only_one=len(versions)==1,independent=True,sampling_tokens=tokens(chosen))
-
-    def start_job(self, track, key, fields, prompts, config):
-        if not fields or len(set(fields)) != len(fields) or any(f not in FIELDS for f in fields):
-            raise ValueError('请勾选要改写的字段。')
-        from .ai_client import validate_config
-        validate_config(config)
-        def write(c):
-            row = self.require(c, track, key)
-            if c.execute("SELECT 1 FROM copy_jobs WHERE draft_id=? AND state='running'", (key,)).fetchone():
-                raise ValueError('此任务正在改写，请等待本次结果。')
-            product = rows(c, 'SELECT p.* FROM drafts d JOIN products p ON p.id=d.product_id WHERE d.id=?', (key,))[0]
-            draft_revision = c.execute('SELECT revision FROM drafts WHERE id=?', (key,)).fetchone()[0]
-            payload = {'track': track, 'draft_id': key, 'revision': row['revision'], 'draft_revision': draft_revision,
-                       'values': {f: row[f] for f in fields}, 'sources': json.loads(row['sources']),
-                       'fields': fields, 'prompts': {f: prompts[f] for f in fields}, 'product': product,
-                       'config': {k: config[k] for k in ('base_url', 'model', 'json_mode', 'temperature', 'timeout')}}
-            job = uuid4().hex
-            c.execute('INSERT INTO copy_jobs VALUES (?,?,?,?,?,?,?,?)', (job, key, encode(payload), '{}', 'running', '', now(), now()))
-            return job, payload
-        return self.db.submit(write).result()
-
-    def run_job(self, job, payload, config, client=None):
-        from .ai_worker import ProcessChatClient, describe_error
-        result = {}
-        state, error = 'succeeded', ''
-        started = time.monotonic()
-        total = len(payload['fields'])
-        stage = '接口初始化失败'
-        try:
-            client = client or ProcessChatClient(config, deadline=started+config['timeout']*total)
-            for index, f in enumerate(payload['fields'], 1):
-                self.job_progress[job] = dict(field=f, index=index, total=total,
-                    started=started, field_started=time.monotonic(), timeout=config['timeout'])
-                stage = LABELS[f]+'改写失败'
-                result[f] = client.rewrite(f, payload['values'][f], payload['prompts'][f], payload['product'])
-                stage = '候选保存失败'
-                self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET result=?,updated=? WHERE id=? AND state='running'", (encode(result), now(), job))).result()
-        except Exception as exc:
-            state = 'failed'
-            error = describe_error(exc, stage, config.get('api_key', ''))
-        finally:
-            self.job_progress.pop(job, None)
-        # A failed commit propagates to the UI, which keeps the request locked
-        # until a status-only reconciliation has committed successfully.
-        try:
-            self.db.submit(lambda c: c.execute("UPDATE copy_jobs SET result=?,state=?,error=?,updated=? WHERE id=? AND state='running'",
-                                             (encode(result), state, error, now(), job))).result()
-        except Exception as exc:
-            raise ValueError((error+' ' if error else '')+describe_error(exc, '请求状态保存失败', config.get('api_key', ''))) from None
-        return job
-
-    def reconcile_job(self, job, message):
-        """Repair only a completed local execution, without issuing another request."""
-        from .operation_log import safe_text
-        def write(c):
-            c.execute("UPDATE copy_jobs SET state='failed',error=?,updated=? WHERE id=? AND state='running'",
-                      (safe_text(message), now(), job))
-            found = rows(c, 'SELECT * FROM copy_jobs WHERE id=?', (job,))
-            if not found:
-                raise ValueError('请求记录已不存在，无法确认保存状态。')
-            return found[0]
-        return self.db.submit(write).result()
-
-    def candidate_values(self, track, key, job_id):
-        self.library.require_track(track)
-        found=self.library.query("SELECT result FROM copy_jobs WHERE id=? AND draft_id=? AND state='succeeded' AND draft_id IN (SELECT id FROM drafts WHERE track_id=?)",(job_id,key,track))
-        if not found:raise ValueError('只有完整成功的本任务结果可以编辑。')
-        saved=self.db.get('copy_candidate:'+job_id)
-        return json.loads(saved or found[0]['result'])
-
-    def save_candidate(self, track, key, job_id, values):
-        original=self.candidate_values(track,key,job_id)
-        if set(values)!=set(original) or any(not isinstance(v,str) for v in values.values()):
-            raise ValueError('候选字段不匹配。')
-        self.db.set('copy_candidate:'+job_id,encode(values))
-
-    def adopt_job(self, track, key, revision, job_id, force=False):
-        def write(c):
-            row = self.require(c, track, key)
-            if row['revision'] != revision: raise ValueError('草稿已变化，请重新对照后采用。')
-            found = rows(c, "SELECT * FROM copy_jobs WHERE id=? AND draft_id=? AND state='succeeded'", (job_id, key))
-            if not found: raise ValueError('只有完整成功的本任务结果可以采用。')
-            job = found[0]; payload = json.loads(job['input']); values = json.loads(job['result'])
-            edited=c.execute('SELECT value FROM app_meta WHERE key=?',('copy_candidate:'+job_id,)).fetchone()
-            if edited:values=json.loads(edited[0])
-            if set(values) != set(payload['fields']): raise ValueError('结果字段不完整。')
-            if any(not isinstance(v,str) or not v.strip() for v in values.values()):raise ValueError('候选内容不能为空，请补充后采用。')
-            draft = rows(c, 'SELECT * FROM drafts WHERE id=?', (key,))[0]
-            product = rows(c, 'SELECT * FROM products WHERE id=?', (draft['product_id'],))[0]
-            stale = row['revision'] != payload['revision'] or draft['revision'] != payload['draft_revision'] or product != payload['product']
-            if stale and not force: raise ValueError('生成后草稿、图片或商品已变化，请对照后确认覆盖所选字段。')
-            sources = json.loads(row['sources'])
-            for field in values: sources[field] = payload['sources'][field]
-            return self.update(c, key, row, values, '采用 AI 结果 '+job_id[:8], sources)
-        return self.db.submit(write).result()

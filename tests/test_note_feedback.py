@@ -1,11 +1,8 @@
-import pytest
 from test_copy_ui import build_embedded
 from test_production_ui import APP, settle
 from xhs_assistant.content_progress import ContentProgress
-from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.storage import Runtime
 from xhs_assistant.library import Library
-from xhs_assistant.ai_client import DEFAULT_CONFIG
 
 
 def test_manual_undo_gate_gallery_counts_and_restart(tmp_path):
@@ -45,20 +42,3 @@ def test_manual_undo_gate_gallery_counts_and_restart(tmp_path):
         try: assert ContentProgress(Library(runtime)).state(track,key)['copy_edited']
         finally: runtime.close()
     finally: w.close();h.close_service()
-
-
-def test_ai_generation_alone_does_not_unlock_but_adoption_does(tmp_path):
-    w,h,ui,track,_,_,_=build_embedded(tmp_path)
-    try:
-        service=Copywriting(h.service);key=ui.copy.key;progress=ContentProgress(h.service)
-        config={**DEFAULT_CONFIG,'api_key':'fake'}
-        job,payload=service.start_job(track,key,['title'],{'title':'改写'},config)
-        class Client:
-            def rewrite(self,*args):return '珍珠耳环搭配'
-        service.run_job(job,payload,config,client=Client())
-        revision=ui.copy.current['revision']
-        assert not progress.state(track,key)['copy']  # Generation alone never confirms.
-        revision=service.adopt_job(track,key,revision,job)
-        progress.confirm(track,key,'copy',revision)
-        assert progress.state(track,key)['copy']
-    finally:w.close();h.close_service()

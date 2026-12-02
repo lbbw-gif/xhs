@@ -346,9 +346,11 @@ class LibraryWidget(QWidget):
         button('手机分发账号', self.manage_mobile_accounts, phone_row);phone_row.addStretch()
         phone_v.addLayout(phone_row);gv.addWidget(phone_card)
         gv.addStretch();self.tabs.addTab(general,'通用设置')
-        ai,ai_v=page('配置文案改写与本地图片处理。AI 配置中的“测试连接”会请求真实模型服务。')
-        button('文案改写配置',self.production.copy.settings,ai_v)
-        button('图片处理配置',self.production.processing.settings_dialog,ai_v);ai_v.addStretch()
+        ai=QWidget();ai_v=QVBoxLayout(ai);ai_v.setContentsMargins(20,20,20,20);ai_v.setSpacing(16)
+        img_card,img_v=setting_card('本地图片处理与溯源检测','配置去暗水印工具路径、检测参数及相关本地媒体服务。')
+        img_row=QHBoxLayout()
+        button('图片处理配置',self.production.processing.settings_dialog,img_row);img_row.addStretch()
+        img_v.addLayout(img_row);ai_v.addWidget(img_card);ai_v.addStretch()
         self.tabs.addTab(ai,'AI 与图片处理配置')
         from .mobile_distribution import MobileDistribution
         from .mobile_distribution_ui import MobileAccountsWidget
@@ -959,8 +961,7 @@ class LibraryWidget(QWidget):
             copy=self.production.copy;copy.clear_view();copy.track=None;copy.library=self.service
             from .copywriting import Copywriting
             from .production import Production
-            from .ai_settings import AISettings
-            copy.service=Copywriting(self.service);copy.production=Production(self.service);copy.store=AISettings(new.root)
+            copy.service=Copywriting(self.service);copy.production=Production(self.service)
             self.production.clear()
             old.close()
             self.production.skill_workspace.timer.start()

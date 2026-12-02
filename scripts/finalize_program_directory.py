@@ -28,7 +28,7 @@ def main():
     assert source['passed'] and Path(source['exe']).resolve()==exe
     assert hashlib.sha256(exe.read_bytes()).hexdigest()==source['sha256']
     assert startup['passed'] and startup['version']==__version__
-    assert startup['ai_worker_ready'] and startup['media_worker_ready']
+    assert startup['media_worker_ready']
     private={'settings.json','ai-settings.json','provenance-settings.json','github-settings.json','component-updates.json',
              'browser-settings.json','caopanshou-publish-settings.json'}
     files=sorted(p for p in directory.rglob('*') if p.is_file())

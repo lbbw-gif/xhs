@@ -5,31 +5,8 @@ from PySide6.QtWidgets import QDialog, QPlainTextEdit, QPushButton, QLabel
 from test_copy_ui import build_embedded
 from test_production_ui import APP, settle
 from test_image_processing import success_runner
-from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.image_processing import default_settings
-from xhs_assistant.ai_client import DEFAULT_CONFIG
 from content_fixtures import live_ready, reviewed
-
-
-def test_completed_copy_hides_history_but_new_and_manual_candidates_open(tmp_path):
-    w, h, ui, track, _, _, _ = build_embedded(tmp_path)
-    panel = ui.copy; key = panel.key
-    try:
-        config = {**DEFAULT_CONFIG, 'api_key': 'fake'}
-        job, payload = panel.service.start_job(track, key, ['title'], {'title': '改写'}, config)
-        class Client:
-            def rewrite(self, *args): return '候选标题'
-        panel.service.run_job(job, payload, config, client=Client())
-        progress = ContentProgress(h.service)
-        panel.editors['body'].setPlainText('已手动核对正文');panel.flush()
-        progress.confirm(track, key, 'copy', panel.current['revision'])
-        panel.clear_view(); panel.activate(track, key)
-        assert panel.jobs.count() == 1 and panel.candidate_title.isHidden()
-        panel.toggle_candidate(); assert not panel.candidate_title.isHidden()
-        assert panel.candidate_editors['title'].toPlainText() == '候选标题'
-        panel.hide_candidate(); panel.refresh_jobs()
-        assert not panel.candidate_title.isHidden()
-    finally: w.close(); h.close_service()
 
 
 def test_review_image_order_delete_and_copy_save_cancel_failure(tmp_path, monkeypatch):

@@ -111,14 +111,6 @@ def main(argv=None) -> int:
         window = MainWindow(runtime)
         window.showMaximized()
         if args.self_test:
-            from .ai_client import DEFAULT_CONFIG
-            from .ai_worker import ProcessChatClient
-            ai_worker_error = ''
-            try:
-                ai_worker_ready = ProcessChatClient({**DEFAULT_CONFIG, 'api_key': 'synthetic-self-test', 'timeout': 10}).probe() == 'ready'
-            except Exception as exc:
-                ai_worker_ready = False
-                ai_worker_error = str(exc)
             from .media_network import run_network
             media_worker_error = ''
             try:
@@ -134,7 +126,7 @@ def main(argv=None) -> int:
                     return
                 health = window.last_health or {}
                 screenshot_ok = window.grab().save(str(args.self_test / "window.png"))
-                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and ai_worker_ready and media_worker_ready
+                passed = health.get("integrity") == "ok" and screenshot_ok and window.isMaximized() and media_worker_ready
                 live_check = {}
                 if args.self_test_live:
                     try:
@@ -148,8 +140,6 @@ def main(argv=None) -> int:
                     "edition": "manual-notes" if manual_notes.ENABLED else "standard",
                     "data_dir": str(root), "screenshot_saved": screenshot_ok,
                     "maximized": window.isMaximized(),
-                    "ai_worker_ready": ai_worker_ready,
-                    "ai_worker_error": ai_worker_error,
                     "media_worker_ready": media_worker_ready,
                     "media_worker_error": media_worker_error,
                     "android_live": live_check,
