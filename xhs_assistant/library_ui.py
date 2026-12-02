@@ -10,7 +10,7 @@ from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QLabel,QPushButton,QComboBox,
     QLineEdit,QPlainTextEdit,QListWidget,QListWidgetItem,QTabWidget,QSplitter,QDialog,
     QDialogButtonBox,QFormLayout,QFileDialog,QMessageBox,QInputDialog,QTableWidget,
-    QTableWidgetItem,QAbstractItemView,QHeaderView,QScrollArea,QSizePolicy)
+    QTableWidgetItem,QAbstractItemView,QHeaderView,QScrollArea,QSizePolicy,QFrame)
 from .library import Library
 from .importers import ImageInput
 from .storage import Runtime
@@ -290,7 +290,7 @@ class LibraryWidget(QWidget):
             widget=QWidget(); box=QVBoxLayout(widget); box.setContentsMargins(20,20,20,20);box.setSpacing(16)
             hint=QLabel(text);hint.setWordWrap(True);box.addWidget(hint)
             return widget,box
-        tracks,tv=page('赛道用于区分商品、参考笔记和任务。切换入口始终保留在左侧。')
+        tracks,tv=page('赛道用于区分商品、参考笔记和任务。切换入口始终保留在右上方。')
         actions=QHBoxLayout();tv.addLayout(actions)
         button('新建赛道',self.add_track,actions)
         self.rename_track_button=button('重命名',self.rename_track,actions)
@@ -327,10 +327,24 @@ class LibraryWidget(QWidget):
         from .qianfan_featured_ui import FeaturedNotesWidget
         self.qianfan_featured = FeaturedNotesWidget(self)
         self.tabs.addTab(self.qianfan_featured, '商品精选笔记')
-        general,gv=page('店铺名称用于本地资料管理。修改后会同步显示在窗口右上方。')
-        self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);gv.addWidget(self.shop_name)
-        button('修改店铺名称',self.rename_shop,gv)
-        button('手机分发账号', self.manage_mobile_accounts, gv)
+        general=QWidget();gv=QVBoxLayout(general);gv.setContentsMargins(20,20,20,20);gv.setSpacing(16)
+        def setting_card(title, description):
+            card=QFrame();card.setObjectName('workspaceCard');card.setMaximumWidth(720)
+            cv=QVBoxLayout(card);cv.setContentsMargins(20,18,20,18);cv.setSpacing(10)
+            heading=QLabel(title);heading.setObjectName('sectionHeading');cv.addWidget(heading)
+            desc=QLabel(description);desc.setObjectName('muted');desc.setWordWrap(True);cv.addWidget(desc)
+            return card,cv
+        shop_card,shop_v=setting_card('店铺名称','用于本地资料管理，修改后会同步显示在窗口右上方。')
+        shop_row=QHBoxLayout();shop_row.setSpacing(12)
+        shop_prefix=QLabel('当前店铺：');shop_prefix.setObjectName('muted');shop_row.addWidget(shop_prefix)
+        self.shop_name=QLabel();self.shop_name.setTextFormat(Qt.PlainText);self.shop_name.setStyleSheet('font-weight: 600; color: #1D3A34;')
+        shop_row.addWidget(self.shop_name);shop_row.addStretch()
+        button('修改店铺名称',self.rename_shop,shop_row)
+        shop_v.addLayout(shop_row);gv.addWidget(shop_card)
+        phone_card,phone_v=setting_card('手机分发账号','管理各部手机的同步目录、Live 实况格式以及绑定的小红书发布账号。')
+        phone_row=QHBoxLayout()
+        button('手机分发账号', self.manage_mobile_accounts, phone_row);phone_row.addStretch()
+        phone_v.addLayout(phone_row);gv.addWidget(phone_card)
         gv.addStretch();self.tabs.addTab(general,'通用设置')
         ai,ai_v=page('配置文案改写与本地图片处理。AI 配置中的“测试连接”会请求真实模型服务。')
         button('文案改写配置',self.production.copy.settings,ai_v)

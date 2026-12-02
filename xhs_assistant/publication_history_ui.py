@@ -32,7 +32,9 @@ class PublicationHistoryWidget(QWidget):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers);self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection);self.table.setWordWrap(False);self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        for i,width in enumerate((165,75,225,220,170,130)):self.table.setColumnWidth(i,width)
+        self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.Stretch)
+        for i,width in enumerate((165,80,260,220,180,140)):
+            if i!=2:self.table.setColumnWidth(i,width)
         self.table.setAccessibleName('发布记录');split.addWidget(self.table)
         self.detail=QPlainTextEdit();self.detail.setReadOnly(True);self.detail.setPlaceholderText('选择一条记录，查看商品、账号及发布结果。')
         split.addWidget(self.detail);split.setSizes([400,145])
@@ -78,8 +80,8 @@ class PublicationHistoryWidget(QWidget):
             if r['record_id']==identity:self.table.setCurrentCell(row,0)
         if self.records and self.table.currentRow()<0:self.table.setCurrentCell(0,0)
         self.export_button.setEnabled(bool(self.records));self.select()
-        self.status.setText(f'共 {len(self.records)} 条真实记录 · 当前赛道 · 商品与标题取自发布时快照。' if self.records
-                            else '当前条件下没有发布记录。发布后会保存结果与成稿快照；本地模拟不计入。')
+        self.status.setText(f'共 {len(self.records)} 条记录 · 当前赛道 · 商品与标题取自发布时快照。' if self.records
+                            else '当前条件下没有发布记录。千帆商品笔记匹配成功后会自动记入此处。')
 
     def selected(self):
         row=self.table.currentRow()
