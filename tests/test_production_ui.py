@@ -93,9 +93,16 @@ def test_image_management_locates_and_removes_exact_source(tmp_path, monkeypatch
         original, = host.service.note_versions(note['id'])
         draft, = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 1))
         asset = ui.service.detail(track, draft)['slots'][1]['source_asset_id']
+        first_image_only, = ui.service.create_from_note(track, product, original['id'])
+        keep_detail = ui.service.detail(track, first_image_only)
+        ui.service.set_active(track, first_image_only, keep_detail['draft']['revision'],
+                              keep_detail['slots'][1]['id'], False)
         host.service.save_note(track, note['id'], original['id'], '新版标题', '正文', '', '')
         host.service.import_items(track, [Candidate('note', 'other', '另一篇笔记', '正文',
             images=[ImageInput(paths[1])], source_key='other', fingerprint='v1')])
+        other = next(row for row in host.service.list_notes(track) if row['id']!=note['id'])
+        other_version, = host.service.note_versions(other['id'])
+        shared_image_task, = ui.service.create_from_note(track, product, other_version['id'])
         host.refresh_all(track)
         settle(host)
         ui.reload(draft)
@@ -103,9 +110,9 @@ def test_image_management_locates_and_removes_exact_source(tmp_path, monkeypatch
         assert host.navigate('任务编排')
         panel = ui.content_flow.panel
         panel.gallery.setCurrentRow(1)
-        panel.update_image_source_action()
-        assert panel.image_source_action.isEnabled() and '第 2 张' in panel.image_source_action.text()
-        panel.image_source_action.trigger()
+        assert panel.image_source_button.isEnabled() and panel.image_source_button.text() == '查看来源'
+        assert '查看来源' not in [action.text() for action in panel.image_more.menu().actions()]
+        panel.image_source_button.click()
         settle(host)
         assert host.navigation.current == '对标笔记'
         assert host.versions[host.version.currentIndex()]['id'] == original['id']
@@ -114,18 +121,90 @@ def test_image_management_locates_and_removes_exact_source(tmp_path, monkeypatch
         def choose(dialog, role):
             next(button for button in dialog.buttons() if dialog.buttonRole(button)==role).click()
 
+        from PySide6.QtWidgets import QCheckBox
+        def select_image(dialog):
+            options = dialog.findChildren(QCheckBox)
+            assert not any(option.isChecked() for option in options)
+            next(option for option in options if option.text() == '选中的原图（第 2 张）').setChecked(True)
+            return QDialog.Accepted
+        monkeypatch.setattr(QDialog, 'exec', select_image)
         monkeypatch.setattr(QMessageBox, 'exec', lambda dialog: choose(dialog, QMessageBox.RejectRole))
-        host.delete_note_image_button.click()
+        host.remove_source_button.click()
+        settle(host)
         assert host.note_gallery.count() == 2
         monkeypatch.setattr(QMessageBox, 'exec', lambda dialog: choose(dialog, QMessageBox.DestructiveRole))
-        host.delete_note_image_button.click()
+        host.remove_source_button.click()
         settle(host)
         assert host.note_gallery.count() == 1
         assert all(asset not in v['images'] for v in host.service.note_versions(note['id']))
         other = next(row for row in host.service.list_notes(track) if row['id']!=note['id'])
         assert asset in other['images']
-        assert ui.service.detail(track, draft)['slots'][1]['source_asset_id'] == asset
+        assert {record['id'] for record in ui.service.list_drafts(track)} == {first_image_only, shared_image_task}
         assert host.service.paths([asset])[0].is_file()
+    finally:
+        window.close()
+        host.close_service()
+
+
+def test_library_removes_ctrl_and_shift_selected_source_images_together(tmp_path, monkeypatch):
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QCheckBox
+
+    window = MainWindow(Runtime(tmp_path/'data'))
+    host, ui = window.library, window.library.production
+    try:
+        track, _, product, paths = seed(host, tmp_path)
+        fourth = tmp_path/'第四张.png'
+        Image.new('RGB', (70, 80), 'yellow').save(fourth)
+        host.service.import_items(track, [Candidate('note', 'n1', '参考笔记', '原文',
+            images=[ImageInput(p) for p in [*paths, str(fourth)]], source_key='n1', fingerprint='v2')])
+        note, = host.service.list_notes(track)
+        latest, older = host.service.note_versions(note['id'])
+        draft, = ui.service.create_from_note(track, product, latest['id'])
+        original_ids = json.loads(latest['images'])
+        unique_paths = host.service.paths(original_ids[2:])
+        window.resize(1440, 900)
+        window.show()
+        host.refresh_all(track)
+        settle(host)
+        host.locate_note_source(note['id'], latest['id'])
+        settle(host)
+        gallery = host.note_gallery
+
+        def click(row, modifiers=Qt.NoModifier):
+            QTest.mouseClick(gallery.viewport(), Qt.LeftButton, modifiers,
+                             gallery.visualItemRect(gallery.item(row)).center())
+
+        click(1)
+        click(3, Qt.ShiftModifier)
+        assert sorted(index.row() for index in gallery.selectedIndexes()) == [1, 2, 3]
+        click(2, Qt.ControlModifier)
+        click(0, Qt.ControlModifier)
+        assert sorted(index.row() for index in gallery.selectedIndexes()) == [0, 1, 3]
+        assert '已选 3 张' in host.note_image_selection_hint.text()
+
+        def select_images(dialog):
+            check = next(box for box in dialog.findChildren(QCheckBox) if '第 1、2、4 张' in box.text())
+            check.setChecked(True)
+            return QDialog.Accepted
+
+        def confirm(prompt):
+            assert '第 1、2、4 张' in prompt.text()
+            assert '1 个引用所选素材的制作中任务' in prompt.text()
+            next(button for button in prompt.buttons() if button.text() == '永久删除').click()
+
+        monkeypatch.setattr(QDialog, 'exec', select_images)
+        monkeypatch.setattr(QMessageBox, 'exec', confirm)
+        host.remove_source_button.click()
+        settle(host)
+        latest_after, older_after = host.service.note_versions(note['id'])
+        assert latest_after['id'] == latest['id'] and older_after['id'] == older['id']
+        assert json.loads(latest_after['images']) == [original_ids[2]]
+        assert json.loads(older_after['images']) == []
+        assert gallery.count() == 1
+        assert host.service.paths([original_ids[0]])[0].is_file()
+        assert unique_paths[0].is_file() and not unique_paths[1].exists()
+        assert draft not in {record['id'] for record in ui.service.list_drafts(track)}
     finally:
         window.close()
         host.close_service()

@@ -1,6 +1,11 @@
 """Read-only Feishu OOXML/attachment importer. No workbook formulas are evaluated."""
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+import os
 from pathlib import Path, PurePosixPath
+from time import monotonic
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 import hashlib
 import json
@@ -8,9 +13,13 @@ import re
 import unicodedata
 import xml.etree.ElementTree as ET
 
+import requests
+
 IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}
 NS = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
 MAX_BYTES = 2 * 1024**3
+MAX_REFERENCE_BYTES = 32 * 1024**2
+NOTE_IMAGE_ORDER_WARNING = '附件名与表格不一致，无法通过原图链接核验顺序。请核对图片顺序后再勾选。'
 
 def sha(path):
     with Path(path).open('rb') as stream:
@@ -135,9 +144,64 @@ def worksheets(path):
             yield sheet.get('name',''), rows
 
 
+def note_image_urls(value):
+    urls = re.split(r'[,，\s]+', value.replace('\\n', '\n').strip())
+    for url in urls:
+        try:
+            host = urlsplit(url)
+        except ValueError:
+            return []
+        if (host.scheme != 'https' or
+                not re.fullmatch(r'[a-z0-9-]+\.xhscdn\.com', host.netloc, re.I) or
+                not host.path.strip('/')):
+            return []
+    return urls
+
+
+def note_image_digest(url):
+    if os.environ.get('XHS_OFFLINE_SERVICES') == '1' or note_image_urls(url) != [url]:
+        return None
+    digest = hashlib.sha256()
+    size = 0
+    deadline = monotonic() + 12
+    try:
+        with requests.get(url, stream=True, timeout=(3, 5), allow_redirects=False,
+                          headers={'Referer': 'https://www.xiaohongshu.com/'}) as response:
+            if response.status_code != 200:
+                return None
+            for block in response.iter_content(65536):
+                size += len(block)
+                if size > MAX_REFERENCE_BYTES or monotonic() > deadline:
+                    return None
+                digest.update(block)
+    except requests.RequestException:
+        return None
+    return digest.hexdigest() if size else None
+
+
+def _ordered_note_images(images, digests):
+    by_digest = defaultdict(deque)
+    for image in images:
+        by_digest[image.digest].append(image)
+    ordered = []
+    for digest in digests:
+        matches = by_digest.get(digest)
+        if not matches:
+            return None
+        ordered.append(matches.popleft())
+    return ordered
+
+
 def preview_notes(workbook, attachments):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return _preview_notes(workbook, attachments, pool)
+
+
+def _preview_notes(workbook, attachments, pool):
     index = image_index(attachments)
     candidates = []
+    pending_order = []
+    downloads = {}
     found = False
     for sheet, rows in worksheets(workbook):
         headers = None
@@ -172,7 +236,16 @@ def preview_notes(workbook, attachments):
                 numbered.sort(key=lambda pair:pair[0])
                 if len(numbered)==len(names) and [n for n,_ in numbered]==list(range(len(names))):
                     item.images=[image for _,image in numbered]
-                    item.image_match='按笔记 ID 和数字顺序匹配：原名、(1)、(2)…'
+                    item.image_match='按笔记 ID 匹配附件'
+                    if len(item.images) > 1:
+                        urls = note_image_urls(value('笔记图片链接'))
+                        futures = []
+                        if len(urls) == len(item.images):
+                            for url in urls:
+                                if url not in downloads:
+                                    downloads[url] = pool.submit(note_image_digest, url)
+                                futures.append(downloads[url])
+                        pending_order.append((item, futures))
                 else:
                     item.warnings.append(f'附件名未匹配；按笔记 ID 找到 {len(numbered)} 张，表格列出 {len(names)} 张，数量或编号不一致，请核对')
                     item.selected=False
@@ -190,10 +263,25 @@ def preview_notes(workbook, attachments):
             key = item.external_id.strip() or item.link.strip()
             if not key: key = 'content:'+hashlib.sha256((item.title+'\0'+item.body).encode()).hexdigest()
             item.source_key = key
-            item.fingerprint = note_fingerprint(item.title, item.body, item.topics, item.link, item.images, item.warnings)
             candidates.append(item)
     if not found: raise ValueError('没有找到包含“笔记标题”和“笔记内容/笔记正文”的工作表。')
     if not candidates: raise ValueError('表格中没有笔记记录。')
+    done, unfinished = wait(downloads.values(), timeout=45)
+    for future in unfinished:
+        future.cancel()
+    for item, futures in pending_order:
+        ordered = None
+        if futures and all(future in done for future in futures):
+            ordered = _ordered_note_images(item.images, [future.result() for future in futures])
+        if ordered is not None:
+            item.images = ordered
+            item.image_match = '按笔记图片链接核验原图顺序'
+        else:
+            item.image_match = '按文件名编号暂排，原图顺序待核对'
+            item.warnings.append(NOTE_IMAGE_ORDER_WARNING)
+            item.selected = False
+    for item in candidates:
+        item.fingerprint = note_fingerprint(item.title, item.body, item.topics, item.link, item.images, item.warnings)
     return candidates
 
 

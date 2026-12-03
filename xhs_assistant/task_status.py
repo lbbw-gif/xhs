@@ -14,6 +14,9 @@ TASK_LABELS = {value: label for label, value in TASK_FILTERS}
 
 PROGRESS_COLUMNS = """
  (SELECT cd.body FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_body,
+ (EXISTS(SELECT 1 FROM content_confirmations cc WHERE cc.draft_id=d.id AND cc.copy_revision IS NOT NULL)
+  OR EXISTS(SELECT 1 FROM codex_batches b JOIN codex_copy_candidates a ON a.batch_id=b.id
+            WHERE b.draft_id=d.id AND b.active=1)) AS copy_review_started,
  EXISTS(SELECT 1 FROM copy_drafts cd JOIN content_confirmations cc ON cc.draft_id=cd.draft_id
    WHERE cd.draft_id=d.id AND cc.copy_revision=cd.revision) AS copy_confirmed,
  EXISTS(SELECT 1 FROM content_confirmations cc WHERE cc.draft_id=d.id AND cc.image_revision=d.revision) AS images_confirmed,
@@ -37,7 +40,8 @@ def decorate(record):
     if category != '制作中':
         pending = {'待发布':'成稿已确认', '已分发':'已写入手机同步目录，等待发布确认',
                    '已发布':'发布成功已记录', '待核实':'请核实发布结果'}[category]
-    elif not valid_copy or not record['copy_confirmed']: pending = '待确认文案'
+    elif not valid_copy or not record['copy_confirmed']:
+        pending = '待确认文案' if record['copy_review_started'] else '待生成文案'
     elif not total or record['result_count'] != total: pending = '待制作图片'
     elif not record['images_confirmed']:pending = '待审核图片'
     elif record['processed_count'] != total: pending = '待去暗水印'

@@ -1,4 +1,5 @@
 """Display-only grapheme diffs; Qt cursor positions use UTF-16 offsets."""
+import re
 from difflib import SequenceMatcher
 from PySide6.QtCore import QTextBoundaryFinder
 from PySide6.QtGui import QColor, QTextCursor
@@ -6,7 +7,29 @@ from PySide6.QtWidgets import QTextEdit
 
 REMOVED = '#ffd7d7'
 ADDED = '#cff2d6'
-LEGEND = '红色：当前文案中删除 / 替换的内容；绿色：候选中新增 / 替换的内容'
+REVIEW = '#ffe8a3'
+LEGEND = '红色：当前文案中删除 / 替换的内容；绿色：候选中新增 / 替换的内容；浅黄：待核对的价格 / 售后 / 促销词'
+
+REVIEW_PATTERN = re.compile(
+    r'[¥￥]\s*\d+(?:\.\d+)?(?:\s*[-~～]\s*\d+(?:\.\d+)?)?'
+    r'|\d+(?:\.\d+)?\s*\+?\s*(?:元|块钱|块|[rR](?![a-zA-Z])|💰)'
+    r'|[一二两三四五六七八九十几百千]+(?:来|多|几)?(?:元|块钱|块)'
+    r'|百元(?:以内|内|出头)'
+    r'|低价|特价|券后|优惠券|折扣'
+    r'|运费险|包邮|免邮|不要邮费|七天无理由(?:退货|退换)?|7天无理由(?:退货|退换)?|退换无忧|质检'
+    r'|清仓|少量库存|库存(?:不多|告急|有限|紧张)|拍一发二|买一送一|限时(?:特惠|折扣|秒杀)?'
+)
+
+
+def _utf16_offset(text, index):
+    return len(text[:index].encode('utf-16-le')) // 2
+
+
+def review_ranges(text):
+    if not text:
+        return []
+    return [(_utf16_offset(text, match.start()), _utf16_offset(text, match.end()))
+            for match in REVIEW_PATTERN.finditer(text)]
 
 
 def tokens(text):
@@ -35,15 +58,19 @@ def changed_ranges(left, right):
     return removed, added
 
 
-def highlight(editor, spans, color):
-    selections = []
-    for start, end in spans:
-        item = QTextEdit.ExtraSelection()
-        item.cursor = QTextCursor(editor.document())
-        item.cursor.setPosition(start); item.cursor.setPosition(end, QTextCursor.KeepAnchor)
-        item.format.setBackground(QColor(color)); item.format.setForeground(QColor('#253332'))
-        item.format.setFontStrikeOut(color == REMOVED)
-        selections.append(item)
+def _selection(editor, start, end, color):
+    item = QTextEdit.ExtraSelection()
+    item.cursor = QTextCursor(editor.document())
+    item.cursor.setPosition(start); item.cursor.setPosition(end, QTextCursor.KeepAnchor)
+    item.format.setBackground(QColor(color)); item.format.setForeground(QColor('#253332'))
+    item.format.setFontStrikeOut(color == REMOVED)
+    return item
+
+
+def highlight(editor, spans, color, extra=None):
+    selections = [_selection(editor, start, end, color) for start, end in spans]
+    for extra_spans, extra_color in (extra or ()):
+        selections.extend(_selection(editor, start, end, extra_color) for start, end in extra_spans)
     editor.setExtraSelections(selections)
 
 
@@ -55,4 +82,6 @@ def paint_pair(left, right, enabled=True):
         right.set_diff_topics(b-a if enabled else set(), ADDED)
     else:
         a, b = changed_ranges(left.toPlainText(), right.toPlainText()) if enabled else ([], [])
-        highlight(left, a, REMOVED); highlight(right, b, ADDED)
+        review = review_ranges(right.toPlainText()) if enabled else []
+        highlight(left, a, REMOVED)
+        highlight(right, b, ADDED, extra=[(review, REVIEW)] if review else None)

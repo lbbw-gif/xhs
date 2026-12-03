@@ -152,6 +152,7 @@ def test_chinese_layout_and_topic_library(scene,tmp_path):
         editor=host.production.copy.editors['topics']
         assert editor.names and editor.isVisible()
         assert all(b.geometry().right()<=editor.width() for b in editor.buttons)
+        assert editor.plus_button.isVisible() and editor.plus_button.geometry().right()<=editor.width()
         print('LAYOUT',tmp_path)
     finally:window.close();host.close_service()
 
@@ -164,10 +165,14 @@ def test_preview_topics_add_remove_save_and_task_switch(scene,monkeypatch):
     first=dialog.topic_tags.names[0]
     dialog.topic_tags.remove(first)
     assert first not in dialog.entry()['values']['topics']
-    monkeypatch.setattr(QInputDialog,'getItem',lambda *a:('用户添加的话题',True))
+    before=list(dialog.topic_tags.names)
+    monkeypatch.setattr(QInputDialog,'getItem',lambda *a:(_ for _ in ()).throw(AssertionError('should not prompt')))
     dialog.topic_tags.add_one()
     expected=dialog.topic_tags.toPlainText()
-    assert '用户添加的话题' in expected
+    assert len(dialog.topic_tags.names)==len(before)+1
+    added=[name for name in dialog.topic_tags.names if name not in before]
+    assert len(added)==1 and added[0] in dialog.topic_tags.suggestions
+    assert f'当前 {len(dialog.topic_tags.names)} 个' in dialog.topic_heading.text()
     dialog.tasks.setCurrentRow(1);assert dialog.entry()==other
     dialog.tasks.setCurrentRow(0);assert dialog.topic_tags.toPlainText()==expected
     keys=svc.create_plan(preview)
@@ -218,3 +223,81 @@ def test_full_topic_pool_reports_unchanged_combination(scene):
     dialog.topic_quantity.setValue(100);dialog.random_fields(['topics'])
     dialog.random_fields(['topics'])
     assert '无法再换新组合' in dialog.error.text()
+
+
+def test_unified_topic_random_plus_and_count_hint(tmp_path, monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QInputDialog, QMessageBox
+    from test_codex_formal import result
+    from test_production_ui import seed, settle
+    from xhs_assistant.app import MainWindow
+    from xhs_assistant.codex_jobs import CodexJobs
+    from xhs_assistant.codex_runtime import settings
+
+    window = MainWindow(Runtime(tmp_path/'ui'))
+    host = window.library
+    ui = host.production
+    panel = ui.content_flow.panel
+    try:
+        track, _, product, _ = seed(host, tmp_path)
+        topics_svc = Topics(host.service)
+        topics_svc.save_range(track, (3, 5))
+        topics_svc.add(track, '小众耳饰, 日常通勤, 显白搭配, 气质耳环')
+        draft, = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 1))
+        ui.reload(draft); settle(host); host.navigate('任务编排'); window.show(); APP.processEvents()
+
+        current_topics = ui.copy.editors['topics']
+        current_topics.setPlainText('小众耳饰')
+        APP.processEvents()
+        assert panel.topic_count_label.text() == '当前 1 个 · 偏少'
+        assert panel.candidate_topic_count_label.isHidden()
+
+        monkeypatch.setattr(QInputDialog, 'getItem', lambda *a: (_ for _ in ()).throw(AssertionError('should not prompt')))
+        plus = current_topics.plus_button
+        QTest.mousePress(plus, Qt.LeftButton)
+        assert plus.isDown()
+        ui.copy.refresh_editability()
+        current_topics.set_diff_topics({'小众耳饰'}, '#ffd7d7')
+        APP.processEvents()
+        assert plus.isVisible() and plus.isDown()
+        QTest.mouseRelease(plus, Qt.LeftButton)
+        APP.processEvents()
+        assert len(current_topics.names) == 2 and len(set(current_topics.names)) == 2
+        assert panel.topic_count_label.text() == '当前 2 个 · 偏少'
+
+        # Exhaust pool and ensure clicking + shows an info notice without duplicating.
+        notices = []
+        monkeypatch.setattr(QMessageBox, 'information', lambda *a: notices.append(a[2]))
+        while len(current_topics.names) < len(current_topics.suggestions):
+            current_topics.add_one()
+        full_count = len(current_topics.names)
+        current_topics.add_one()
+        assert len(current_topics.names) == full_count and notices
+
+        # Compare mode shows live count on candidate topics as well.
+        current_topics.setPlainText('小众耳饰, 日常通勤, 显白搭配')
+        assert ui.copy.flush()
+        jobs = CodexJobs(host.service)
+        batch = jobs.prepare(track, draft, settings(host.service))['id']
+        copy_round = jobs.start_round(batch, 'copy', fields=['topics'])
+        jobs.finish_round(copy_round['id'], result(jobs, copy_round, topics='小众耳饰, 气质耳环'))
+        panel.refresh()
+        panel.bulk_copy_ready(batch)
+        APP.processEvents()
+        assert panel.copy_mode == 'compare'
+        assert panel.topic_count_label.text() == '当前 3 个'
+        assert panel.candidate_topic_count_label.isVisible()
+        assert panel.candidate_topic_count_label.text() == '候选 2 个 · 偏少'
+        cand_plus = panel.candidates['topics'].plus_button
+        QTest.mousePress(cand_plus, Qt.LeftButton)
+        panel.status()
+        assert cand_plus.isDown()
+        QTest.mouseRelease(cand_plus, Qt.LeftButton)
+        APP.processEvents()
+        assert len(panel.candidates['topics'].names) == 3
+        assert panel.candidate_topic_count_label.text() == '候选 3 个'
+    finally:
+        settle(host)
+        window.close()
+        host.close_service()

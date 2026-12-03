@@ -95,7 +95,7 @@ class CopyWorkbench(QDialog):
             from .topic_ui import TopicEditor
             check = QCheckBox(LABELS[f]);scope_row.addWidget(check)
             check.setChecked(f in self.preferences['fields']); self.fields[f] = check
-            editor = TopicEditor(allow_add=not embedded) if f == 'topics' else QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
+            editor = TopicEditor(inline_add=embedded) if f == 'topics' else QPlainTextEdit(); editor.setTabChangesFocus(True); editor.setPlaceholderText('可直接编辑'+LABELS[f]); editor.setMinimumHeight(32 if embedded else 45)
             if f == 'title': editor.setMaximumHeight(32 if embedded else 75)
             if f == 'topics' and embedded:editor.setPlaceholderText('暂无话题，可通过“重新随机”获取')
             self.editors[f] = editor; editor.textChanged.connect(self.changed)
@@ -179,12 +179,17 @@ class CopyWorkbench(QDialog):
         self.save_button.hide()
         try:
             values = self.values()
-            revision = self.service.save(self.track, self.key, self.current['revision'], values, confirm_manual=True)
+            revision = self.service.save(self.track, self.key, self.current['revision'], values, keep_confirmed=True)
             self.current.update(values); self.current['revision'] = revision; self.dirty = False
-            confirmed = valid_copy(values)
-            self.save_status.setText('已保存并确认文案' if confirmed else '已保存 · 请补齐正文和有效标题')
-            if flow and hasattr(flow, 'panel') and confirmed:
-                flow.panel.show_current_copy()
+            from .content_audits import status
+            confirmed = self.library.db.submit(lambda c: status(c, self.key)['copy']).result()
+            if confirmed:
+                self.save_status.setText('已保存 · 已确认文案')
+            elif not valid_copy(values):
+                self.save_status.setText('已保存 · 请补齐正文和有效标题')
+            else:
+                self.save_status.setText('已保存')
+            if flow and hasattr(flow, 'panel'):
                 flow.schedule_refresh()
             if self.embedded and hasattr(self.owner, 'update_task_title'): self.owner.update_task_title(self.key, self.current['title'])
             return True
@@ -192,20 +197,6 @@ class CopyWorkbench(QDialog):
             from .operation_log import OperationLog
             OperationLog(self.library.db).record('文案保存','保存失败',str(exc),self.key, '错误')
             self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); self.save_button.show(); return False
-
-    def display_confirmed_candidate(self, current):
-        self.current.update(current)
-        if not self.dirty:
-            self.loading = True
-            try:
-                for field, editor in self.editors.items():
-                    editor.setPlainText(current[field])
-            finally:
-                self.loading = False
-            self.update_title_count()
-            self.save_status.setText('已保存并确认文案')
-        if self.embedded and hasattr(self.owner, 'update_task_title'):
-            self.owner.update_task_title(self.key, current['title'])
 
     def switch_task(self, *args, loaded=None):
         key = self.tasks.currentData()
@@ -227,7 +218,8 @@ class CopyWorkbench(QDialog):
         from .topics import Topics
         topic_service=Topics(self.library)
         self.topic_quantity.setValue(topic_service.quantity_range(self.track))
-        self.editors['topics'].set_suggestions([t['name'] for t in topic_service.list(self.track) if t['enabled']])
+        self.editors['topics'].set_suggestions([t['name'] for t in topic_service.list(self.track)
+                                                if t['enabled'] and (t['manual'] or t['source_count'])])
         self.loading = False; self.dirty = False
         p = detail['product']; features = p['features'] or '未填写'
         self.product_info.setText(p['name']+'\n商品 ID：'+p['external_id']+'\n特征：'+features[:80]+('…' if len(features)>80 else ''))

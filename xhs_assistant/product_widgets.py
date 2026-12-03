@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QStyledItemDelegate, QStyle, QStyleOptionViewItem
     QListWidgetItem, QLabel, QApplication)
 
 PRODUCT_ROLE = Qt.UserRole + 20
+PENDING_STATUSES_ROLE = Qt.UserRole + 21
 
 
 def thumbnail(path, size):
@@ -48,7 +49,8 @@ class ProductDelegate(QStyledItemDelegate):
         paths = data.get('paths', [])
         if not self.strip:
             edge=max(1,min(56,r.height(),r.width()))
-            self.draw_image(painter, QRect(r.x(),r.y()+(r.height()-edge)//2,edge,edge), paths[0] if paths else None)
+            self.draw_image(painter, QRect(r.x(),r.y()+(r.height()-edge)//2,edge,edge),
+                            paths[0] if paths else None, pending=bool(index.data(PENDING_STATUSES_ROLE)))
             r.adjust(edge+12, 0, 0, 0)
         painter.setPen(QColor('#172b4d'))
         title = painter.fontMetrics().elidedText(data['name'] or '未命名商品', Qt.ElideRight, max(0, r.width()))
@@ -76,15 +78,24 @@ class ProductDelegate(QStyledItemDelegate):
         painter.restore()
 
     @staticmethod
-    def draw_image(painter, rect, path):
+    def draw_image(painter, rect, path, *, pending=False):
         painter.fillRect(rect, QColor('#edf1f7'))
         pix = thumbnail(path, rect.width()) if path else QPixmap()
+        x, y = rect.x(), rect.y()
         if pix.isNull():
             painter.setPen(QColor('#52647d'))
             painter.drawText(rect, Qt.AlignCenter, '图片失效' if path else '暂无图片')
         else:
-            painter.drawPixmap(rect.x()+(rect.width()-pix.width())//2,
-                               rect.y()+(rect.height()-pix.height())//2, pix)
+            x += (rect.width()-pix.width())//2
+            y += (rect.height()-pix.height())//2
+            painter.drawPixmap(x, y, pix)
+        if pending:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QColor('#ffffff'))
+            painter.setBrush(QColor('#d92d20'))
+            painter.drawEllipse(QRect(x+1, y+1, 9, 9))
+            painter.restore()
 
 
 class ProductComboBox(QComboBox):
@@ -102,7 +113,7 @@ class ProductComboBox(QComboBox):
         self.results.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         layout.addWidget(self.results)
         self.empty = QLabel('没有匹配的商品'); layout.addWidget(self.empty)
-        self.search.textChanged.connect(self.filter_results)
+        self.search.textChanged.connect(lambda: self.filter_results())
         self.results.itemClicked.connect(self.choose)
         self.results.itemActivated.connect(self.choose)
         self.search.returnPressed.connect(lambda: self.choose(self.results.currentItem()))
@@ -130,22 +141,53 @@ class ProductComboBox(QComboBox):
         self.popup.hide()
         super().hidePopup()
 
-    def filter_results(self):
+    def set_pending_statuses(self, statuses_by_product):
+        changed = False
+        for i in range(self.count()):
+            statuses = statuses_by_product.get(self.itemData(i), '')
+            if statuses != (self.itemData(i, PENDING_STATUSES_ROLE) or ''):
+                self.setItemData(i, statuses, PENDING_STATUSES_ROLE)
+                changed = True
+        if changed:
+            self.update()
+            if self.popup.isVisible():
+                highlighted = self.results.currentItem()
+                self.filter_results(highlighted_id=highlighted.data(Qt.UserRole) if highlighted else None)
+
+    def filter_results(self, *, highlighted_id=None):
         text = self.search.text().strip().casefold()
         self.results.clear()
-        selected = None
+        matching = []
+        current = self.currentIndex()
         for i in range(self.count()):
             data = self.itemData(i, PRODUCT_ROLE)
-            if not data or (text and text not in (data['name']+' '+data['external_id']).casefold()):
-                continue
+            if data and (not text or text in (data['name']+' '+data['external_id']).casefold()):
+                statuses = self.itemData(i, PENDING_STATUSES_ROLE)
+                priority = (0 if i == current else 1) if statuses else 2
+                matching.append((priority, i, data, statuses))
+
+        matching.sort()
+        selected = None
+        prioritize_pending = highlighted_id is None and matching and matching[0][0] < 2
+        if highlighted_id is None:
+            highlighted_id = self.currentData()
+        for _, i, data, statuses in matching:
+            product_id = self.itemData(i)
             item = QListWidgetItem(self.itemText(i))
-            item.setData(Qt.UserRole, self.itemData(i)); item.setData(PRODUCT_ROLE, data)
-            item.setToolTip(data['name']+'\nID：'+data['external_id'])
+            item.setData(Qt.UserRole, product_id); item.setData(PRODUCT_ROLE, data)
+            tooltip = data['name']+'\nID：'+data['external_id']
+            if statuses:
+                item.setData(PENDING_STATUSES_ROLE, statuses)
+                item.setData(Qt.AccessibleDescriptionRole, statuses)
+                tooltip += '\n'+statuses
+            item.setToolTip(tooltip)
             self.results.addItem(item)
-            if i == self.currentIndex(): selected = item
+            if product_id == highlighted_id:
+                selected = item
         self.empty.setVisible(self.results.count() == 0)
         if selected: self.results.setCurrentItem(selected)
         elif self.results.count(): self.results.setCurrentRow(0)
+        if prioritize_pending: self.results.scrollToTop()
 
     def choose(self, item):
         if item is None: return
@@ -158,10 +200,10 @@ class ProductComboBox(QComboBox):
     def paintEvent(self, event):
         if self.currentIndex() < 0 or not self.currentData(PRODUCT_ROLE):
             return super().paintEvent(event)
-        painter = QPainter(self)
-        combo = QStyleOptionComboBox(); self.initStyleOption(combo)
-        self.style().drawComplexControl(QStyle.CC_ComboBox, combo, painter, self)
-        option = QStyleOptionViewItem(); option.initFrom(self)
-        option.rect = self.style().subControlRect(QStyle.CC_ComboBox, combo, QStyle.SC_ComboBoxEditField, self)
-        option.widget = self
-        self.delegate.paint(painter, option, self.model().index(self.currentIndex(), self.modelColumn()))
+        with QPainter(self) as painter:
+            combo = QStyleOptionComboBox(); self.initStyleOption(combo)
+            self.style().drawComplexControl(QStyle.CC_ComboBox, combo, painter, self)
+            option = QStyleOptionViewItem(); option.initFrom(self)
+            option.rect = self.style().subControlRect(QStyle.CC_ComboBox, combo, QStyle.SC_ComboBoxEditField, self)
+            option.widget = self
+            self.delegate.paint(painter, option, self.model().index(self.currentIndex(), self.modelColumn()))

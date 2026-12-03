@@ -128,7 +128,7 @@ class QianfanWidget(QWidget):
             reply = QMessageBox.question(
                 self,
                 '暂停自动采集',
-                '暂停后每天 12:00 将不再自动采集昨日商品笔记。\n\n确定要暂停自动采集吗？',
+                '暂停后每天 12:00 将不再自动采集昨日商品笔记和蓝链笔记。\n\n确定要暂停自动采集吗？',
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -170,7 +170,7 @@ class QianfanWidget(QWidget):
             return
         try:
             self.job = edge.enqueue(target, settings)
-            self.job['accepted'] = bool(settings.get('accepted')) and target == yesterday()
+            self.job['accepted'] = bool(settings.get('accepted'))
             self.job['library'] = self.host.service
             self.status.setText(f'正在读取 {target} 的千帆数据…')
         except (OSError, ValueError) as exc:
@@ -193,18 +193,26 @@ class QianfanWidget(QWidget):
             try:
                 result = (json.loads(result_path.read_text(encoding='utf-8')) if result_path.exists()
                           else {'reason': '等待 Edge 扩展超时。'})
+                verified = result.get('verified') is True
+                reason = result.get('reason', '')
+                goods_verified = result.get('goodsVerified') is True
+                if job.get('includeNormal') and verified and result.get('includesNormal') is not True:
+                    goods_verified = True
+                    verified = False
+                    reason = '请在 Edge 扩展管理页重载小红书助手扩展，再重新采集。'
                 if job['accepted']:
                     count = Qianfan(job['library']).ingest(job['target'], result.get('actual', ''), result.get('entries', []),
-                                                  verified=result.get('verified') is True, reason=result.get('reason', ''))
+                                                  verified=verified, reason=reason, goods_verified=goods_verified)
                 self.refresh()
                 if job['accepted']:
-                    if result.get('verified') is True and result.get('actual') == job['target'] and not result.get('reason'):
-                        self.status.setText(f"已登记 {job['target']} 的 {count} 篇商品笔记")
+                    if verified and result.get('actual') == job['target'] and not reason:
+                        self.status.setText(f"已登记 {job['target']} 的 {count} 篇商品笔记和蓝链笔记")
+                    elif goods_verified and result.get('actual') == job['target']:
+                        self.status.setText(f"已登记 {count} 篇商品笔记 · {reason or '普通笔记待补采。'}")
                     else:
-                        self.status.setText(result.get('reason') or '采集范围未通过核验。')
+                        self.status.setText(reason or '采集范围未通过核验。')
                 else:
-                    entries = result.get('entries', [])
-                    reason = result.get('reason')
+                    entries = [row for row in result.get('entries', []) if row.get('kind', 'goods') == 'goods']
                     if entries:
                         self.show_preview(entries)
                         self.status.setText(reason or f"预览 · {len(entries)} 篇")
@@ -326,14 +334,19 @@ class QianfanWidget(QWidget):
         query = self.search.text().strip()
         identity = note_identity(query)
         terms = (identity or query).casefold().split()
-        ledger = library.query('''SELECT n.*, GROUP_CONCAT(p.product_id, '、') AS products
+        ledger = library.query('''SELECT n.*, GROUP_CONCAT(p.product_id, '、') AS products,
+            CASE WHEN b.note_id IS NULL THEN '商品笔记' ELSE '蓝链笔记' END AS note_type
             FROM qianfan_notes n JOIN qianfan_products p ON p.note_id=n.id
+            LEFT JOIN qianfan_blue_links b ON b.note_id=n.id
             GROUP BY n.id ORDER BY n.published_at DESC, n.id''')
         ledger = [row for row in ledger if all(term in ' '.join(str(v) for v in row.values()).casefold() for term in terms)]
         self.table.setRowCount(len(ledger))
         for index, row in enumerate(ledger):
             for col, key in enumerate(('title', 'id', 'account_name', 'products', 'published_at', 'draft_id')):
-                self.table.setItem(index, col, QTableWidgetItem(str(row[key] or '')))
+                item = QTableWidgetItem(str(row[key] or ''))
+                if col == 0:
+                    item.setToolTip(row.get('note_type', '商品笔记'))
+                self.table.setItem(index, col, item)
         settings = self.settings()
         self._sync_auto_collect_button(settings)
         parts = [f'{len(ledger)} 篇', f'欠采 {len(absent)} 天']

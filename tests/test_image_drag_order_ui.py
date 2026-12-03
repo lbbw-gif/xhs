@@ -127,12 +127,16 @@ def test_compact_toolbar_at_small_and_large_sizes(workspace):
         window.showNormal();window.resize(width,860);APP.processEvents()
         tools=panel.image_more.parentWidget()
         buttons={b.text():b for b in tools.findChildren(QPushButton)}
-        ordered=[buttons[t] for t in ('放大对比','随机图片','图片管理')]
+        ordered=[buttons[t] for t in ('放大对比','随机图片','查看来源','图片管理')]
         positions=[b.mapTo(tools,QPoint(0,0)) for b in ordered]
         assert all(tools.rect().contains(b.mapTo(tools,b.rect().bottomRight())) for b in ordered)
+        viewport=panel.stage_scroll.viewport()
+        assert ordered[-1].mapTo(viewport,ordered[-1].rect().bottomRight()).x()<viewport.width()
         assert positions==sorted(positions,key=lambda p:p.x())
         assert len({p.y() for p in positions})==1
-        assert all(0<=positions[i+1].x()-positions[i].x()-ordered[i].width() for i in range(len(ordered)-1))
+        assert all(button.width() >= button.sizeHint().width() for button in ordered)
+        gaps=[positions[i+1].x()-positions[i].x()-ordered[i].width() for i in range(len(ordered)-1)]
+        assert min(gaps)>=10 and max(gaps)-min(gaps)<=2
 
 
 def test_edge_scroll_indicator_and_stale_drop():

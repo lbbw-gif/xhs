@@ -60,7 +60,7 @@ def test_random_empty_invalid_repeat_and_stale_preview(setup):
 
 def test_restart_backup_rules_and_sources(setup, tmp_path):
     lib, s, track, _, _, keys = setup; key = keys[0]
-    prefs = s.preferences(track); prefs['mode'] = 'separate'; prefs['prompts']['body'] = '保持原文'
+    prefs = s.preferences(track); prefs['mode'] = 'separate'; prefs['fields'] = ['title', 'body']
     s.save_preferences(track, prefs)
     s.adopt_reference(track, key, 1, s.random_preview(track, list(FIELDS)))
     s.save(track, key, 2, {'body': '保存的正文'})
@@ -71,7 +71,7 @@ def test_restart_backup_rules_and_sources(setup, tmp_path):
         try:
             new = Copywriting(Library(r)); state = new.get(track, key)
             assert state['current']['body'] == '保存的正文' and len(state['history']) == 3
-            assert new.preferences(track)['prompts']['body'] == '保持原文'
+            assert new.preferences(track) == {'mode': 'separate', 'fields': ['title', 'body']}
         finally: r.close()
 
 

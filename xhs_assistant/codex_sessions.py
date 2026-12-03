@@ -31,9 +31,11 @@ def save(c,state):
 
 
 def profile(payload,config):
-    from .content_policies import IMAGE_POLICY,TOPIC_POLICY
-    raw=dict(version=1,model=config['model'],effort=config['effort'],cli=config.get('codex',''),
-             prompts=payload['prompts'],manual=payload.get('manual',False),image_policy=IMAGE_POLICY,topic_policy=TOPIC_POLICY)
+    from .content_policies import COPY_POLICY,IMAGE_POLICY,TOPIC_POLICY,creative_policy_fingerprint_data
+    from .codex_runtime import _IMAGE_ROUND_FLOW
+    raw=dict(version=2,model=config['model'],effort=config['effort'],cli=config.get('codex',''),
+             manual=payload.get('manual',False),copy_policy=COPY_POLICY,image_policy=IMAGE_POLICY,topic_policy=TOPIC_POLICY,
+             creative_policy=creative_policy_fingerprint_data(),image_round_flow=_IMAGE_ROUND_FLOW)
     return hashlib.sha256(json.dumps(raw,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
 

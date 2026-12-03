@@ -95,12 +95,17 @@ _IMAGE_GUIDANCE_RULE = ('image_guidance 是用户为本轮 target 预先填写�
                         '按指导做明确要求的局部调整，其余部分沿用本轮创作设置和默认保留规则。'
                         '保持商品参考的准确性及原图的人脸露出范围。与本轮重做意见 feedback 冲突时，以 feedback 为准。'
                         '把实际要做的调整写入本轮图像工具指令。')
-_IMAGE_ROUND_FLOW = '''看完本轮附图，把商品替换、保留项和获准的变化直接写入同一次图像工具调用。
+_IMAGE_ROUND_FLOW = '''看完本轮附图，把商品替换、必做创作变化和保留项直接写入同一次图像工具调用。
 以当前 target 原图为准，保留人脸露出范围，原图被遮挡或在画外的脸部继续遮挡或留在画外。原图未露五官就保持不露脸；只露半脸、侧脸或局部时，只呈现原图可见的部位，不补全另一侧或缺失的五官。全脸可见时，按本轮人物选项保留或替换可见外观。
-拍摄档位允许调整姿势、朝向、机位或景别时，也要维持这个露出范围。不要为了沿用身份、换模特、展示耳饰或匹配上传照而让人物转向镜头、移开遮挡或扩大取景来露出更多人脸。上传模特图只提供原图可见部位的外观，不提供露脸角度或构图。把本轮原图具体可见和需继续遮住的部位写进图像工具指令。
+拍摄档位允许调整姿势、朝向、机位或景别时，也要维持这个露出范围。不要为了沿用身份、换模特、展示耳饰或匹配上传照而让人物转向镜头、移开遮挡或扩大取景来露出更多人脸。上传模特图只提供原图可见部位的外观，不提供露脸角度、姿势、穿搭或构图。把本轮原图具体可见和需继续遮住的部位写进图像工具指令。
 方案只写进工具指令，不另外发送进度消息、方案草稿或附图复述。
-出图后直接返回规定的交接 JSON。不要为了自检重新读取、展示或分析成图，不返回附图观察或质量判断。旧会话中的生成后检查规则本轮停用。
+出图后直接返回规定的交接 JSON：当本轮启用了拍摄、背景或人物创作变化时，在 creative_plan 中简明记录本次实际写入图像工具的机位变化、逐项背景／元素改写，以及清晰人脸的逐人／跨格换脸或上传模特替换要点与露脸维持情况（只记录本轮适用内容，不超过 300 字）；未启用创作变化时填 null。不要为了自检重新读取、展示或分析成图，不返回附图观察或质量判断。旧会话中的生成后检查规则本轮停用。
 '''
+
+
+def _is_reshoot(payload):
+    options = payload.get('image_creative')
+    return bool(options and (options.get('camera') or options.get('background')))
 
 
 def schema(image_count=None,kind=None):
@@ -118,6 +123,8 @@ def schema(image_count=None,kind=None):
         if image_count is not None:
             props['visual_observations'].update(minItems=image_count,maxItems=image_count,
                 description=f'按本轮附图顺序逐张返回，必须恰好 {image_count} 条非空观察；每条只对应一张，禁止合并多图。')
+    else:
+        props['creative_plan'] = dict(type=['string', 'null'])
     props['image_status'] = dict(type='string',enum=['not_requested','generated','unavailable','failed'])
     for field in ('image_path','image_tool','image_error'):
         props[field] = dict(type=['string','null'])
@@ -167,24 +174,35 @@ def prompt(payload, root):
         policy+=f'附图 {i}：{role}，文件 {item["path"]}。\n'
     if payload['kind'] == 'copy':
         from .content_policies import COPY_POLICY
-        policy += '''本轮只改文案，禁止生成图片。image_status=not_requested，image_path/image_tool/image_error=null。
+        from .title_policy import RULE as TITLE_RULE
+        policy += f'''本轮只改文案，禁止生成图片。image_status=not_requested，image_path/image_tool/image_error=null。
 有 candidate 时以候选为基础落实 feedback，否则以 values 为基础改写。仅改 fields 指定字段；其余字段逐字返回 values。
-标题最多20字。参考 prompts 各字段要求以及商品参考图。feedback_applied 简述落实情况。
+标题长度上限 20（{TITLE_RULE}）。优先依据原始商品参考图判断外观，结合商品标题（过滤引流词）落实统一规则。feedback_applied 简述落实情况。
 '''
         policy+='\n'+COPY_POLICY+'\n'
         if 'topics' in payload['fields']:
             from .content_policies import TOPIC_POLICY
             policy+='\n'+TOPIC_POLICY+'\n'
     else:
-        policy += '''values 是本轮的文案快照，原样返回 title/body/topics。仅按本轮图片要求处理图片，仅调用原生 image_gen/image_generation 一次。
-以 target 原图为编辑基础，按 instructions 和 feedback 修改；商品参考图决定商品外观与结构。
-无商品的手动笔记按指令编辑 target。不得用绘图代码代替，不重试或二次调用。
-成功 image_status=generated，image_tool 填实际工具名；image_path 仅在工具明确返回真实路径时填写，否则填 null，禁止猜测或手写随机文件名。
-无工具用 unavailable，失败用 failed 并说明 image_error，不编造路径。允许的隔离参考文件如下：
-'''
+        reshoot = _is_reshoot(payload)
+        base_mode = (
+            '以 target 最初原图为风格与构图参考、结合商品参考图重新生成一张全新实拍成片，按本轮图片创作设置、instructions 和 feedback 执行；商品参考图决定商品外观与结构。'
+            if reshoot else
+            '以 target 原图为编辑基础，按 instructions 和 feedback 修改；商品参考图决定商品外观与结构。'
+        )
+        policy += (
+            'values 是本轮的文案快照，原样返回 title/body/topics。仅按本轮图片要求处理图片，仅调用原生 image_gen/image_generation 一次。\n'
+            + base_mode + '\n'
+            '无商品的手动笔记按指令编辑 target。不得用绘图代码代替，不重试或二次调用。\n'
+            '成功 image_status=generated，image_tool 填实际工具名；image_path 仅在工具明确返回真实路径时填写，否则填 null，禁止猜测或手写随机文件名。\n'
+            '无工具用 unavailable，失败用 failed 并说明 image_error，不编造路径。允许的隔离参考文件如下：\n'
+        )
         if not payload.get('image_creative'):
-            policy+='保留原图人物、姿态、服装、背景、构图和光照，只修改目标商品及必要局部衔接，并清理可见水印和品牌标识。\n'
-        policy+='本轮 target 是未经本应用 AI 修改的最初底图。重做仍从该原图结合参考和 feedback 重新编辑，不在先前 AI 成品上累计修改。即使会话历史中有成品，也不能把它作为编辑底图；图像工具支持文件路径引用时，明确使用本轮 target 和 references 的路径，不用最近生成图代替。\n'
+            policy+='普通轮次保留原图人物、姿态、服装、背景、构图和光照，只修改目标商品及必要局部衔接，并清理可见水印和品牌标识。这些锁定属于默认局部修图规则。若轮次带有 image_creative 创作设置（包括拍摄、背景非不变，或人物选择生成新模特／使用上传模特，即 person 为 new／uploaded），以该轮创作规则覆盖相应锁定，包括换人时的原人物身份与面部像素。\n'
+        if reshoot:
+            policy+='本轮 target 是未经本应用 AI 修改的最初原图。重做仍从该原图结合参考、本轮创作设置和 feedback 重新生成，不在先前 AI 成品上累计修改。即使会话历史中有成品，也不能把它作为输入底图；图像工具支持文件路径引用时，明确使用本轮 target 和 references 的路径，不用最近生成图代替。\n'
+        else:
+            policy+='本轮 target 是未经本应用 AI 修改的最初底图。重做仍从该原图结合参考和 feedback 重新编辑，不在先前 AI 成品上累计修改。即使会话历史中有成品，也不能把它作为编辑底图；图像工具支持文件路径引用时，明确使用本轮 target 和 references 的路径，不用最近生成图代替。\n'
         policy += '''本轮工具只调用一次；如果工具输出没有路径，保留真实工具名并说明缺失，由软件核验本轮会话的新文件，不得重试。
 '''
         if not payload.get('manual'):
@@ -216,16 +234,33 @@ def session_prompt(payload,root,include_rules,limit=5):
         scope = '最多五篇不同笔记' if limit else '不同笔记'
         prefix=(f'本会话供{scope}复用以下通用规则。按每轮 kind 选择对应阶段，不能同时执行两个阶段。\n'
                 '商品、原文、附图和用户特殊要求以每轮新输入为准；禁止串用历史其他笔记的资料和成品。\n'
-                +'\n\n'.join(sections)+'\n共用字段改写要求：\n'+json.dumps(payload['prompts'],ensure_ascii=False,indent=2)+'\n\n')
+                +'\n\n'.join(sections)+'\n\n')
     current={k:v for k,v in payload.items() if k!='prompts'}
-    phase=('本轮只改 fields 指定文案字段，禁止出图。' if payload['kind']=='copy' else
-           '本轮只编辑指定 target 一张图，文案逐字保留；使用最初原图，不在历史成品上累计修改；原生图像工具最多调用一次，不重试。image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。'
-           '逐图指导只读取本轮的 image_guidance，缺少该字段时沿用本轮常规规则。')
+    options = payload.get('image_creative') or {}
+    reshoot = payload['kind']=='image' and _is_reshoot(payload)
+    if payload['kind']=='copy':
+        from .title_policy import RULE as TITLE_RULE
+        phase=f'本轮只改 fields 指定文案字段，禁止出图。标题长度上限 20（{TITLE_RULE}）。'
+    elif reshoot:
+        phase=('本轮以最初 target 原图为风格与构图参考、结合商品参考重新生成指定槽位的一张全新实拍成片（非局部修图，覆盖默认局部修图锁定，包括换人时对原人物身份与面部像素的锁定），文案逐字保留；不在历史成品上累计修改；原生图像工具最多调用一次，不重试。'
+               'image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。'
+               '逐图指导只读取本轮的 image_guidance，缺少该字段时沿用本轮创作设置。')
+    elif payload['kind']=='image' and options.get('person') in ('new', 'uploaded'):
+        phase=('本轮单独换人，以指定槽位的最初 target 原图处理商品替换及所选人物方案。锁定原机位、构图、背景与主体发型穿搭，覆盖对原人物身份与面部像素的默认锁定。'
+               '文案逐字保留，不在历史成品上累计修改，原生图像工具最多调用一次，不重试。'
+               'image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。'
+               '逐图指导只读取本轮的 image_guidance，缺少该字段时沿用本轮创作设置。')
+    else:
+        phase=('本轮只编辑指定 target 一张图，文案逐字保留；使用最初原图，不在历史成品上累计修改；原生图像工具最多调用一次，不重试。'
+               'image_path 只填工具明确返回的真实路径，否则填 null，禁止猜测文件名；程序负责实际文件归档和交接清单。'
+               '逐图指导只读取本轮的 image_guidance，缺少该字段时沿用本轮常规规则。')
     if payload['kind']=='copy':
         from .content_policies import COPY_POLICY
         phase+='\n'+COPY_POLICY
+        if 'topics' in payload['fields']:
+            from .content_policies import TOPIC_POLICY
+            phase+='\n'+TOPIC_POLICY
     elif not payload.get('manual'):
-        options=payload.get('image_creative')
         if options:
             from .content_policies import creative_image_policy
             phase+='\n'+creative_image_policy(options,payload['source_display_size'])

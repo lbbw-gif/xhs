@@ -6,16 +6,35 @@ from .topics import clean_body
 from .field_sampling import allowed
 
 
-def choose_sources(references, fields, previous=None):
+def prefer_unused(pool, previous_id=None, recent_notes=None):
+    """Order shuffled candidates: outside recent window -> oldest in window -> exact previous."""
+    items = list(pool)
+    random.shuffle(items)
+    rank = {}
+    for index, note_id in enumerate(recent_notes or ()):
+        if note_id and note_id not in rank:
+            rank[note_id] = index
+
+    def priority(record):
+        if previous_id is not None and record['id'] == previous_id:
+            return (2, 0)
+        if record['note_id'] in rank:
+            return (1, -rank[record['note_id']])
+        return (0, 0)
+
+    items.sort(key=priority)
+    return items
+
+
+def choose_sources(references, fields, previous=None, recent=None):
     previous = previous if isinstance(previous,dict) else {}
+    recent = recent if isinstance(recent,dict) else {}
     pools = {}
     for field in fields:
         pool=[r for r in references if allowed(r,field) and
               ((json.loads(r['images']) and all(Path(p).is_file() for p in r.get('paths',[])))
                if field=='images' else clean_body(r[field]) if field=='body' else r[field].strip())]
-        random.shuffle(pool)
-        pool.sort(key=lambda r:r['id']==previous.get(field))
-        pools[field]=pool
+        pools[field]=prefer_unused(pool, previous.get(field), recent.get(field))
     def solve(index, used, chosen):
         if index==len(fields):return chosen
         field=fields[index]

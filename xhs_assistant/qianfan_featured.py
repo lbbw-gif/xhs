@@ -34,7 +34,9 @@ class FeaturedLedger:
             local = {}
             for product_id, note_id in conn.execute('''
                 SELECT p.product_id, p.note_id FROM qianfan_products p
-                JOIN qianfan_notes n ON n.id = p.note_id ORDER BY p.product_id, p.note_id
+                JOIN qianfan_notes n ON n.id = p.note_id
+                WHERE NOT EXISTS(SELECT 1 FROM qianfan_blue_links b WHERE b.note_id=n.id)
+                ORDER BY p.product_id, p.note_id
             '''):
                 local.setdefault(product_id, []).append(note_id)
             priority = []

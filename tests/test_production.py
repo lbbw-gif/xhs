@@ -360,6 +360,186 @@ def test_qianfan_recollect_repairs_only_legacy_misread_account(setup, monkeypatc
         {'account_id': entry['account_id'], 'account_name': entry['account_name']}]
 
 
+def test_qianfan_small_title_edit_accepts_short_word_change_but_not_just_the_product_type():
+    from xhs_assistant.qianfan import small_title_edit
+
+    assert small_title_edit('红色方形耳钉', '复古方形耳钉')
+    assert not small_title_edit('星星耳扣', '月亮耳扣')
+
+
+@pytest.mark.parametrize('title,author,duplicate,accepted', [
+    ('这对银色星星耳扣戴上特别显脸小', '测试作者', False, True),
+    ('这对银色星星耳扣戴上真的显脸小', '测试作者', False, True),
+    ('这款银色星星耳扣戴上真的显脸小', '测试作者', False, True),
+    ('耳洞打多了真的会破财吗', '测试作者', False, False),
+    ('这对银色星星耳扣戴上特别显脸小', '不同账号', False, False),
+    ('这对银色星星耳扣戴上真的显脸小', '测试作者', True, False),
+    ('这对银色星星耳扣戴上特别显脸小', '测试作者', 'near', True),
+])
+def test_qianfan_only_registers_blue_links_with_unique_local_draft(setup, monkeypatch, title, author, duplicate, accepted):
+    from datetime import date
+    from xhs_assistant import qianfan
+    from xhs_assistant.mobile_distribution import ACCOUNTS
+    from xhs_assistant.qianfan_ads import QianfanAds
+    from xhs_assistant.qianfan_featured import FeaturedLedger
+
+    library, production, track, _, product, _ = setup
+    drafts = create(production, track, product, 2 if duplicate else 1)
+    product_id, note_id, goods_id = 'a'*24, 'b'*24, 'c'*24
+    target = '2026-11-20'
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date.fromisoformat(target))
+    local_title = '这对银色星星耳扣戴上特别显脸小✨'
+    snapshot = {'product': {'external_id': product_id}, 'copy': {'title': local_title}}
+    library.db.set(ACCOUNTS, json.dumps([{'id': 'phone', 'platform_name': '测试作者', 'platform_id': '1234'}]))
+
+    def seed(c):
+        for index, draft in enumerate(drafts):
+            version_title = local_title.replace('特别', '真的') if index and duplicate == 'near' else local_title
+            qianfan.record_dispatch(c, draft, 'v1', '1234', product_id, version_title,
+                                    '2026-11-19T22:00:00+08:00', json.dumps(snapshot))
+
+    library.db.submit(seed).result()
+    entry = dict(id=note_id, account_name=author, title=title, published_at=target+'T10:00:00',
+                 kind='blue_link', products=[])
+    # Despite the ISO date, this timestamp is on 21 November in Beijing.
+    wrong_day = dict(entry, id='d'*24, published_at='2026-11-20T21:00:00-05:00')
+    goods = dict(id=goods_id, account_name='测试作者', title='普通商品笔记', published_at=entry['published_at'],
+                 products=[product_id])
+    ledger = qianfan.Qianfan(library)
+    assert ledger.ingest(target, target, [goods, entry], goods_verified=True, reason='普通笔记待补采') == 1
+    assert library.query('SELECT state FROM qianfan_runs') == [{'state': 'goods_only'}]
+    assert library.query('SELECT note_id FROM qianfan_blue_links') == []
+    assert library.query('SELECT id FROM qianfan_ordinary_candidates') == []
+    for _ in range(2):
+        assert ledger.ingest(target, target, [goods, entry, wrong_day], verified=True) == 1 + accepted
+    assert library.query('SELECT note_id FROM qianfan_blue_links') == ([{'note_id': note_id}] if accepted else [])
+    assert {row['id'] for row in library.query('SELECT id FROM qianfan_notes')} == (
+        {goods_id, note_id} if accepted else {goods_id})
+    receipts = library.query('SELECT draft_id,evidence FROM publication_records')
+    if accepted:
+        receipt, = receipts
+        assert receipt['draft_id'] == drafts[0]
+        assert json.loads(receipt['evidence'])['message'] == '千帆蓝链笔记已确认'
+        promoted, = QianfanAds(library).ledger_entries(search=note_id)
+        assert promoted['product_id'] == product_id
+    else:
+        assert receipts == []
+    run = FeaturedLedger(library).start()
+    featured = library.query('SELECT local_notes FROM qianfan_featured_runs WHERE id=?', (run['id'],))
+    assert json.loads(featured[0]['local_notes']) == {product_id: [goods_id]}
+
+
+@pytest.mark.parametrize('second_draft', [False, True])
+def test_qianfan_goods_match_takes_priority_over_same_title_ordinary_note(setup, monkeypatch, second_draft):
+    from datetime import date
+    from xhs_assistant import qianfan
+
+    library, production, track, _, product, _ = setup
+    drafts = create(production, track, product, 2 if second_draft else 1)
+    target = '2026-11-20'
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date.fromisoformat(target))
+    product_id, goods_id, ordinary_id = 'a'*24, 'b'*24, 'c'*24
+    title = '红色方形耳钉'
+
+    def seed(c):
+        for index, draft in enumerate(drafts):
+            sent_title = '复古方形耳钉' if index else title
+            snapshot = {'product': {'external_id': product_id}, 'copy': {'title': sent_title}}
+            qianfan.record_dispatch(c, draft, 'v1', 'nickname:测试作者', product_id, sent_title,
+                                    '2026-11-20T08:00:00+08:00', json.dumps(snapshot))
+
+    library.db.submit(seed).result()
+    goods = dict(id=goods_id, account_name='测试作者', title=title, published_at=target+'T10:00:00',
+                 products=[product_id])
+    ordinary = dict(goods, id=ordinary_id, kind='blue_link', products=[])
+    ledger = qianfan.Qianfan(library)
+    expected = [{'id': goods_id, 'draft_id': drafts[0]}]
+    if second_draft:
+        expected.append({'id': ordinary_id, 'draft_id': drafts[1]})
+    for _ in range(2):
+        assert ledger.ingest(target, target, [ordinary, goods], verified=True) == len(expected)
+        assert library.query('SELECT id,draft_id FROM qianfan_notes ORDER BY id') == expected
+        assert len(library.query('SELECT id FROM publication_records')) == len(expected)
+
+
+def test_qianfan_ordinary_note_is_reconciled_when_dispatch_arrives_after_collection(setup, monkeypatch):
+    from datetime import date
+    from xhs_assistant import qianfan
+    from xhs_assistant.mobile_distribution import MobileDistribution
+
+    library, production, track, _, product, _ = setup
+    draft, = create(production, track, product)
+    target = '2026-11-20'
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: date.fromisoformat(target))
+    title = '红色方形耳钉'
+    note_id, product_id = 'a'*24, 'b'*24
+    entry = dict(id=note_id, account_id='1234', account_name='只有普通笔记的作者',
+                 title=title, published_at=target+'T10:00:00', kind='blue_link', products=[])
+    assert qianfan.Qianfan(library).ingest(target, target, [entry], verified=True) == 0
+    assert library.query('SELECT id FROM qianfan_ordinary_candidates') == [{'id': note_id}]
+    assert library.query('SELECT id FROM qianfan_notes') == []
+    assert library.query('SELECT state,count FROM qianfan_runs') == [{'state': 'complete', 'count': 0}]
+
+    distribution = MobileDistribution(library)
+    phone = distribution.save_account('测试手机')
+    distribution.bind_qianfan(phone['id'], nickname=entry['account_name'])
+    phone, = distribution.accounts()
+    assert phone['platform_id'] == '1234'
+
+    snapshot = {'product': {'external_id': product_id}, 'copy': {'title': title}}
+    for _ in range(2):
+        library.db.submit(lambda c: distribution._record_qianfan_dispatch(
+            c, draft, 'v1', phone, product_id, snapshot, target+'T08:00:00+08:00')).result()
+    assert library.query('SELECT note_id FROM qianfan_blue_links') == [{'note_id': note_id}]
+    assert library.query('SELECT id,draft_id FROM qianfan_notes') == [{'id': note_id, 'draft_id': draft}]
+    assert library.query('SELECT id FROM qianfan_ordinary_candidates') == []
+    assert len(library.query('SELECT id FROM publication_records')) == 1
+
+
+@pytest.mark.parametrize('previous_version', [33, 34, 35])
+def test_qianfan_migration_rechecks_old_coverage_without_losing_goods(setup, tmp_path, monkeypatch, previous_version):
+    from contextlib import closing
+    from datetime import datetime
+    from xhs_assistant import qianfan
+    from xhs_assistant.qianfan_edge import due
+
+    library, *_ = setup
+    target = qianfan.START
+    day = target.isoformat()
+    moment = datetime.fromisoformat('2026-11-14T13:00:00+08:00')
+    monkeypatch.setattr(qianfan, 'yesterday', lambda: target)
+    monkeypatch.setattr(qianfan, 'now', lambda: moment.isoformat())
+    note = dict(id='a'*24, account_name='测试作者', title='商品笔记', published_at=day+'T10:00:00',
+                products=['b'*24])
+    qianfan.Qianfan(library).ingest(day, day, [note], verified=True)
+    copied = tmp_path/'legacy-coverage'
+    copied.mkdir()
+
+    def snapshot(c):
+        with closing(sqlite3.connect(copied/'xhs.sqlite3')) as backup:
+            c.backup(backup)
+            with backup:
+                backup.execute('DROP TABLE qianfan_ordinary_candidates')
+                if previous_version == 33:
+                    backup.execute('DROP TABLE qianfan_blue_links')
+                backup.execute(f'PRAGMA user_version={previous_version}')
+
+    library.db.submit(snapshot).result()
+    runtime = Runtime(copied)
+    try:
+        restored = Library(runtime)
+        assert restored.query('SELECT state,count FROM qianfan_runs') == [{'state': 'goods_only', 'count': 1}]
+        assert restored.db.submit(lambda c: qianfan.missing(c, target)).result() == [target]
+        assert restored.db.submit(lambda c: qianfan.statistics(c, note['products'][0])).result() == (1, None, False)
+        assert restored.db.submit(lambda c: due(c, moment)).result() == target
+        qianfan.Qianfan(restored).ingest(day, day, [note], verified=True)
+        assert restored.db.submit(lambda c: qianfan.missing(c, target)).result() == []
+        assert restored.db.submit(lambda c: qianfan.statistics(c, note['products'][0])).result() == (1, day, True)
+        assert restored.db.submit(lambda c: due(c, moment)).result() is None
+    finally:
+        runtime.close()
+
+
 def test_qianfan_recollect_keeps_linked_legacy_row_and_saves_other_notes(setup, monkeypatch):
     from datetime import date
     from xhs_assistant import qianfan

@@ -9,11 +9,11 @@ from xhs_assistant.storage import Runtime
 from content_fixtures import live_ready, reviewed
 
 
-def test_confirm_delete_source_from_current_copy(tmp_path):
+def test_view_text_sources_and_remove_from_library(tmp_path, monkeypatch):
     from test_production_ui import APP, seed, settle
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtWidgets import QCheckBox, QDialog, QMessageBox
     from xhs_assistant.app import MainWindow
+    from xhs_assistant.importers import Candidate
 
     w=MainWindow(Runtime(tmp_path/'data'))
     host=w.library
@@ -21,34 +21,56 @@ def test_confirm_delete_source_from_current_copy(tmp_path):
     try:
         track,_,product,_=seed(host,tmp_path)
         key=ui.service.create_plan(ui.service.preview(track,product,'boost',None,1))[0]
+        source=Copywriting(host.service).get(track,key)['sources']['title']
+        newer=host.service.save_note(track,source['note_id'],source['id'],'其他标题','其他正文','','')
+        host.service.import_items(track,[Candidate('note','body','另篇标题','另篇正文',
+            source_key='body',fingerprint='v1')])
+        body_note=next(note for note in host.service.list_notes(track) if note['external_id']=='body')
+        body,=host.service.note_versions(body_note['id'])
+        host.service.db.submit(lambda c: c.execute(
+            "UPDATE copy_drafts SET sources=json_set(sources,'$.body',?),body=? WHERE draft_id=?",
+            (body['id'], body['body'], key))).result()
+        host.refresh_all(track);settle(host)
         ui.reload(key);settle(host)
         host.navigate('任务编排')
         w.show()
         APP.processEvents()
         command=ui.content_flow.panel.source_actions['title']
         assert command.isEnabled()
-        original=ui.copy.current['title']
-        source=ui.copy.state['sources']['title']
-
-        def choose(caption):
-            dialog=APP.activeModalWidget()
-            assert isinstance(dialog,QMessageBox)
-            next(b for b in dialog.buttons() if b.text()==caption).click()
-
-        QTimer.singleShot(0,lambda:choose('取消'))
-        command.trigger()
-        assert ui.copy.editors['title'].toPlainText()==original
-        QTimer.singleShot(0,lambda:choose('永久删除并清空'))
-        command.trigger()
+        with monkeypatch.context() as patch:
+            patch.setattr(ui.copy,'flush',lambda:False)
+            command.click()
+            assert host.navigation.current=='任务编排'
+        ui.content_flow.panel.source_actions['body'].click()
         settle(host)
-        assert ui.copy.editors['title'].toPlainText()==''
-        assert not command.isEnabled()
-        assert host.service.note_versions(source['note_id'])[0]['title']==''
-        from xhs_assistant.material_sampling import MaterialSampling
-        sampling=MaterialSampling(ui.service)
-        preview=sampling.candidate(track,key,'same')
-        assert preview['sources']['title'] is None and preview['values']['body']
-        sampling.adopt(track,key,preview)
+        assert host.versions[host.version.currentIndex()]['id']==body['id']
+        assert host.note_text.toPlainText()==body['body'] and host.note_text.textCursor().position()==0
+        assert host.navigate('任务编排')
+        command.click()
+        settle(host)
+        assert host.versions[host.version.currentIndex()]['id']==source['id']
+        assert host.note_title.selectedText()==source['title']
+
+        def select_title(dialog):
+            checks=dialog.findChildren(QCheckBox)
+            assert not any(check.isChecked() for check in checks)
+            next(check for check in checks if check.text()=='标题').setChecked(True)
+            return QDialog.Accepted
+
+        def remove(prompt):
+            assert prompt.defaultButton().text()=='取消'
+            assert '1 个引用所选素材的制作中任务' in prompt.text()
+            next(b for b in prompt.buttons() if b.text()=='永久删除').click()
+
+        monkeypatch.setattr(QDialog,'exec',select_title)
+        monkeypatch.setattr(QMessageBox,'exec',remove)
+        host.remove_source_button.click()
+        settle(host)
+        assert host.navigation.current=='对标笔记' and host.note_title.text()==''
+        assert not ui.records and not ui.service.list_drafts(track)
+        versions={item['id']:item for item in host.service.note_versions(source['note_id'])}
+        assert versions[source['id']]['title']=='' and versions[newer]['title']=='其他标题'
+        assert host.service.note_versions(body_note['id'])[0]['body']==body['body']
     finally:
         w.close()
 

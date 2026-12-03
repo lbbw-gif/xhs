@@ -9,7 +9,7 @@ from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from xhs_assistant.importers import Candidate, ImageInput
+from xhs_assistant.importers import NOTE_IMAGE_ORDER_WARNING, Candidate, ImageInput
 from xhs_assistant.library import Library
 from xhs_assistant.library_ui import ImportPreview
 from xhs_assistant.note_import_preview_ui import ImageZoomDialog, _ThumbnailCache
@@ -58,6 +58,21 @@ def _make_zip(path, entries):
         for name, data in entries.items():
             z.writestr(name, data)
     return path
+
+
+def test_bulk_check_leaves_unverified_image_order_for_manual_review():
+    checked = Candidate('note', 'n1', '已核验', body='正文', selected=False)
+    unverified = Candidate('note', 'n2', '图序待核对', body='正文',
+                           warnings=[NOTE_IMAGE_ORDER_WARNING], selected=False)
+    dialog = ImportPreview(None, [checked, unverified], '耳饰')
+    try:
+        workbench = dialog.workbench
+        workbench._set_visible_checked(True)
+        assert [draft.selected for draft in workbench.drafts] == [True, False]
+        workbench.note_list.item(1).setCheckState(Qt.Checked)
+        assert workbench.drafts[1].selected
+    finally:
+        dialog.close()
 
 
 def test_note_import_preview_edit_images_copy_sampling_and_commit(tmp_path):

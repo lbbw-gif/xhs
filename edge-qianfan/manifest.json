@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "小红书助手",
-  "version": "1.4.7",
+  "version": "1.4.8",
   "permissions": ["nativeMessaging", "alarms", "storage"],
   "host_permissions": [
     "https://ark.xiaohongshu.com/*",
@@ -10,7 +10,7 @@
   "options_page": "options.html",
   "background": {"service_worker": "worker.js"},
   "content_scripts": [
-    {"matches": ["https://ark.xiaohongshu.com/app-datacenter/note-data/goods"], "js": ["goods.js"]},
+    {"matches": ["https://ark.xiaohongshu.com/app-datacenter/note-data/goods", "https://ark.xiaohongshu.com/app-datacenter/note-data/normal"], "js": ["goods.js"]},
     {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf-response.js"], "world": "MAIN", "run_at": "document_start"},
     {"matches": ["https://ark.xiaohongshu.com/*"], "js": ["shelf.js"], "run_at": "document_start"},
     {"matches": ["https://ark.xiaohongshu.com/app-note/creation*"], "js": ["peer_notes_main.js"], "world": "MAIN"},

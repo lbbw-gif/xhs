@@ -277,34 +277,105 @@ class Library:
             return dict(source, position=json.loads(source['images']).index(asset) + 1)
         return None
 
-    def delete_note_image(self, track, note_id, version, asset):
-        """Remove the selected asset from every version of this one reference note."""
+    @staticmethod
+    def _source_material_plan(c, track, note_id, version, fields, assets):
+        from .field_sampling import allowed, state
+        from .production import Production
+
+        if not fields and not assets:
+            raise ValueError('请先勾选要删除的素材。')
+        if any(field not in ('title', 'body') or not value.strip() for field, value in fields.items()):
+            raise ValueError('只可删除有原文的标题或正文。')
+        versions = rows(c, '''SELECT v.id,v.title,v.body,v.images FROM note_versions v
+            JOIN notes n ON n.id=v.note_id WHERE n.id=? AND n.track_id=? ORDER BY v.id''', (note_id, track))
+        selected = next((item for item in versions if item['id'] == version), None)
+        if (not selected or any(selected[field] != value for field, value in fields.items())
+                or not assets.issubset(json.loads(selected['images']))):
+            raise ValueError('来源素材已变化，请重新查看。')
+        affected = {field: [item['id'] for item in versions if item[field] == value]
+                    for field, value in fields.items()}
+        image_snapshot = {}
+        if assets:
+            image_snapshot = {item['id']: item['images'] for item in versions
+                              if assets.intersection(json.loads(item['images']))}
+            affected['images'] = list(image_snapshot)
+
+        candidates = set()
+        for field in fields:
+            refs = rows(c, '''SELECT d.id, cd.draft_id AS has_copy FROM drafts d
+                LEFT JOIN copy_drafts cd ON cd.draft_id=d.id WHERE d.track_id=? AND (
+                    json_extract(cd.sources, ?) IN (SELECT value FROM json_each(?))
+                    OR (cd.draft_id IS NULL AND d.source_version_id IN (SELECT value FROM json_each(?))))''',
+                (track, '$.'+field, encode(affected[field]), encode(affected[field])))
+            if any(not row['has_copy'] for row in refs):
+                source = dict(selected, sampling=state(c, note_id))
+                use_legacy = allowed(source, field)
+            else:
+                use_legacy = False
+            candidates.update(row['id'] for row in refs if row['has_copy'] or use_legacy)
+        if assets:
+            candidates.update(key for key, in c.execute('''SELECT DISTINCT d.id FROM drafts d
+                JOIN note_versions v ON v.id=d.source_version_id JOIN image_slots s ON s.draft_id=d.id
+                WHERE d.track_id=? AND v.note_id=? AND s.active=1
+                AND s.source_asset_id IN (SELECT value FROM json_each(?))''',
+                (track, note_id, encode(sorted(assets)))))
+        tasks = [{'id': row['id'], 'title': row['copy_title'] or '', 'revision': row['revision'],
+                  'copy_revision': row['copy_revision'], 'category': row['task_category']}
+                 for row in Production.draft_records(c, track, draft_ids=sorted(candidates))]
+        plan = {'versions': affected, 'tasks': tasks}
+        if assets:
+            plan.update(assets=sorted(assets), image_snapshot=image_snapshot)
+        return plan
+
+    def preview_source_material_removal(self, track, note_id, version, fields, asset=None):
+        assets = frozenset((asset,) if isinstance(asset, str) else asset or ())
+        return self.db.submit(lambda c: self._source_material_plan(c, track, note_id, version, fields, assets)).result()
+
+    def remove_source_materials(self, track, note_id, version, fields, asset, *, confirmed):
+        from .codex_queue import KEY as AI_QUEUE, PENDING as AI_PENDING
+        from .local_pipeline_queue import KEY as LOCAL_QUEUE, PENDING as LOCAL_PENDING
+        from .mobile_distribution import get_meta
+        from .production import Production
+
+        assets = frozenset((asset,) if isinstance(asset, str) else asset or ())
+
         def remove(c):
             c.execute('BEGIN IMMEDIATE')
-            source = c.execute('''SELECT v.images FROM note_versions v JOIN notes n ON n.id=v.note_id
-                WHERE v.id=? AND n.id=? AND n.track_id=?''', (version, note_id, track)).fetchone()
-            if not source or asset not in json.loads(source[0]):
-                raise ValueError('来源图片已变化，请重新选择。')
-            changed = 0
-            versions = c.execute('SELECT id,images,warnings FROM note_versions WHERE note_id=?', (note_id,)).fetchall()
-            for version_id, images_json, warnings_json in versions:
-                images = json.loads(images_json)
-                if asset not in images:
-                    continue
-                remaining = [item for item in images if item != asset]
-                warnings = json.loads(warnings_json)
-                if not remaining and '无图片，可稍后补充' not in warnings:
-                    warnings.append('无图片，可稍后补充')
-                c.execute('UPDATE note_versions SET images=?,warnings=? WHERE id=?',
-                          (encode(remaining), encode(warnings), version_id))
-                changed += 1
-            paths, _ = self.remove_unreferenced_assets(c, {asset})
-            return changed, paths
+            plan = self._source_material_plan(c, track, note_id, version, fields, assets)
+            if plan != confirmed:
+                raise ValueError('来源素材或关联任务已变化，请重新确认删除范围。')
+            tasks = [row['id'] for row in plan['tasks'] if row['category'] == '制作中']
+            paths = []
+            if tasks:
+                for queue, pending in ((AI_QUEUE, AI_PENDING), (LOCAL_QUEUE, LOCAL_PENDING)):
+                    items = get_meta(c, queue, {}).get('items', [])
+                    if any(item['draft'] in tasks and item['state'] in pending for item in items):
+                        raise ValueError('关联任务仍在排队或处理中。请先停止对应任务，再重新确认。')
+                paths = Production(self).delete_task_records(c, track, tasks)
+            for field, versions in plan['versions'].items():
+                for version_id in versions:
+                    if field == 'images':
+                        images, raw = c.execute('SELECT images,warnings FROM note_versions WHERE id=?',
+                                                (version_id,)).fetchone()
+                        remaining = [item for item in json.loads(images) if item not in assets]
+                        value, warning = encode(remaining), '' if remaining else '无图片，可稍后补充'
+                    else:
+                        raw, = c.execute('SELECT warnings FROM note_versions WHERE id=?', (version_id,)).fetchone()
+                        value, warning = '', '缺标题' if field == 'title' else '缺正文'
+                    warnings = json.loads(raw)
+                    if warning and warning not in warnings:
+                        warnings.append(warning)
+                    c.execute(f'UPDATE note_versions SET {field}=?,warnings=? WHERE id=?',
+                              (value, encode(warnings), version_id))
+            if assets:
+                images, _ = self.remove_unreferenced_assets(c, assets)
+                paths.extend(images)
+            return len(tasks), paths
 
         with self.lock:
-            changed, paths = self.db.submit(remove).result()
+            count, paths = self.db.submit(remove).result()
             _, failed = self.unlink_managed_images(paths)
-        return changed, bool(failed)
+        return count, bool(failed)
 
     def sampling_state(self, track, note_id):
         from .field_sampling import state

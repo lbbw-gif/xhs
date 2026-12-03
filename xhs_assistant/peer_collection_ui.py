@@ -1420,7 +1420,7 @@ class PeerPlaceholderPage(QWidget):
 
 
 class PeerCollectionController(QWidget):
-    """Owns service, Edge polling, background thumbnail fetching, and all 7 pages under 批量采集."""
+    """Owns the batch collection pages and Edge collection jobs."""
 
     thumbs_progress = Signal(object, str, int, int, int, object)
     thumbs_finished = Signal(object, str, dict)
@@ -1441,7 +1441,8 @@ class PeerCollectionController(QWidget):
 
         self.overview_page = PeerOverviewPage(self)
         self.source_pages = {}
-        self.pages = {'采集总览': self.overview_page}
+        from .bit_collection_ui import BitCollectionPage
+        self.pages = {'采集总览': self.overview_page, '比特采集管理': BitCollectionPage(self)}
         for src in SOURCES:
             if src['supported']:
                 page = PeerSourcePage(self, src)
@@ -1835,5 +1836,6 @@ class PeerCollectionController(QWidget):
         self.host.status.setText(f'已导出 {len(rows)} 条笔记到 {destination}，其中 {marked} 条已标记为已导出')
 
     def shutdown(self):
+        self.pages['比特采集管理'].shutdown()
         self.cancel_collect(silent=True)
         self._stop_thumbnails()

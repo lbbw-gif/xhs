@@ -1187,13 +1187,23 @@ function collectValidationErrors() {
   return [...new Set(errors)];
 }
 
-function collectNotices() {
+function collectNotices(ignore = null) {
   const selectors = '[role="alert"], [role="dialog"], .d-message, .d-modal, [class*="toast"], [class*="notice"], [class*="result"], [class*="success"]';
   return [...document.querySelectorAll(selectors)]
-    .filter(visible)
+    .filter(node => visible(node) && (!ignore || !ignore(node)))
     .map(textOf)
     .filter(Boolean);
 }
+
+const PRE_AUDIT_CONFIRM_MODAL = {
+  match: dialog => Boolean(
+    dialog.classList?.contains('risk-notes-modal')
+    || dialog.querySelector?.('.note-pre-audit-submit-modal__footer')
+    || (/是否继续提交/.test(textOf(dialog)) && /预检存在合规风险|预检结果不影响本次提交|一键剔除并提交/.test(textOf(dialog)))
+  ),
+  buttonLabel: '确认继续',
+  retryDelayMs: 800,
+};
 
 async function submitPromotion({
   buttonLabels = ['发布推广'],
@@ -1216,19 +1226,38 @@ async function submitPromotion({
   if (!publishBtn) {
     throw Error(`找不到可用的「${buttonLabels[0]}」按钮。`);
   }
-  const existingNotices = new Set(collectNotices());
-  const findConfirmDialogButton = () => {
-    if (!confirmModalMatch) return null;
+  const confirmSpecs = [
+    PRE_AUDIT_CONFIRM_MODAL,
+    ...(confirmModalMatch ? [{
+      match: dialog => confirmModalMatch.test(textOf(dialog)),
+      buttonLabel: '确认',
+      retryDelayMs: confirmRetryDelayMs,
+    }] : []),
+  ];
+  const isReadyConfirmButton = (dialog, btn) => Boolean(
+    dialog && btn && visible(dialog) && visible(btn) && !isDisabled(btn)
+    && btn.getAttribute('aria-busy') !== 'true'
+    && dialog.getAttribute('aria-busy') !== 'true'
+    && !/\bloading\b/.test(String(btn.className || ''))
+  );
+  const visibleConfirmDialogs = () => [...document.querySelectorAll('.d-modal, [role="dialog"], [class*="modal"], [class*="dialog"]')]
+    .filter(dialog => visible(dialog) && confirmSpecs.some(spec => spec.match(dialog)));
+  const isInsideKnownConfirmDialog = node => visibleConfirmDialogs()
+    .some(dialog => dialog === node || dialog.contains(node) || node.contains(dialog));
+
+  const existingNotices = new Set(collectNotices(isInsideKnownConfirmDialog));
+  const handledButtons = new WeakSet();
+  const findConfirmDialogAction = () => {
     const dialogs = [...document.querySelectorAll('.d-modal, [role="dialog"], [class*="modal"], [class*="dialog"]')]
       .filter(visible);
     for (const dialog of dialogs) {
-      const t = textOf(dialog);
-      if (!t || !confirmModalMatch.test(t)) continue;
-      const btn = findButton(dialog, '确认')?.closest('button, .d-button, [role="button"]');
-      if (!btn || isDisabled(btn) || btn.getAttribute('aria-busy') === 'true'
-          || dialog.getAttribute('aria-busy') === 'true'
-          || /\bloading\b/.test(String(btn.className || ''))) continue;
-      return btn;
+      for (const spec of confirmSpecs) {
+        if (!spec.match(dialog)) continue;
+        const raw = findButton(dialog, spec.buttonLabel);
+        const btn = raw?.closest?.('button, .d-button, [role="button"]') || raw;
+        if (!btn || handledButtons.has(btn) || !isReadyConfirmButton(dialog, btn)) continue;
+        return {dialog, btn, retryDelayMs: spec.retryDelayMs || 0};
+      }
     }
     return null;
   };
@@ -1247,7 +1276,7 @@ async function submitPromotion({
     if (errors.length) {
       return {state: 'failed', reason: '提交校验未通过：' + errors.join('；')};
     }
-    const freshNotices = collectNotices().filter(msg => !existingNotices.has(msg));
+    const freshNotices = collectNotices(isInsideKnownConfirmDialog).filter(msg => !existingNotices.has(msg));
     const failNotice = freshNotices.find(msg => /失败|错误|不能为空|不能小于|不能大于|请填写|不足|禁投笔记|风险笔记/.test(msg));
     if (failNotice) {
       return {state: 'failed', reason: '平台提示：' + failNotice};
@@ -1262,30 +1291,33 @@ async function submitPromotion({
   let outcome = await waitFor(() => {
     const result = readOutcome();
     if (result) return result;
-    const confirmBtn = findConfirmDialogButton();
-    return confirmBtn ? {confirmBtn} : null;
+    const action = findConfirmDialogAction();
+    return action ? {confirmAction: action} : null;
   }, timeoutMs, 300);
 
-  if (outcome?.confirmBtn) {
-    const {confirmBtn} = outcome;
-    triggerClick(confirmBtn);
-    const retryAt = Date.now() + (FAST_TEST ? Math.min(confirmRetryDelayMs, 50) : confirmRetryDelayMs);
-    let canRetry = confirmRetryDelayMs > 0;
+  for (let round = 0; round < 4 && outcome?.confirmAction; round++) {
+    const {dialog, btn, retryDelayMs} = outcome.confirmAction;
+    handledButtons.add(btn);
+    triggerClick(btn);
+    const retryAt = Date.now() + (FAST_TEST ? Math.min(retryDelayMs, 50) : retryDelayMs);
+    let canRetry = retryDelayMs > 0;
     outcome = await waitFor(() => {
       const result = readOutcome();
       if (result) return result;
-      if (canRetry && findConfirmDialogButton() !== confirmBtn) {
+      const nextAction = findConfirmDialogAction();
+      if (nextAction) return {confirmAction: nextAction};
+      if (canRetry && !isReadyConfirmButton(dialog, btn)) {
         canRetry = false;
       }
       if (canRetry && Date.now() >= retryAt) {
         canRetry = false;
-        triggerClick(confirmBtn);
+        triggerClick(btn);
       }
       return null;
     }, timeoutMs, 300);
   }
 
-  return outcome || {
+  return outcome?.state ? outcome : {
     state: 'uncertain',
     reason: `已点击「${textOf(publishBtn) || buttonLabels[0]}」，但未确认平台返回结果，请在千帆推广管理核实。`,
   };

@@ -18,8 +18,16 @@ def test_feedback_is_optional_and_image_edits_follow_selected_slot(tmp_path):
         p.runtime.override,p.runtime.generated_root=fake(tmp_path)
         p.generate.click();wait(p.runtime)
         assert not p.copy_feedback_toggle.isHidden() and p.copy_feedback_panel.isHidden()
+        for width in (1180, 1920):
+            w.resize(width,860);APP.processEvents()
+            toggle=p.copy_feedback_toggle
+            assert toggle.text()=='修改文案' and toggle.width()>=toggle.sizeHint().width()
+            assert abs(toggle.geometry().center().y()-p.current_heading.geometry().center().y())<=1
+            assert abs(toggle.geometry().center().y()-p.copy_versions_button.geometry().center().y())<=1
+            assert toggle.geometry().right()<p.copy_versions_button.geometry().left()
         assert json.loads(p.jobs.rounds(p.batch['id'])[0]['request'])['feedback']==''
         p.copy_feedback_toggle.click();assert not p.copy_feedback_panel.isHidden()
+        assert p.copy_feedback_toggle.text()=='收起修改'
         p.feedback.setText('保留开头');p.copy_feedback_toggle.click();p.copy_feedback_toggle.click()
         assert p.feedback.text()=='保留开头'
         p.rewrite.click();wait(p.runtime)

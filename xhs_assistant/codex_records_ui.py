@@ -62,6 +62,7 @@ def round_view(directory):
                 if isinstance(result,dict):
                     message='\n'.join(f'{label}：{result[field]}' for field,label in (
                         ('title','标题'),('body','正文'),('topics','话题'),('feedback_applied','落实说明'),
+                        ('creative_plan','创作改写摘要'),
                         ('image_status','图片状态'),('image_path','图片路径'),('image_error','图片说明')) if result.get(field) is not None)
             except (ValueError,TypeError):pass
             conversation.append(message)

@@ -9,12 +9,16 @@ async function test() {
   const event = () => ({addListener: () => {}});
   const opened = [];
   const returned = [];
+  const collectResults = [];
   const closed = [];
   let notify;
   let listener;
   let receive;
   let firstResult;
   let pending;
+  let normalReadable = true;
+  const normalPage = 'https://ark.xiaohongshu.com/app-datacenter/note-data/normal';
+  const tabUrls = new Map();
   let peerJob;
   let featuredJob;
   let finishFeatured;
@@ -70,6 +74,7 @@ async function test() {
         }
         if (message.id !== pending?.id) return {};
         returned.push(message.id);
+        collectResults.push(message.result);
         pending = undefined;
         return {accepted: true};
       },
@@ -84,7 +89,11 @@ async function test() {
     tabs: {
       query: async () => matchingTabs,
       update: async (id, options) => { if (options.active) activatedTabs.push(id); },
-      create: async ({url}) => ({id: url === featuredPage ? featuredTab : opened.length + 1, windowId: 5}),
+      create: async ({url}) => {
+        const id = url === featuredPage ? featuredTab : opened.length + 1;
+        tabUrls.set(id, url);
+        return {id, windowId: 5};
+      },
       get: async id => ({id, url: featuredPage}),
       sendMessage: async (tabId, job) => {
         if (job.kind === 'featured_ping') return {ready: true};
@@ -100,6 +109,12 @@ async function test() {
         }
         opened.push(job.id);
         if (job.id === 'A') return new Promise(resolve => { firstResult = resolve; });
+        if (job.includeNormal) {
+          assert.equal(tabUrls.get(tabId) === normalPage, job.normal === true);
+          if (job.normal && !normalReadable) return {reason: '未核验分页'};
+          return {verified: true, actual: job.target,
+            entries: [{id: job.normal ? 'blue' : 'goods'}]};
+        }
         return {verified: true};
       },
       remove: async id => { closed.push(id); },
@@ -127,6 +142,22 @@ async function test() {
   assert.deepEqual(opened, ['A', 'B']);
   assert.deepEqual(returned, ['B']);
   assert.deepEqual(closed, [1, 2]);
+
+  pending = {id: 'C', target: '2026-11-20', includeNormal: true};
+  notify({id: 'C'});
+  await tick();
+  assert.equal(collectResults[1].includesNormal, true);
+  assert.equal(collectResults[1].verified, true);
+  assert.deepEqual(Array.from(collectResults[1].entries, entry => entry.id), ['goods', 'blue']);
+  normalReadable = false;
+  pending = {id: 'D', target: '2026-11-20', includeNormal: true};
+  notify({id: 'D'});
+  await tick();
+  assert.equal(collectResults[2].reason, '普通笔记：未核验分页');
+  assert.equal(collectResults[2].verified, undefined);
+  assert.equal(collectResults[2].goodsVerified, true);
+  assert.deepEqual(Array.from(collectResults[2].entries, entry => entry.id), ['goods']);
+  assert.deepEqual(closed, [1, 2, 3, 4, 5, 6]);
 
   matchingTabs = [{id: 7, windowId: 6, active: true}, {id: 8, windowId: 5, active: true}];
   peerJob = {id: 'square-1', source: 'content_square', max_items: 100};
@@ -175,7 +206,7 @@ async function test() {
   finishFeatured({status: 'done'});
   await tick();
   assert.deepEqual(featuredMessages, ['featured_intent', 'featured_finish']);
-  assert.deepEqual(closed, [1, 2, featuredTab]);
+  assert.deepEqual(closed, [1, 2, 3, 4, 5, 6, featuredTab]);
 
   const product = {id: 'a'.repeat(24)};
   const store = '测试店铺';

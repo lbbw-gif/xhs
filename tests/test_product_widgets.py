@@ -4,7 +4,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QFileDialog
 from PIL import Image
 from xhs_assistant.library_ui import ProductEditor
-from xhs_assistant.product_widgets import ProductComboBox, PRODUCT_ROLE
+from xhs_assistant.product_widgets import ProductComboBox, PRODUCT_ROLE, PENDING_STATUSES_ROLE
 
 APP = QApplication.instance() or QApplication([])
 
@@ -45,6 +45,81 @@ def test_product_selector_search_identity_and_cancel(tmp_path):
     box.clear(); box.showPopup()
     assert box.results.count() == 0
     box.hidePopup(); box.close()
+
+
+def test_product_selector_prioritizes_current_pending_and_restores_original_order(tmp_path):
+    from uuid import uuid4
+    from test_production_ui import seed, settle
+    from xhs_assistant.app import MainWindow
+    from xhs_assistant.library import now
+    from xhs_assistant.storage import Runtime
+
+    window = MainWindow(Runtime(tmp_path/'data'))
+    host = window.library
+    ui = host.production
+    box = ui.products
+
+    def popup_ids():
+        return [box.results.item(i).data(Qt.UserRole) for i in range(box.results.count())]
+
+    def note(product):
+        key, = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 1))
+        return key
+
+    def record_result(key, state):
+        host.service.db.submit(lambda c: c.execute('INSERT INTO publication_records VALUES (?,?,?,?,?)',
+            (uuid4().hex, key, state, '测试结果', now()))).result()
+
+    try:
+        track, _, first, _ = seed(host, tmp_path, external_id='first')
+        second = host.service.save_product(track, 'second', name='第二件商品')
+        idle = host.service.save_product(track, 'idle', name='无待处理笔记')
+        first_note, second_note = note(first), note(second)
+        base_order = [p['id'] for p in host.service.list_products(track)]
+        assert base_order == [idle, second, first]
+        ui.reload(product_id=first)
+        settle(host)
+        window.show()
+        host.navigate('任务编排')
+        box.showPopup()
+        APP.processEvents()
+        assert popup_ids() == [first, second, idle]
+        assert box.results.item(0).data(PENDING_STATUSES_ROLE) == '待处理笔记：制作中'
+        assert not box.results.item(2).data(PENDING_STATUSES_ROLE)
+        top = box.results.visualItemRect(box.results.item(0))
+        image = box.results.viewport().grab().toImage()
+        ratio = image.devicePixelRatio()
+        assert image.pixelColor(round((top.x()+19)*ratio), round((top.y()+15)*ratio)).name() == '#d92d20'
+        box.popup.grab().save(str(tmp_path/'商品红点.png'))
+
+        box.choose(box.results.item(1))
+        settle(host)
+        box.showPopup()
+        assert popup_ids() == [second, first, idle]
+        box.search.setText('first')
+        assert popup_ids() == [first]
+        record_result(first_note, 'uncertain')
+        ui.refresh_review_states()
+        assert popup_ids() == [first]
+        assert '待核实' in box.results.item(0).toolTip()
+        assert box.currentData() == second
+
+        box.search.clear()
+        host.service.db.submit(lambda c: c.execute(
+            "UPDATE publication_records SET state='succeeded' WHERE draft_id=?", (first_note,))).result()
+        ui.schedule_pipeline_refresh([first_note])
+        ui.refresh_pipeline_cards()
+        assert popup_ids() == [second, idle, first]
+        assert not box.results.item(2).data(PENDING_STATUSES_ROLE)
+        record_result(second_note, 'succeeded')
+        ui.refresh_review_states()
+        assert popup_ids() == base_order
+        assert box.currentData() == second
+        settle(host)
+    finally:
+        box.hidePopup()
+        window.close()
+        host.close_service()
 
 
 def test_library_strip_and_selector_refresh(tmp_path):

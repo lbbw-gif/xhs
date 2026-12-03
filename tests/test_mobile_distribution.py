@@ -10,6 +10,29 @@ from xhs_assistant.note_android_live import NoteAndroidLive
 from xhs_assistant.review import Review
 
 
+@pytest.mark.parametrize('dispatched', [False, True])
+def test_source_material_removal_preserves_ready_and_dispatched_notes(scene, dispatched):
+    _, library, production, processing, track, draft, settings = scene
+    motion = '缓慢放大'
+    processing.run(submit(scene), settings, runner=success_runner)
+    live_ready(library, track, draft, motion)
+    review = Review(library)
+    snapshot = review.preview(track, draft)['snapshot']
+    review.finish(track, draft, snapshot['image_revision'], snapshot['copy_revision'], live_motion=motion)
+    if dispatched:
+        mobile = MobileDistribution(library)
+        mobile.distribute(track, draft, motion, [mobile.save_account('测试手机')])
+    source = Copywriting(library).get(track, draft)['sources']['title']
+    args = track, source['note_id'], source['id'], {'title': source['title']}
+    category = '已分发' if dispatched else '待发布'
+    plan = library.preview_source_material_removal(*args)
+    assert [(task['id'], task['category']) for task in plan['tasks']] == [(draft, category)]
+    assert library.remove_source_materials(*args, None, confirmed=plan) == (0, False)
+    record, = production.list_drafts(track)
+    assert record['id'] == draft and record['task_category'] == category
+    assert library.note_versions(source['note_id'])[0]['title'] == ''
+
+
 def test_legacy_web_occupancy_does_not_block_restarted_mobile_and_qianfan_workflow(scene):
     from xhs_assistant.library import Library, encode, now
     from xhs_assistant.publication_history import PublicationHistory
@@ -272,6 +295,7 @@ def test_task_list_updates_after_mobile_dispatch_and_recovers_after_restart(scen
     from xhs_assistant.app import MainWindow
     from xhs_assistant.library import now
     from xhs_assistant.mobile_distribution_ui import MobileDistributionDialog
+    from xhs_assistant.product_widgets import PENDING_STATUSES_ROLE
     from xhs_assistant.storage import Runtime
 
     runtime, library, production, processing, track, key, settings = scene
@@ -314,6 +338,7 @@ def test_task_list_updates_after_mobile_dispatch_and_recovers_after_restart(scen
         settle(host)
         count = 2 if has_remaining else 1
         assert ui.tasks.count() == count
+        assert ui.products.currentData(PENDING_STATUSES_ROLE) == '待处理笔记：待分发'
         ui.tasks.setCurrentRow(next(i for i in range(count) if ui.tasks.item(i).data(Qt.UserRole)['id'] == key))
         settle(host)
         assert ui.copy.key == key
@@ -332,8 +357,10 @@ def test_task_list_updates_after_mobile_dispatch_and_recovers_after_restart(scen
         assert ui.tasks.count() == 1
         if has_remaining:
             assert ui.task_filter.currentText() == '待分发' and ui.copy.key == pending
+            assert ui.products.currentData(PENDING_STATUSES_ROLE) == '待处理笔记：待分发'
         else:
             assert ui.task_filter.currentText() == '已分发' and ui.copy.key == key
+            assert not ui.products.currentData(PENDING_STATUSES_ROLE)
         assert '已分发 1' in ui.summary.text()
         assert bool(list(Path(phone['folder']).iterdir())) == (not scan)
     finally:

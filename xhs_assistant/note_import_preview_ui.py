@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .importers import Candidate, ImageInput, note_fingerprint
+from .importers import NOTE_IMAGE_ORDER_WARNING, Candidate, ImageInput, note_fingerprint
 
 AUTO_WARNINGS = {'缺标题', '缺正文', '无图片，可稍后补充'}
 EXCLUDED_REASON_LABELS = {
@@ -844,6 +844,8 @@ class NoteImportWorkbench(QWidget):
             for row in range(self.note_list.count()):
                 item = self.note_list.item(row)
                 draft = self.drafts[item.data(Qt.UserRole)]
+                if checked and NOTE_IMAGE_ORDER_WARNING in draft.orig_warnings:
+                    continue
                 draft.selected = checked
                 self._format_list_item(item, draft)
         self._refresh_right_meta()

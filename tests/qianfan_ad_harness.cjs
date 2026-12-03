@@ -3086,6 +3086,99 @@ async function main() {
   assert.equal(virtRes.total_scanned, 3);
   assert.equal(virtRes.plans.length, 3);
   assert.equal(virtScroller.scrollTop, 0);
+
+  // Scenario 21: Pre-audit compliance risk modal (是否继续提交 -> 确认继续) after clicking 发布推广
+  const riskClicks = {continueCount: 0, removeCount: 0, cancelCount: 0};
+  const dom21 = buildSyntheticChengfengDom({
+    availableProducts: [p1],
+    availableNotes: {[p1]: [n1]},
+    onPublish: body => {
+      const removeLink = el('a', {className: 'd-text d-link', text: '一键剔除并提交'});
+      const cancelBtn = el('button', {className: 'd-button', text: '取消'});
+      const continueBtn = el('button', {className: 'd-button --color-bg-primary', text: '确认继续'});
+      const modal = el('div', {className: 'd-modal d-modal-centered risk-notes-modal'},
+        el('div', {className: 'd-modal-header', text: '是否继续提交'}),
+        el('div', {className: 'd-modal-content'},
+          el('div', {className: 'risk-notes-modal__body'},
+            el('div', {attrs: {role: 'alert'}, text: '以下笔记预检存在合规风险，提交后可能无法通过广告审核、影响投放效果，建议剔除或更换笔记。预检结果不影响本次提交。'}),
+            el('div', {className: 'risk-notes-modal__table-wrap', text: `${n1} 笔记正文：预检失败，证明材料不足，请删除相关描述`}),
+          ),
+        ),
+        el('div', {className: 'd-modal-footer'},
+          el('div', {className: 'note-pre-audit-submit-modal__footer'}, removeLink, cancelBtn, continueBtn),
+        ),
+      );
+      const mask = el('div', {className: 'd-modal-mask'}, modal);
+      removeLink.addEventListener('click', () => { riskClicks.removeCount += 1; });
+      cancelBtn.addEventListener('click', () => { riskClicks.cancelCount += 1; });
+      continueBtn.addEventListener('click', () => {
+        riskClicks.continueCount += 1;
+        continueBtn.setAttribute('aria-busy', 'true');
+        setTimeout(() => {
+          mask.remove();
+          body.append(el('div', {className: 'd-message', text: '计划创建成功'}));
+        }, 60);
+      });
+      body.append(mask);
+    },
+  });
+  const res21 = await runContentScript(dom21, {
+    ...baseJob,
+    id: 'ad-21-pre-audit-modal',
+    plan_id: 'plan-21',
+    plan_name: '预检确认测试计划',
+    items: [{product_id: p1, note_ids: [n1]}],
+    submit: true,
+  });
+  assert.equal(res21.state, 'published', res21.reason);
+  assert.equal(riskClicks.continueCount, 1);
+  assert.equal(riskClicks.removeCount, 0);
+  assert.equal(riskClicks.cancelCount, 0);
+
+  // Scenario 21b: Chained R2 agreement modal (确认) followed by pre-audit risk modal (确认继续)
+  const dom21b = buildSyntheticR2EditDom({
+    productId: p1,
+    existingNotes: [n1],
+    availableNotes: [n2],
+  });
+  let r2RiskContinue = 0;
+  const r2Pub = [...dom21b.document.querySelectorAll('button')].find(b => b.innerText === '发布推广');
+  r2Pub.listeners.click = [() => {
+    const okAgreement = el('button', {}, el('span', {text: '确认'}));
+    const agreementModal = el('div', {className: 'd-modal', attrs: {role: 'dialog'}},
+      el('div', {text: '点击确认按钮则视为同意《"简单投"产品功能服务协议》'}),
+      okAgreement,
+    );
+    okAgreement.addEventListener('click', () => {
+      dom21b.state.confirmClicks += 1;
+      agreementModal.remove();
+      const continueBtn = el('button', {className: 'd-button', text: '确认继续'});
+      const riskModal = el('div', {className: 'd-modal risk-notes-modal'},
+        el('div', {className: 'd-modal-header', text: '是否继续提交'}),
+        el('div', {className: 'd-modal-content', text: '以下笔记预检存在合规风险，预检结果不影响本次提交。'}),
+        el('div', {className: 'note-pre-audit-submit-modal__footer'}, continueBtn),
+      );
+      continueBtn.addEventListener('click', () => {
+        r2RiskContinue += 1;
+        dom21b.state.submitted = true;
+        riskModal.remove();
+        dom21b.document.body.append(el('div', {className: 'd-message', text: '修改成功'}));
+      });
+      dom21b.document.body.append(riskModal);
+    });
+    dom21b.document.body.append(agreementModal);
+  }];
+  const res21b = await runContentScript(dom21b, {
+    id: 'r2-21b-chained-modals',
+    kind: 'ad_append_notes',
+    remote_plan_id: '880001',
+    delivery_mode: '全域推广',
+    items: [{product_id: p1, note_ids: [n2]}],
+    submit: true,
+  }, {location: r2EditLoc, fetch: () => r2DetailFetch(dom21b.state.submitted ? [n1, n2] : [n1])});
+  assert.equal(res21b.state, 'published', res21b.reason);
+  assert.equal(dom21b.state.confirmClicks, 1);
+  assert.equal(r2RiskContinue, 1);
 }
 
 main().catch(err => {

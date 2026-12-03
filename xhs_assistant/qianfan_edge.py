@@ -509,6 +509,7 @@ def enqueue(target, settings):
         ensure_registered(extension)
     job = dict(id=uuid4().hex, target=target.isoformat(), store=settings['store'],
                extension=extension, binding=binding, history=target < moment.date() - timedelta(days=1),
+               includeNormal=True,
                expires=(moment + timedelta(minutes=3)).isoformat())
     write_json(current, job)
     try:

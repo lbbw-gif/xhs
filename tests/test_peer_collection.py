@@ -349,7 +349,7 @@ def test_extension_manifest_unified_name_and_scripts():
     assert (ext_dir / 'content_square.js').is_file()
     main_script, = [entry for entry in manifest['content_scripts'] if 'content_square_main.js' in entry['js']]
     assert (main_script['world'], main_script['run_at']) == ('MAIN', 'document_start')
-    assert manifest['version'] == '1.4.7'
+    assert manifest['version'] == '1.4.8'
 
 
 def test_content_square_default_expiration_follows_progress(tmp_path, monkeypatch):
@@ -978,7 +978,7 @@ def test_peer_collection_ui_card_wall_table_and_dismiss(tmp_path, monkeypatch):
     try:
         settle(host)
         assert list(GROUPS.keys())[0] == '批量采集'
-        assert GROUPS['批量采集'] == ('采集总览', '笔记经营', '内容广场', '搜索运营', '商品机会', '趋势热点', '内容题材')
+        assert GROUPS['批量采集'] == ('采集总览', '比特采集管理', '笔记经营', '内容广场', '搜索运营', '商品机会', '趋势热点', '内容题材')
 
         track_id = host.service.save_track('测试赛道')
         host.refresh_all()

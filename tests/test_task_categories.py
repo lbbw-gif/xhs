@@ -14,7 +14,7 @@ def test_exclusive_categories_ignore_legacy_queue_and_survive_restart(tmp_path):
         assert [ui.task_filter.itemText(i) for i in range(ui.task_filter.count())] == [
             '制作中', '待分发', '已分发', '已发布', '待核实', '全部']
         assert ui.task_filter.currentData() == '制作中'
-        assert all(r['pending_step']=='待确认文案' for r in ui.records)
+        assert all(r['pending_step']=='待生成文案' for r in ui.records)
         key=ui.copy.key
         ui.copy.editors['title'].setPlainText('已核对标题');ui.copy.flush()
         ContentProgress(h.service).confirm(track,key,'copy',ui.copy.current['revision'])

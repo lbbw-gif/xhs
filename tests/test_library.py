@@ -80,7 +80,7 @@ def test_delete_product_refuses_related_records(lib,reference):
 
 def book(path,rows,dimension='A1:A1'):
     from xml.sax.saxutils import escape
-    headers=['笔记ID','笔记标题','笔记内容','笔记话题','笔记图片','笔记链接']
+    headers=['笔记ID','笔记标题','笔记内容','笔记话题','笔记图片','笔记链接','笔记图片链接']
     xml=[]
     for n,row in enumerate([headers]+rows,1):
         cells=''.join(f'<c r="{chr(65+i)}{n}" t="inlineStr"><is><t>{escape(str(v))}</t></is></c>' for i,v in enumerate(row))
@@ -308,8 +308,42 @@ def test_note_zip_id_numeric_order_and_mismatch(tmp_path):
         ['n3','数量不符','正文','','a.jpg','']])
     items=preview_notes(workbook,archive)
     assert [i.name for i in items[0].images]==['n1.jpg']+['n1('+str(i)+').jpg' for i in range(1,11)]
-    assert items[0].selected and not items[0].warnings and '数字顺序' in items[0].image_match
+    assert not items[0].selected and items[0].warnings and '原图顺序待核对' in items[0].image_match
     assert all(not i.selected and not i.images and i.warnings for i in items[1:])
+
+
+def test_note_zip_checks_source_image_order_before_import(lib, tmp_path, monkeypatch):
+    import hashlib
+    from xhs_assistant import importers
+
+    first = picture(tmp_path / 'first.jpg', 'blue').read_bytes()
+    second = picture(tmp_path / 'second.jpg', 'red').read_bytes()
+    archive = tmp_path / 'attachments.zip'
+    with ZipFile(archive, 'w') as z:
+        for note_id in ('n1', 'n2', 'n3'):
+            z.writestr(f'{note_id}.jpg', second)
+            z.writestr(f'{note_id}(1).jpg', first)
+    base = 'https://sns-img-hw.xhscdn.com/'
+    first_url, second_url = base + 'first', base + 'second'
+    workbook = book(tmp_path / 'notes.xlsx', [
+        ['n1', '已核验', '正文', '', 'a.jpg,b.jpg', '', first_url + '\n' + second_url],
+        ['n2', '图片不符', '正文', '', 'a.jpg,b.jpg', '', first_url + ',' + base + 'other'],
+        ['n3', '外部链接', '正文', '', 'a.jpg,b.jpg', '', first_url + ',https://other.example/image'],
+    ])
+    digests = {
+        first_url: hashlib.sha256(first).hexdigest(),
+        second_url: hashlib.sha256(second).hexdigest(),
+        base + 'other': 'different',
+    }
+    monkeypatch.setattr(importers, 'note_image_digest', digests.__getitem__)
+    track = lib.save_track('图序')
+    verified, *unverified = lib.preview(track, 'note', workbook, archive)
+    assert verified.selected and not verified.warnings
+    assert [i.name for i in verified.images] == ['n1(1).jpg', 'n1.jpg']
+    assert all(not i.selected and importers.NOTE_IMAGE_ORDER_WARNING in i.warnings for i in unverified)
+    assert lib.import_items(track, [verified, *unverified])['added'] == 1
+    stored = lib.note_versions(lib.list_notes(track)[0]['id'])[0]
+    assert [p.read_bytes() for p in lib.paths(stored['images'])] == [first, second]
 
 
 def test_attachment_name_header_and_exact_match_priority(tmp_path):

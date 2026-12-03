@@ -6,9 +6,14 @@ from uuid import uuid4
 
 from .library import rows, now
 from .copywriting import Copywriting
-from .sampling import choose_sources
+from .sampling import choose_sources, prefer_unused
 from .topics import Topics, clean_body, parse_topics
 from .field_sampling import allowed, tokens, validate_tokens, validate_field, validate_blank
+
+RECENT_AVOID_KEY = 'sampling_recent_avoid_count'
+DEFAULT_RECENT_AVOID = 10
+MAX_RECENT_AVOID = 100
+MATERIAL_FIELDS = ('title', 'body', 'images')
 
 KINDS = {'same': ('title', 'body', 'images', 'topics'),
          'mixed': ('title', 'body', 'images', 'topics'),
@@ -17,15 +22,95 @@ LABELS = {'same': '整篇同源重取', 'mixed': '整篇混合重取', 'title': 
           'body': '只换正文', 'images': '只换图片', 'topics': '只换话题'}
 
 
+def recent_avoid_count(library):
+    raw = library.db.get(RECENT_AVOID_KEY)
+    if raw is None:
+        return DEFAULT_RECENT_AVOID
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_RECENT_AVOID
+    return value if 0 <= value <= MAX_RECENT_AVOID else DEFAULT_RECENT_AVOID
+
+
+def save_recent_avoid_count(library, value):
+    if type(value) is not int or not 0 <= value <= MAX_RECENT_AVOID:
+        raise ValueError(f'取材避重篇数须为 0 至 {MAX_RECENT_AVOID} 的整数。')
+    library.db.set(RECENT_AVOID_KEY, str(value))
+    return value
+
+
+def recent_note_ids(library, track, limit=None, *, exclude_draft=None):
+    limit = recent_avoid_count(library) if limit is None else limit
+    result = {field: [] for field in MATERIAL_FIELDS}
+    if limit <= 0 or not track:
+        return result
+
+    def read(c):
+        if exclude_draft:
+            drafts = rows(c, '''SELECT d.source_version_id, c.sources FROM drafts d
+                LEFT JOIN copy_drafts c ON c.draft_id=d.id
+                WHERE d.track_id=? AND d.id<>? ORDER BY d.rowid DESC LIMIT ?''', (track, exclude_draft, limit))
+        else:
+            drafts = rows(c, '''SELECT d.source_version_id, c.sources FROM drafts d
+                LEFT JOIN copy_drafts c ON c.draft_id=d.id
+                WHERE d.track_id=? ORDER BY d.rowid DESC LIMIT ?''', (track, limit))
+        version_ids = set()
+        parsed = []
+        for draft in drafts:
+            copy_sources = json.loads(draft['sources']) if draft.get('sources') else {}
+            entry = {
+                'images': draft['source_version_id'],
+                'title': copy_sources.get('title') if isinstance(copy_sources.get('title'), str) else None,
+                'body': copy_sources.get('body') if isinstance(copy_sources.get('body'), str) else None,
+            }
+            parsed.append(entry)
+            version_ids.update(v for v in entry.values() if isinstance(v, str) and v)
+        if not version_ids:
+            return result
+        placeholders = ','.join('?' for _ in version_ids)
+        version_to_note = dict(c.execute(f'SELECT id, note_id FROM note_versions WHERE id IN ({placeholders})',
+                                         tuple(version_ids)).fetchall())
+        for entry in parsed:
+            for field in MATERIAL_FIELDS:
+                note_id = version_to_note.get(entry[field])
+                if note_id and note_id not in result[field]:
+                    result[field].append(note_id)
+        return result
+
+    return library.db.submit(read).result()
+
+
+def _merge_recent(recent, fields):
+    merged = []
+    for field in fields:
+        for note_id in (recent or {}).get(field, ()):
+            if note_id and note_id not in merged:
+                merged.append(note_id)
+    return merged
+
+
+def _remember_recent(recent, chosen_notes, limit):
+    if limit <= 0:
+        return
+    for field, note_id in chosen_notes.items():
+        if not note_id or field not in recent:
+            continue
+        existing = [n for n in recent[field] if n != note_id]
+        recent[field] = ([note_id] + existing)[:limit]
+
+
 class MaterialSampling:
     def __init__(self, production):
         self.production = production
         self.library = production.library
 
-    def sample(self, track, kind, quantity, previous=None, creating=False):
+    def sample(self, track, kind, quantity, previous=None, creating=False, recent=None):
         if kind not in KINDS: raise ValueError('取材方式无效。')
         quantity=Topics(self.library).draw_quantity(track,quantity)
         previous = previous or {}
+        if recent is None:
+            recent = recent_note_ids(self.library, track)
         refs = self.production.references(track)
         fields = KINDS[kind]
         chosen = {}; hints = []
@@ -36,13 +121,13 @@ class MaterialSampling:
                 if creating and not refs: hints.append('没有参考笔记，将创建空白草稿。')
                 else: raise ValueError('当前赛道没有可用的同篇参考，原内容保持不变。')
             else:
-                options = [r for r in eligible if r['id'] != previous.get('sources', {}).get('title')]
-                ref = random.choice(options or eligible)
+                ordered = prefer_unused(eligible, previous.get('sources', {}).get('title'), _merge_recent(recent, MATERIAL_FIELDS))
+                ref = ordered[0]
                 chosen = {f: ref for f in material_fields}
                 if len(eligible) == 1: hints.append('当前只有一篇可用参考，无法更换新的同源内容。')
         elif material_fields:
             try:
-                chosen = choose_sources(refs, material_fields, previous.get('sources'))
+                chosen = choose_sources(refs, material_fields, previous.get('sources'), recent=recent)
             except ValueError:
                 if kind == 'mixed':raise ValueError('不同有效来源不足，需补充参考笔记或改用同篇参考。')
                 raise
@@ -84,10 +169,14 @@ class MaterialSampling:
             payload = self.production.preview(track, product, mode, target, quantity)
             number = Topics(self.library).quantity_range(track) if topic_quantity is None else Topics.bounds(topic_quantity)
             payload['topic_quantity'] = number
+            limit = recent_avoid_count(self.library)
+            recent = recent_note_ids(self.library, track, limit)
+            version_notes = {ref['id']: ref['note_id'] for ref in payload['references']}
             entries = []; hints = []
             for index in range(quantity):
-                candidate = self.sample(track, material_mode, number, creating=True)
+                candidate = self.sample(track, material_mode, number, creating=True, recent=recent)
                 values = candidate['values']; sources = candidate['sources']
+                _remember_recent(recent, {f: version_notes.get(sources.get(f)) for f in MATERIAL_FIELDS}, limit)
                 entries.append(dict(source_version_id=sources['images'], images=values['images'],
                                     values={f: values[f] for f in ('title','body','topics')},
                                     sources={f: sources[f] for f in ('title','body','topics')},sampling_tokens=candidate['sampling_tokens']))
@@ -105,7 +194,8 @@ class MaterialSampling:
             before['images'] = [s['path'] for s in detail['slots'] if s['active']]
             prior = previous or dict(values={**before, 'images': [s['source_asset_id'] for s in detail['slots'] if s['active']]},
                                      sources={**json.loads(copy['sources']), 'images': detail['draft']['source_version_id']})
-            result = self.sample(track, kind, Topics(self.library).quantity_range(track) if quantity is None else quantity, prior)
+            recent = recent_note_ids(self.library, track, exclude_draft=key)
+            result = self.sample(track, kind, Topics(self.library).quantity_range(track) if quantity is None else quantity, prior, recent=recent)
             if not result['values']: raise ValueError('没有可用来源，原内容保持不变。')
             return dict(result, track=track, key=key, copy_revision=copy['revision'],
                         image_revision=detail['draft']['revision'], before=before)

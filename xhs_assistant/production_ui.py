@@ -14,8 +14,11 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QCombo
 from .library_ui import Gallery, button
 from .importers import ImageInput
 from .production import Production
+from .task_status import TASK_LABELS
 from .task_table import TaskTable
 from .topics import Topics
+
+PRODUCT_PENDING_CATEGORIES = ('制作中', '待发布', '待核实')
 
 
 def display_time(value):
@@ -61,7 +64,7 @@ class PlanPreview(SavingDialog):
         rv.addWidget(QLabel('标题'))
         self.title_preview=QLineEdit();self.title_preview.setReadOnly(True);self.title_preview.setAccessibleName('当前预览标题');rv.addWidget(self.title_preview)
         from .topic_ui import TopicEditor
-        rv.addWidget(QLabel('话题（点击 × 移除，点击 ＋ 添加）'))
+        self.topic_heading=QLabel('话题（点击 × 移除，点击 ＋ 随机添加）');rv.addWidget(self.topic_heading)
         self.topic_tags=TopicEditor(inline_add=True);self.topic_tags.setReadOnly(self.media_only)
         self.topic_tags.set_suggestions([t['name'] for t in preview.get('topic_pool',[])])
         self.topic_tags.textChanged.connect(self.edit_topics);rv.addWidget(self.topic_tags)
@@ -94,6 +97,11 @@ class PlanPreview(SavingDialog):
         from .topics import parse_topics
         entry['values']['topics']=', '.join(parse_topics(self.topic_tags.toPlainText()))
         entry['sources']['topics']={'manual':True}
+        self.update_topic_heading()
+
+    def update_topic_heading(self):
+        count = len(self.topic_tags.names)
+        self.topic_heading.setText(f'话题（当前 {count} 个 · 点击 × 移除，点击 ＋ 随机添加）')
 
     def seed_entry(self, entry):
         from .topics import clean_body,parse_topics
@@ -168,6 +176,7 @@ class PlanPreview(SavingDialog):
         self.title_preview.setText(values['title']);self.title_preview.setToolTip(values['title'])
         self.text.setPlainText(values['body'])
         with QSignalBlocker(self.topic_tags):self.topic_tags.setPlainText(values['topics'])
+        self.update_topic_heading()
         paths = dict(zip(json.loads(ref['images']), ref['paths'])) if ref else {}
         self.gallery.set_images([paths[i] for i in entry['images']])
         from .title_policy import title_hint, count_title, RULE
@@ -395,6 +404,7 @@ class ProductionWidget(QWidget):
         stages = self.content_flow.panel.review_stages(updated.values()) if hasattr(self, 'content_flow') else {}
         for record in self.records:
             if record['id'] in updated: record.update(updated[record['id']])
+        self.refresh_product_statuses()
         for i in range(self.tasks.count()):
             record = self.tasks.item(i).data(Qt.UserRole)
             if record['id'] in updated: self.tasks.update_record(i, self.pipeline_record(
@@ -405,6 +415,18 @@ class ProductionWidget(QWidget):
         self.render_summary()
         if hasattr(self, "content_flow"): self.content_flow.refresh()
         if follow_current:self.sync_task_categories()
+
+    def refresh_product_statuses(self):
+        pending = {}
+        for record in self.records:
+            category = record['task_category']
+            if category in PRODUCT_PENDING_CATEGORIES:
+                pending.setdefault(record['product_id'], set()).add(category)
+        self.products.set_pending_statuses({
+            product: '待处理笔记：' + '、'.join(
+                TASK_LABELS[category] for category in PRODUCT_PENDING_CATEGORIES if category in categories)
+            for product, categories in pending.items()
+        })
 
     def matches_task_filter(self, record):
         mode = self.task_filter.currentData()
@@ -475,6 +497,8 @@ class ProductionWidget(QWidget):
         missing = {record['id'] for record in affected} - updated.keys()
         if missing:
             self.records = [record for record in self.records if record['id'] not in missing]
+        if category_changed or missing:
+            self.refresh_product_statuses()
         return updated, missing, category_changed or bool(missing)
 
     def refresh_pipeline_cards(self):
@@ -656,6 +680,7 @@ class ProductionWidget(QWidget):
         self.pipeline_dirty_drafts.clear()
         self.copy.clear_view()
         self.records = []; self.stats = {}; self.clear_detail()
+        self.products.hidePopup()
         with QSignalBlocker(self.products): self.products.clear()
         with QSignalBlocker(self.tasks): self.tasks.clear()
         self.processing.update_checked()
@@ -688,6 +713,7 @@ class ProductionWidget(QWidget):
                 i = self.products.findData(product)
                 if i < 0: i = self.products.findData(remembered)
                 if i >= 0: self.products.setCurrentIndex(i)
+            self.refresh_product_statuses()
             self.host.plan_form.sync()
             if pipeline_note and self.select_pipeline_row(pipeline_note):
                 return

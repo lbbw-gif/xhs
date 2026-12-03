@@ -308,3 +308,61 @@ def test_qianfan_reads_titleless_note_without_confusing_author_and_title(page):
     # Missing both title and author must still fail verification
     err = page.evaluate(f"() => {{ try {{ parseNoteInfo(['笔记ID: {missing_author_note}'], '{missing_author_note}'); return ''; }} catch (e) {{ return e.message; }} }}")
     assert err == '无法唯一核验发布账号昵称。'
+
+
+@pytest.mark.parametrize('history', [False, True])
+def test_normal_collection_checks_publish_day_with_or_without_blue_link_marker(page, history):
+    def cell(row, column, html):
+        tag = 'd-th' if row == 1 else 'd-td'
+        return f'<div class="{tag}" style="grid-row:{row};grid-column:{column}">{html}</div>'
+
+    def note(row, identity, day, blue):
+        actions = '<a><span>笔记详情</span></a>' + ('<a><span>笔记蓝链</span></a>' if blue else '')
+        return ''.join([
+            cell(row, 1, f'<a href="/discovery/item/{identity*24}">标题✨<br>测试账号<br>笔记ID：{identity*24}</a>'),
+            cell(row, 2, f'2026-11-{day} 20:00:00'),
+            cell(row, 3, actions),
+        ])
+
+    headers = ''.join(cell(1, i, name) for i, name in enumerate(('笔记信息', '发布时间', '操作'), 1))
+    page.set_content(f"""
+        <base href="http://127.0.0.1/">
+        <button>自定义</button>
+        <div><span>统计时间：</span><span id="range">2026-11-{15 if history else 14}</span></div>
+        <div>全部自营账号</div>
+        <div id="picker" hidden><div>2026 年 11 月</div>
+          <div><div><div><div class="calendar-dayCell">14</div></div></div></div>
+        </div>
+        <section class="note-list"><span>普通笔记列表</span><div class="d-table" style="display:grid">
+          {headers}{note(2, 'a', 14, True)}{note(3, 'b', 13, True)}{note(4, 'c', 14, False)}
+        </div><div>共 3 条，1 页</div></section>
+    """)
+    page.evaluate("""() => {
+        const timer = window.setTimeout.bind(window);
+        window.setTimeout = callback => timer(callback, 0);
+        let clicks = 0;
+        const picker = document.querySelector('#picker');
+        document.querySelector('button').onclick = () => { picker.hidden = false; };
+        picker.querySelector('.calendar-dayCell').onclick = () => {
+            if (++clicks === 2) {
+                picker.hidden = true;
+                document.querySelector('#range').textContent = '2026-11-14 至 2026-11-14';
+            }
+        };
+        window.chrome.runtime = {onMessage: {addListener() {}}};
+    }""")
+    page.add_script_tag(content=(Path(__file__).parents[1] / 'edge-qianfan/goods.js').read_text(encoding='utf-8'))
+    result = page.evaluate("""history => {
+        check = () => {};
+        return collect({history, includeNormal: true, normal: true, target: '2026-11-14'});
+    }""", history)
+    assert result['verified'] is True
+    assert result['entries'] == [{
+        'id': identity*24, 'account_name': '测试账号', 'title': '标题✨',
+        'published_at': '2026-11-14T20:00:00', 'products': [], 'kind': 'blue_link',
+    } for identity in ('a', 'c')]
+
+    page.locator('.d-table').evaluate("(table) => { table.nextElementSibling.remove(); table.remove(); }")
+    page.locator('.note-list').evaluate("(panel) => panel.append('暂无相关数据')")
+    empty = page.evaluate("() => collect({normal: true, target: '2026-11-14'})")
+    assert empty['verified'] is True and empty['entries'] == []

@@ -6,30 +6,48 @@ from test_codex_formal import sample,fake,wait
 from xhs_assistant.codex_jobs import CodexJobs
 from xhs_assistant.codex_runtime import CodexRuntime,settings,prompt
 from xhs_assistant.copywriting import Copywriting
-from xhs_assistant.content_policies import TOPIC_POLICY,IMAGE_POLICY,topic_rule
+from xhs_assistant.content_policies import COPY_POLICY,TOPIC_POLICY,IMAGE_POLICY
 from xhs_assistant.content_progress import ContentProgress
 from xhs_assistant.codex_records_ui import round_view
+from xhs_assistant.codex_sessions import profile
 from test_content_workflow_stages import workspace,finish_images
 from test_production_ui import APP
 
 
-def test_old_saved_prompts_and_existing_batch_receive_current_topic_adaptation(sample,tmp_path):
-    _,lib,t,key=sample;copy=Copywriting(lib);preferences=copy.preferences(t)
-    preferences['prompts'].update(title='原来的标题要求',body='原来的正文要求',topics='没有依据时全部改成通用品类话题')
-    copy.save_preferences(t,preferences);jobs=CodexJobs(lib);batch=jobs.prepare(t,key,settings(lib))
+def test_unified_copy_and_topic_policies_ignore_legacy_track_prompts_and_dedupe_topics(sample,tmp_path,monkeypatch):
+    _,lib,t,key=sample;copy=Copywriting(lib)
+    # Legacy DB rows that still contain per-track prompts must be ignored in favor of unified rules.
+    lib.db.submit(lambda c:c.execute(
+        'INSERT OR REPLACE INTO copy_preferences VALUES (?,?)',
+        (t,json.dumps({'mode':'whole','fields':['title','body','topics'],'prompts':{'title':'旧标题要求','body':'旧正文要求','topics':'旧话题要求'}}))
+    )).result()
+    assert 'prompts' not in copy.preferences(t)
+    jobs=CodexJobs(lib);batch=jobs.prepare(t,key,settings(lib))
+    assert 'prompts' not in json.loads(batch['request'])
     runner=CodexRuntime(lib,command_override=fake(tmp_path)[0],generated_root=tmp_path/'generated')
     runner.start(batch['id'],'copy');wait(runner)
     directory=jobs.directory(batch['id'])/'rounds/0001-copy'
     request=json.loads((directory/'request.json').read_text(encoding='utf-8'))
     sent=(directory/'prompt.txt').read_text(encoding='utf-8')
-    assert TOPIC_POLICY in sent and '平价耳环' in sent and '新中式饰品' in sent
-    assert request['prompts']==preferences['prompts'] # Saved user prompts preserved, including title/body.
-    assert copy.preferences(t)==preferences
+    assert COPY_POLICY in sent and TOPIC_POLICY in sent
+    assert '原始商品参考图' in sent and '表情 2' in sent and '去重优先' in sent
+    assert '旧标题要求' not in sent and '旧正文要求' not in sent and '旧话题要求' not in sent
+    assert 'prompts' not in request
     assert jobs.images(batch['id'])==[] and not (tmp_path/'generated').exists()
     # The field-specific topic policy must not affect title/body-only requests.
     request['fields']=['title','body'];sent=prompt(request,jobs.directory(batch['id']))
     assert TOPIC_POLICY not in sent.split('本轮输入：')[0]
-    assert topic_rule(topic_rule('旧要求'))==topic_rule('旧要求')
+    # Changing COPY_POLICY must rotate the shared-session profile fingerprint.
+    before_fp=profile(request,settings(lib))
+    with monkeypatch.context() as m:
+        m.setattr('xhs_assistant.content_policies.COPY_POLICY',COPY_POLICY+'\n微调')
+        assert profile(request,settings(lib))!=before_fp
+    # Candidate topics returned by model are normalized and deduplicated when topics is in fields.
+    from test_codex_formal import result
+    turn=jobs.start_round(batch['id'],'copy',fields=['title','body','topics'])
+    jobs.finish_round(turn['id'],result(jobs,turn,title='新标题',body='新正文',topics='#莲花耳钉, 莲花耳钉, #通勤耳饰#，莲花耳钉'))
+    latest=json.loads(jobs.copies(batch['id'])[0]['values_json'])
+    assert latest['topics']=='莲花耳钉, 通勤耳饰'
 
 
 @pytest.mark.parametrize('mode',['ok','review_problem'])

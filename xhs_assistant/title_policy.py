@@ -10,14 +10,23 @@ EMOJI_POINTS = {0xFE0F,0x20E3,0xA9,0xAE,0x203C,0x2049,0x2122,0x2139,
                 0x25AB,0x25B6,0x25C0,0x2B1B,0x2B1C,0x2B50,0x2B55,0x3030,0x303D,0x3297,0x3299}
 
 
-def count_title(title):
+def graphemes(title):
     finder=QTextBoundaryFinder(QTextBoundaryFinder.Grapheme,title)
-    encoded=title.encode('utf-16-le');previous=0;units=0
+    encoded=title.encode('utf-16-le');previous=0
     while (end:=finder.toNextBoundary())>=0:
         chars=encoded[previous*2:end*2].decode('utf-16-le');previous=end
-        points=[ord(c) for c in chars]
-        emoji=any(p in EMOJI_POINTS or any(a<=p<=b for a,b in EMOJI_RANGES) for p in points)
-        units+=4 if emoji else len(points) if all(p<=0x7F for p in points) else 2
+        yield chars
+
+
+def is_emoji(cluster):
+    return any(point in EMOJI_POINTS or any(a<=point<=b for a,b in EMOJI_RANGES)
+               for point in map(ord, cluster))
+
+
+def count_title(title):
+    units=0
+    for chars in graphemes(title):
+        units+=4 if is_emoji(chars) else len(chars) if chars.isascii() else 2
     return units/2
 
 

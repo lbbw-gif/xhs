@@ -97,6 +97,28 @@ def test_initial_generation_review_image_approval_and_invalidated_copy(workspace
     assert len(p.jobs.rounds(p.batch['id']))==count and not p.runtime.running
 
 
+def test_waiting_bundle_blocks_current_copy_confirmation(workspace, monkeypatch):
+    _, _, ui, panel = workspace
+    ui.copy.editors['title'].setPlainText('等待图文生成')
+    assert ui.copy.flush()
+    panel.status()
+    assert panel.confirm_edited.isHidden()
+    assert panel.generate.isEnabled() and panel.generate.objectName() == 'flowPrimary'
+    panel.generate.click()
+    wait(panel.runtime)
+    assert panel.confirm_edited.isEnabled()
+    item = dict(mode='bundle', state='waiting', done=0, rounds=[dict(kind='copy')])
+    monkeypatch.setattr(panel.bulk, 'state_for', lambda key: item)
+    panel.status()
+    assert panel.confirm_edited.isHidden() and not panel.confirm_edited.isEnabled()
+    assert not panel.approve_all_next.isEnabled()
+    panel.confirm_current_copy()
+    assert not panel.workflow_state()['copy']
+    item['state'] = 'succeeded'
+    panel.status()
+    assert panel.confirm_edited.isVisible() and panel.confirm_edited.isEnabled()
+
+
 def test_explicit_use_current_copy_is_the_only_skip_path(workspace):
     _,_,ui,p=workspace
     assert p.confirm_generate.isHidden()

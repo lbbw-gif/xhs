@@ -1,4 +1,5 @@
 """Topic chips shared by editable drafts, read-only candidates and previews."""
+import random
 from PySide6.QtCore import Qt, Signal, QTimer, QStringListModel
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QGridLayout,QPushButton,
     QLineEdit,QLabel,QTableWidget,QTableWidgetItem,QHeaderView,QAbstractItemView,
@@ -53,6 +54,11 @@ class TopicEditor(QWidget):
         self.diff_topics = set(); self.diff_color = ''
         layout=QVBoxLayout(self); layout.setContentsMargins(4,4,4,4); layout.setSpacing(4)
         self.chips=QWidget(); self.buttons=[];layout.addWidget(self.chips)
+        self.plus_button = QPushButton('＋', self.chips)
+        self.plus_button.setAccessibleName('随机添加一个话题')
+        self.plus_button.setToolTip('从话题库随机添加一个话题')
+        self.plus_button.setCursor(Qt.PointingHandCursor)
+        self.plus_button.clicked.connect(self.add_one)
         self.hint=QLabel(self.placeholder); layout.addWidget(self.hint)
         self.more=QPushButton('展开全部'); self.more.clicked.connect(self.toggle); layout.addWidget(self.more,0,Qt.AlignLeft)
         row=QHBoxLayout(); layout.addLayout(row)
@@ -68,8 +74,10 @@ class TopicEditor(QWidget):
         self.rebuild()
 
     def set_suggestions(self, names):
-        self.suggestions=list(names)
-        self.suggestion_model.setStringList(self.suggestions)
+        suggestions = list(names)
+        if suggestions != self.suggestions:
+            self.suggestions = suggestions
+            self.suggestion_model.setStringList(suggestions)
 
     def toPlainText(self): return self.value
     def set_diff_topics(self, names, color):
@@ -82,6 +90,8 @@ class TopicEditor(QWidget):
     def clear(self): self.setPlainText('')
     def isReadOnly(self): return self.readonly
     def setReadOnly(self, value):
+        if self.readonly == value:
+            return
         self.readonly=value; self.input.setVisible(not value and not self.inline_add and self.allow_add); self.add_button.setVisible(not value and not self.inline_add and self.allow_add); self.rebuild()
     def setPlaceholderText(self,text): self.placeholder=text; self.hint.setText(text)
     def setTabChangesFocus(self,value): pass
@@ -89,18 +99,20 @@ class TopicEditor(QWidget):
         if self.readonly or not self.allow_add: return
         self.setPlainText(', '.join(dict.fromkeys(self.names+parse_topics(self.input.text())))); self.input.clear()
     def add_one(self):
-        if self.readonly or not self.allow_add:return
-        value,ok=QInputDialog.getItem(self,'添加话题','输入一个话题，或从话题库选择',['']+self.suggestions,0,True)
-        if not ok or not value.strip():return
-        names=parse_topics(value)
-        if len(names)!=1:
-            QMessageBox.information(self,'添加话题','每次添加一个话题。');return
-        self.setPlainText(', '.join(dict.fromkeys(self.names+names)))
+        if self.readonly or not self.allow_add: return
+        existing = set(self.names)
+        pool = [name for name in dict.fromkeys(self.suggestions) if name and name not in existing]
+        if not pool:
+            QMessageBox.information(self, '添加话题', '当前赛道话题库已无未添加的可用话题。')
+            return
+        self.setPlainText(', '.join(self.names + [random.choice(pool)]))
     def remove(self,name):
         if not self.readonly: self.setPlainText(', '.join(n for n in self.names if n!=name))
     def toggle(self): self.expanded=not self.expanded; self.rebuild()
     def resizeEvent(self,event):
-        super().resizeEvent(event); self.rebuild()
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.rebuild()
     def rebuild(self):
         for widget in self.buttons:widget.hide();widget.deleteLater()
         self.buttons=[]
@@ -120,13 +132,14 @@ class TopicEditor(QWidget):
             if self.readonly: chip.setFocusPolicy(Qt.NoFocus)
             else: chip.clicked.connect(lambda checked=False,n=name:self.remove(n))
             chip.setGeometry(used,row*34,w,30);chip.show();self.buttons.append(chip);used+=w+5;column+=1
-        if self.inline_add and not self.readonly:
+        show_plus = self.inline_add and not self.readonly
+        if show_plus:
             row=min(row,1) if not self.expanded else row
             if hidden:row=2;used=0
             elif used+52>width:row+=1;used=0
-            plus=QPushButton('＋',self.chips);plus.setAccessibleName('添加一个话题');plus.setToolTip('添加一个话题')
-            plus.clicked.connect(self.add_one);plus.setGeometry(used,row*34,48,30);plus.show();self.buttons.append(plus)
-        self.chips.setFixedHeight((min(row+1,3 if self.inline_add else 2) if not self.expanded else row+1)*34 if self.names or (self.inline_add and not self.readonly) else 0)
+            self.plus_button.setGeometry(used,row*34,48,30)
+        self.plus_button.setVisible(show_plus)
+        self.chips.setFixedHeight((min(row+1,3 if self.inline_add else 2) if not self.expanded else row+1)*34 if self.names or show_plus else 0)
         self.hint.setVisible(not self.names)
         self.more.setVisible(bool(hidden) or self.expanded)
         self.more.setText(f'展开全部（另 {hidden} 个）' if not self.expanded else '收起')

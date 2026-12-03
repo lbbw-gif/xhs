@@ -2,7 +2,10 @@ import copy
 import json
 import pytest
 from tests.test_production import setup
-from xhs_assistant.material_sampling import MaterialSampling, KINDS
+from xhs_assistant.material_sampling import (
+    DEFAULT_RECENT_AVOID, MaterialSampling, KINDS,
+    recent_avoid_count, save_recent_avoid_count,
+)
 from xhs_assistant.copywriting import Copywriting
 from xhs_assistant.importers import Candidate
 from xhs_assistant.topics import Topics
@@ -123,3 +126,39 @@ def test_creation_long_title_and_preferences_rollback(setup,monkeypatch):
         m.setattr(p,'_snapshot',fail)
         with pytest.raises(OSError):s.create(track,product,'boost',None,2,'same',12)
     assert Topics(lib).quantity(track)==7
+
+
+def test_recent_avoid_dedupes_ten_drafts_falls_back_gracefully_and_persists_setting(setup):
+    lib,p,track,_,product,photos=setup;s=MaterialSampling(p)
+    assert recent_avoid_count(lib) == DEFAULT_RECENT_AVOID == 10
+    for i in range(2, 16):
+        lib.import_items(track,[Candidate('note',f'n{i}',f'标题{i}',f'正文{i}',topics=f'话题{i}',
+            images=photos[i%3:i%3+1],source_key=f'n{i}',fingerprint='v1')])
+    # Batch of 10 in same mode must use 10 distinct reference notes.
+    same_keys = s.create(track, product, 'boost', None, 10, 'same', 3)['keys']
+    same_versions = [p.detail(track, k)['draft']['source_version_id'] for k in same_keys]
+    assert len(set(same_versions)) == 10
+    # Batch of 10 in mixed mode must keep title, body and images each distinct across all 10 drafts.
+    mixed_keys = s.create(track, product, 'boost', None, 10, 'mixed', 3)['keys']
+    title_v, body_v, img_v = [], [], []
+    for k in mixed_keys:
+        c = Copywriting(lib).get(track, k)['current']
+        src = json.loads(c['sources'])
+        title_v.append(src['title']); body_v.append(src['body'])
+        img_v.append(p.detail(track, k)['draft']['source_version_id'])
+    assert len(set(title_v)) == 10 and len(set(body_v)) == 10 and len(set(img_v)) == 10
+    # Small track with fewer notes than avoid window falls back without error.
+    small = lib.save_track('小赛道'); small_p = lib.save_product(small, 'sp1', name='小商品')
+    for i in range(4):
+        lib.import_items(small,[Candidate('note',f's{i}',f'小标题{i}',f'小正文{i}',topics=f'小话题{i}',
+            images=photos[i%3:i%3+1],source_key=f's{i}',fingerprint='v1')])
+    small_keys = s.create(small, small_p, 'boost', None, 8, 'same', 2)['keys']
+    assert len(small_keys) == 8
+    first_four = [p.detail(small, k)['draft']['source_version_id'] for k in small_keys[:4]]
+    next_four = [p.detail(small, k)['draft']['source_version_id'] for k in small_keys[4:]]
+    assert len(set(first_four)) == 4 and len(set(next_four)) == 4
+    # Setting can be configured to 0 or custom values and rejects out-of-range inputs.
+    assert save_recent_avoid_count(lib, 0) == 0 and recent_avoid_count(lib) == 0
+    assert save_recent_avoid_count(lib, 15) == 15 and recent_avoid_count(lib) == 15
+    with pytest.raises(ValueError): save_recent_avoid_count(lib, -1)
+    with pytest.raises(ValueError): save_recent_avoid_count(lib, 101)

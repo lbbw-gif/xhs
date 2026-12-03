@@ -46,6 +46,60 @@ def test_delete_source_text_is_scoped_to_matching_versions_and_current_task(setu
     assert cw.independent_preview(track,[field])['values'][field]=='另一版本内容'
 
 
+@pytest.mark.parametrize('fields', [('title',), ('body',), ('title', 'body')])
+def test_library_removes_only_tasks_referencing_the_selected_fields(setup, fields):
+    lib,p,track,_,product,_=setup
+    title_task,body_task,published,uncertain=MaterialSampling(p).create(track,product,'boost',None,4)['keys']
+    source=Copywriting(lib).get(track,title_task)['sources']['title']
+    duplicate=lib.save_note(track,source['note_id'],source['id'],source['title'],source['body'],source['topics'],'新链接')
+    latest=lib.save_note(track,source['note_id'],duplicate,'新版标题','新版正文',source['topics'],'')
+
+    def split_sources(c):
+        c.execute("UPDATE copy_drafts SET sources=json_set(sources,'$.body',?) WHERE draft_id=?",(latest,title_task))
+        c.execute("UPDATE copy_drafts SET sources=json_set(sources,'$.title',?) WHERE draft_id=?",(latest,body_task))
+        c.executemany('INSERT INTO publication_records VALUES (?,?,?,?,?)',
+                      [('published',published,'succeeded','{}','now'), ('uncertain',uncertain,'uncertain','{}','now')])
+
+    lib.db.submit(split_sources).result()
+    selected={field:source[field] for field in fields}
+    args=track,source['note_id'],source['id'],selected
+    plan=lib.preview_source_material_removal(*args)
+    expected={key for field,key in [('title',title_task),('body',body_task)] if field in fields}
+    assert {task['id'] for task in plan['tasks'] if task['category']=='制作中'}==expected
+    assert lib.remove_source_materials(*args,None,confirmed=plan)==(len(expected),False)
+    assert {task['id'] for task in p.list_drafts(track)}=={title_task,body_task,published,uncertain}-expected
+    assert len(lib.query('SELECT id FROM publication_records'))==2
+    versions={item['id']:item for item in lib.note_versions(source['note_id'])}
+    for field in ('title','body'):
+        assert versions[source['id']][field]==versions[duplicate][field]==('' if field in fields else source[field])
+        assert versions[latest][field]!=source[field]
+
+
+@pytest.mark.parametrize('blocker', ['ai_queue','local_queue','status_changed'])
+def test_library_removal_aborts_entire_batch_on_queue_or_status_change(setup, blocker):
+    from xhs_assistant.codex_queue import KEY as AI_QUEUE
+    from xhs_assistant.local_pipeline_queue import KEY as LOCAL_QUEUE
+
+    lib,p,track,_,product,_=setup
+    keys=MaterialSampling(p).create(track,product,'boost',None,2)['keys']
+    source=Copywriting(lib).get(track,keys[0])['sources']['title']
+    args=track,source['note_id'],source['id'],{'title':source['title']}
+    plan=lib.preview_source_material_removal(*args)
+    before=lib.note_versions(source['note_id'])
+    if blocker=='status_changed':
+        lib.db.submit(lambda c:c.execute("INSERT INTO publication_records VALUES ('r',?,'uncertain','{}','now')",
+                                          (keys[0],))).result()
+        reason='关联任务已变化'
+    else:
+        lib.db.set(AI_QUEUE if blocker=='ai_queue' else LOCAL_QUEUE,
+                   json.dumps({'items':[{'draft':keys[0],'state':'queued'}]}))
+        reason='排队或处理中'
+    with pytest.raises(ValueError,match=reason):
+        lib.remove_source_materials(*args,None,confirmed=plan)
+    assert lib.note_versions(source['note_id'])==before
+    assert {task['id'] for task in p.list_drafts(track)}==set(keys)
+
+
 @pytest.mark.parametrize('fields',[('title',),('body',),('title','body')])
 def test_same_source_blanks_cancel_adopt_and_restore(setup,fields):
     lib,p,track,other,product,_=setup;svc=MaterialSampling(p);cw=Copywriting(lib)

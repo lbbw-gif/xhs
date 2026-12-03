@@ -154,7 +154,7 @@ class CodexJobs:
         if not previous or not self.images(previous[0]['id']) or self.rounds(batch['id']) or self.choices(batch['id']):
             return None
         old = previous[0]
-        inputs = lambda item: {k: v for k, v in json.loads(item['request']).items() if k not in ('batch_id', 'original')}
+        inputs = lambda item: {k: v for k, v in json.loads(item['request']).items() if k not in ('batch_id', 'original', 'prompts')}
         if old['active'] or old['media'] != batch['media'] or inputs(old) != inputs(batch):
             return None
         return old
@@ -235,8 +235,7 @@ class CodexJobs:
                 product={k:v for k,v in detail['product'].items() if k!='updated'},
                 original={f:current[f] for f in FIELDS}, references=references, targets=targets,
                 instructions=config.get('instructions',''), product_size=config.get('product_size',''),
-                prompts=Copywriting(self.library).preferences(track)['prompts'], settings=settings,
-                manual=manual_notes.ENABLED)
+                settings=settings, manual=manual_notes.ENABLED)
             if gallery:
                 request['reference_candidates'] = [copy(path, f'catalog-{index}')
                     for index, path in enumerate(self.library.paths([item['asset'] for item in gallery]), 1)]
@@ -290,7 +289,7 @@ class CodexJobs:
             payload = dict(batch_id=key, round_id=identity, round_no=ordinal, kind=kind, slot_id=slot,
                 fields=fields, feedback=feedback, values={f:current[f] for f in FIELDS}, candidate=candidate,
                 product=request['product'], references=request['references'], target=target,
-                instructions=request['instructions'], prompts=request['prompts'], manual=request['manual'])
+                instructions=request['instructions'], manual=request['manual'])
             payload['product_size'] = request['product_size']
             if (kind == 'image' and not active[slot]['adopted_version_id']
                     and not any(image['slot_id'] == slot for image in self.images(key))):
@@ -495,6 +494,9 @@ class CodexJobs:
                     raise ValueError('文案格式无效。')
                 if any(values[f]!=request['values'][f] for f in FIELDS if f not in request['fields']):
                     raise ValueError('Codex 改动了未勾选字段。')
+                if 'topics' in request['fields']:
+                    from .topics import parse_topics
+                    values['topics'] = ', '.join(parse_topics(values['topics']))
         def save(c):
             c.execute('BEGIN IMMEDIATE')
             if c.execute('SELECT state FROM codex_rounds WHERE id=?',(identity,)).fetchone()[0] not in ('queued','running'):
@@ -533,42 +535,21 @@ class CodexJobs:
             self.db.submit(save).result()
 
     def save_copy(self, candidate_id, revision, values):
-        candidate_revision, _ = self._save_copy(candidate_id, revision, values)
-        return candidate_revision
-
-    def save_manual_copy(self, candidate_id, revision, values, draft, current_revision):
-        return self._save_copy(candidate_id, revision, values, manual=(draft, current_revision))
-
-    def _save_copy(self, candidate_id, revision, values, *, manual=None):
         if set(values)!=set(FIELDS) or any(not isinstance(v,str) for v in values.values()):
             raise ValueError('候选文案格式无效。')
         def save(c):
             c.execute('BEGIN IMMEDIATE')
-            found=c.execute('''SELECT a.revision,a.adopted_revision,a.batch_id,b.draft_id,b.track_id,b.active
+            found=c.execute('''SELECT a.revision,a.adopted_revision,b.draft_id
                 FROM codex_copy_candidates a JOIN codex_batches b ON b.id=a.batch_id WHERE a.id=?''',
                 (candidate_id,)).fetchone()
             if not found or found[0] != revision:
                 raise ValueError('候选已变化，请重新查看。')
-            _, adopted_revision, batch, draft, track, active = found
-            if manual and (draft != manual[0] or not active):
-                raise ValueError('当前任务包已变化，请重新查看。')
-            if manual and valid_copy(values):
-                from .content_audits import confirm_copy
-                current = Copywriting.require(c, track, draft)
-                if current['revision'] != manual[1]:
-                    raise ValueError('当前文案已变化，请重新核对。')
-                confirmed = Copywriting.update(c, draft, current, values, '采用 Codex 结果 '+candidate_id)
-                c.execute('''UPDATE codex_copy_candidates
-                    SET values_json=?,revision=revision+1,adopted_revision=? WHERE id=?''',
-                    (encode(values), confirmed, candidate_id))
-                confirm_copy(c, draft, confirmed)
-                c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?', (confirmed, batch))
-                return revision+1, {**current, **values, 'revision': confirmed}
+            _, adopted_revision, draft = found
             if adopted_revision is not None:
                 c.execute('''UPDATE content_audits SET copy_revision=NULL WHERE copy_revision=?
                     AND draft_id=?''', (adopted_revision, draft))
             c.execute('UPDATE codex_copy_candidates SET values_json=?,revision=revision+1,adopted_revision=NULL WHERE id=?',(encode(values),candidate_id))
-            return revision+1, None
+            return revision+1
         return self.db.submit(save).result()
 
     def adopt_copy(self, key, candidate_id=None):

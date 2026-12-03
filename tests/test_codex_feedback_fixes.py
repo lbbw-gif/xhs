@@ -18,9 +18,9 @@ def test_product_image_stays_inside_compact_selector(tmp_path,monkeypatch,height
     path=tmp_path/'portrait.png';Image.new('RGB',(60,140),'blue').save(path)
     box=ProductComboBox();box.addItem('商品','p');box.setItemData(0,dict(name='商品',external_id='p',paths=[str(path)]),PRODUCT_ROLE)
     recorded=[];original=ProductDelegate.draw_image
-    def draw(painter,rect,path):
+    def draw(painter,rect,path,*,pending=False):
         recorded.append((rect,painter.clipBoundingRect().toAlignedRect()))
-        original(painter,rect,path)
+        original(painter,rect,path,pending=pending)
     monkeypatch.setattr(box.delegate,'draw_image',draw)
     box.setFixedSize(360,height);box.show();APP.processEvents();box.grab()
     assert recorded and all(clip.contains(rect) for rect,clip in recorded)
@@ -40,6 +40,7 @@ def test_cleaner_copy_layout_and_model_choice_preserve_config(tmp_path):
         config={**settings(h.service),'model':'gpt-6.1-luna'}
         h.service.db.set('codex_settings',json.dumps(config))
         dialog=CodexSettings(panel)
+        assert dialog.windowTitle()=='Codex 设置' and not hasattr(dialog,'prompts')
         assert dialog.model.currentText()=='gpt-6.1-luna'  # No silent model replacement.
         assert dialog.model.findText('gpt-6.1-sol')>=0 and dialog.model.findText('gpt-6-luna')>=0
         assert dialog.model.findText('gpt-6.1-luna')==-1
@@ -48,6 +49,10 @@ def test_cleaner_copy_layout_and_model_choice_preserve_config(tmp_path):
         dialog.model.setCurrentIndex(dialog.model.findText('gpt-6-luna'));dialog.save()
         assert settings(h.service)['model']=='gpt-6-luna'
         assert h.service.query('SELECT * FROM codex_rounds')==[]
+        assert h.recent_avoid_spin.value()==10
+        h.recent_avoid_spin.setValue(6);h.save_recent_avoid_setting()
+        from xhs_assistant.material_sampling import recent_avoid_count
+        assert recent_avoid_count(h.service)==6 and '近 6 篇' in h.recent_avoid_hint.text()
     finally:w.close();h.close_service()
 
 

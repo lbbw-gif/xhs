@@ -318,8 +318,6 @@ def test_approval_never_revives_after_reverting_a_change(sample,kind):
 
 
 def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QMessageBox
     from xhs_assistant.app import MainWindow
     from xhs_assistant.topic_ui import TopicEditor
     w=MainWindow(Runtime(tmp_path/'ui'));h=w.library;ui=h.production;flow=ui.content_flow;panel=flow.panel
@@ -336,16 +334,12 @@ def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
         candidate_body = panel.candidates['body'].toPlainText()
         source = ui.copy.state['sources']['body']
 
-        def confirm_delete():
-            dialog = APP.activeModalWidget()
-            assert isinstance(dialog, QMessageBox)
-            next(button for button in dialog.buttons() if button.text() == '永久删除并清空').click()
-
-        QTimer.singleShot(0, confirm_delete)
-        panel.source_actions['body'].trigger()
+        panel.source_actions['body'].click()
         settle(h)
-        assert ui.copy.current['body'] == ''
-        assert h.service.note_versions(source['note_id'])[0]['body'] == ''
+        assert h.navigation.current == '对标笔记'
+        assert h.versions[h.version.currentIndex()]['id'] == source['id']
+        assert h.note_text.toPlainText() == source['body']
+        assert h.navigate('任务编排')
         assert panel.candidates['body'].toPlainText() == candidate_body
         session=panel.jobs.batch(panel.batch['id'])['session_id']
         assert panel.confirm_generate.isVisible() and panel.confirm_generate.isEnabled()
@@ -355,7 +349,7 @@ def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
         assert not panel.runtime.running and not panel.queue
         assert flow.state['copy'] and not flow.state['images'], (panel.status_label.text(), ui.copy.save_status.text(), flow.message.text())
         assert ui.copy.current['body'] == candidate_body
-        assert h.service.note_versions(source['note_id'])[0]['body'] == ''
+        assert h.service.note_versions(source['note_id'])[0]['body'] == source['body']
         assert any(round_['kind'] == 'image' and round_['state'] == 'succeeded'
                    for round_ in panel.jobs.rounds(panel.batch['id']))
         assert flow.index==0 and not flow.primary.isEnabled()
@@ -365,9 +359,15 @@ def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
         assert flow.state['copy'] and flow.state['images'],flow.message.text()
         assert flow.primary.isEnabled()
         flow.primary.click();APP.processEvents();assert flow.index==2
+        flow.switch(0);ui.copy.editors['title'].setPlainText('再次手动修改');ui.copy.flush();flow.refresh()
+        assert flow.state['copy'] and flow.state['images']
+        flow.switch(2);assert flow.index==2
         flow.switch(0);ui.copy.editors['title'].setPlainText('字'*21);ui.copy.flush();flow.refresh()
         assert not flow.state['copy'] and flow.state['images']
+        flow.switch(2);assert flow.index==0
         ui.copy.editors['title'].setPlainText('再次手动修改');ui.copy.flush();flow.refresh()
+        assert not flow.state['copy'] and flow.state['images']
+        panel.confirm_edited.click();APP.processEvents();flow.refresh()
         assert flow.state['copy'] and flow.state['images']
         flow.switch(2);assert flow.index==2
         panel.enlarge # Viewer is available, no browser or AI launched.
@@ -390,6 +390,7 @@ def test_main_image_action_errors_remain_visible(tmp_path,monkeypatch):
 
 
 def test_candidate_editor_saves_while_batch_generates_images(tmp_path):
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QTextCursor
     from PySide6.QtTest import QTest
     from xhs_assistant.app import MainWindow
@@ -410,12 +411,13 @@ def test_candidate_editor_saves_while_batch_generates_images(tmp_path):
 
     try:
         track, _, product, _ = seed(host, tmp_path)
-        draft, = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 1))
+        draft, other = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 2))
         ui.reload(draft)
         settle(host)
         host.navigate('任务编排')
         window.show()
         APP.processEvents()
+        original_body = ui.copy.editors['body'].toPlainText()
         panel.runtime.override, panel.runtime.generated_root = fake(tmp_path, 'hold_image')
         panel.bulk.submit([panel.current_record()], 'bundle', ['title', 'body', 'topics'])
         wait_for(lambda: (panel.bulk.active_progress(draft) or {}).get('kind') == 'image' and panel.candidate)
@@ -429,13 +431,36 @@ def test_candidate_editor_saves_while_batch_generates_images(tmp_path):
         edited = editor.toPlainText()
         assert edited.endswith(' saved while rendering')
         wait_for(lambda: not panel.dirty)
+        APP.processEvents()
         batch_id, candidate = panel.batch['id'], panel.candidate
         saved = next(item for item in panel.jobs.copies(batch_id) if item['id'] == candidate)
         assert json.loads(saved['values_json'])['body'] == edited
-        assert ContentProgress(host.service).state(track, draft)['copy']
-        assert Copywriting(host.service).get(track, draft)['current']['body'] == edited
-        assert editor.isVisible()
+        assert saved['adopted_revision'] is None
+        assert not ContentProgress(host.service).state(track, draft)['copy']
+        assert Copywriting(host.service).get(track, draft)['current']['body'] == original_body
+        assert ui.copy.editors['body'].toPlainText() == original_body
+        assert editor.isVisible() and panel.copy_mode == 'compare'
+        assert ui.copy.editors['body'].extraSelections() or editor.extraSelections()
         assert (panel.bulk.active_progress(draft) or {}).get('kind') == 'image'
+
+        # Switching to another task and back keeps unconfirmed compare view and edited candidate.
+        other_row = next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id'] == other)
+        draft_row = next(i for i in range(ui.tasks.count()) if ui.tasks.item(i).data(Qt.UserRole)['id'] == draft)
+        ui.tasks.setCurrentRow(other_row); settle(host); APP.processEvents()
+        ui.tasks.setCurrentRow(draft_row); settle(host); APP.processEvents()
+        assert not ContentProgress(host.service).state(track, draft)['copy']
+        assert panel.copy_mode == 'compare' and panel.candidate == candidate
+        assert panel.candidates['body'].toPlainText() == edited
+        assert ui.copy.editors['body'].toPlainText() == original_body
+        assert ui.copy.editors['body'].extraSelections() or panel.candidates['body'].extraSelections()
+
+        # Editing the left-hand original copy while unconfirmed saves draft without auto-confirming or hiding compare view.
+        ui.copy.editors['title'].setPlainText('原稿临时微调')
+        assert ui.copy.flush()
+        ui.content_flow.refresh()
+        assert not ContentProgress(host.service).state(track, draft)['copy']
+        assert panel.copy_mode == 'compare' and panel.candidate == candidate
+        assert panel.candidates['body'].isVisible()
 
         panel.runtime.generated_root.mkdir(exist_ok=True)
         (panel.runtime.generated_root/'continue-image').touch()
@@ -443,6 +468,7 @@ def test_candidate_editor_saves_while_batch_generates_images(tmp_path):
         assert panel.bulk.state_for(draft)['state'] == 'succeeded'
         assert panel.jobs.images(batch_id)
         assert panel.candidates['body'].toPlainText() == edited
+        assert not ContentProgress(host.service).state(track, draft)['copy']
         assert not ContentProgress(host.service).state(track, draft)['images']
     finally:
         window.close()

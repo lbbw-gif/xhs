@@ -1,4 +1,5 @@
 const url = 'https://ark.xiaohongshu.com/app-datacenter/note-data/goods';
+const normalUrl = 'https://ark.xiaohongshu.com/app-datacenter/note-data/normal';
 const adUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/new-customer-trial/create?type=standard';
 const adManageUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/manage?type=standard';
 const r2AdUrl = 'https://chengfeng.xiaohongshu.com/cf/ad/r2/create?marketingDemand=1&from=manage';
@@ -40,6 +41,25 @@ function drainPending() {
   }
 }
 
+async function collectNoteTab(target, job, window, dispatch) {
+  const tab = await chrome.tabs.create({url: target, active: false,
+    ...(window?.id >= 0 ? {windowId: window.id} : {})});
+  dispatch.tabOpenedAt ??= Date.now();
+  dispatch.reusedWindow = window?.id >= 0 && tab.windowId === window.id;
+  try {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      try {
+        return await chrome.tabs.sendMessage(tab.id, job);
+      } catch {
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    }
+    return {reason: '千帆页面无法读取，请检查 Edge 登录。'};
+  } finally {
+    await chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
 async function collect(pushed) {
   if (!binding) return;
   if (running) {
@@ -47,22 +67,25 @@ async function collect(pushed) {
     return;
   }
   running = true;
-  let tab;
   let job;
   try {
     job = await native('next');
     if (!job?.id) return;
     const window = await chrome.windows.getLastFocused({windowTypes: ['normal']}).catch(() => null);
-    tab = await chrome.tabs.create({url, active: false, ...(window?.id >= 0 ? {windowId: window.id} : {})});
-    const dispatch = {pushed: Boolean(pushed), tabOpenedAt: Date.now(),
-      reusedWindow: window?.id >= 0 && tab.windowId === window.id};
-    let result;
-    for (let attempt = 0; attempt < 30; attempt++) {
-      try {
-        result = await chrome.tabs.sendMessage(tab.id, job);
-        break;
-      } catch {
-        await new Promise(resolve => setTimeout(resolve, 500));
+    const dispatch = {pushed: Boolean(pushed)};
+    let result = await collectNoteTab(url, job, window, dispatch);
+    if (job.includeNormal) {
+      const verified = page => page?.verified === true && page.actual === job.target &&
+        !page.reason && Array.isArray(page.entries);
+      if (!verified(result)) {
+        result = {reason: '商品笔记：' + (result?.reason || '采集范围未通过核验。')};
+      } else {
+        const normal = await collectNoteTab(normalUrl, {...job, normal: true}, window, dispatch)
+          .catch(error => ({reason: String(error)}));
+        result = verified(normal)
+          ? {actual: job.target, verified: true, includesNormal: true, entries: [...result.entries, ...normal.entries]}
+          : {actual: job.target, goodsVerified: true, entries: result.entries,
+            reason: '普通笔记：' + (normal?.reason || '采集范围未通过核验。')};
       }
     }
     await native('result', {id: job.id,
@@ -73,7 +96,6 @@ async function collect(pushed) {
         .catch(() => {});
     }
   } finally {
-    if (tab) await chrome.tabs.remove(tab.id).catch(() => {});
     running = false;
     drainPending();
   }

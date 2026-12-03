@@ -278,14 +278,19 @@ class Production:
             return self.db.submit(save).result()
 
     def list_drafts(self, track, *, draft_ids=None):
+        return self.db.submit(lambda c: self.draft_records(c, track, draft_ids=draft_ids)).result()
+
+    @staticmethod
+    def draft_records(c, track, *, draft_ids=None):
         from .task_status import PROGRESS_COLUMNS, decorate
         keys = tuple(dict.fromkeys(draft_ids)) if draft_ids is not None else None
         if keys == ():
             return []
         restriction = ' AND d.id IN (' + ','.join('?' for _ in keys) + ')' if keys else ''
-        records = self.library.query(f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
+        records = rows(c, f'''SELECT d.*,p.external_id,p.name,pl.mode,pi.target,pi.quantity,
             {PROGRESS_COLUMNS},
             {STATE_SQL} AS review_state, {STATUS_SQL} AS publication_status,
+            (SELECT revision FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_revision,
             (SELECT title FROM copy_drafts cd WHERE cd.draft_id=d.id) AS copy_title,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1) AS image_count,
             (SELECT count(*) FROM image_slots s WHERE s.draft_id=d.id AND s.active=1 AND s.adopted_version_id IS NOT NULL) AS result_count
@@ -296,11 +301,9 @@ class Production:
             return []
         from .content_audits import status
         from .mobile_distribution import dispatched_drafts
-        audits, sent = self.db.submit(
-            lambda c: ({r['id']: status(c, r['id']) for r in records}, dispatched_drafts(c, track, draft_ids=keys))
-        ).result()
+        sent = dispatched_drafts(c, track, draft_ids=keys)
         for record in records:
-            value=audits[record['id']]
+            value=status(c, record['id'])
             record.update(copy_confirmed=value['copy'], images_confirmed=value['images'],
                           mobile_dispatched=record['id'] in sent)
             if record['review_state']=='可用成稿' and not all(value.values()):record['review_state']='待审核'

@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime
 from uuid import uuid4
 
-VERSION = 33
+VERSION = 36
 
 def migrate(conn, path, version):
     if version and version < VERSION:
@@ -243,5 +243,13 @@ def migrate(conn, path, version):
         if version < 33:
             from .qianfan_featured import install as install_qianfan_featured
             install_qianfan_featured(conn)
+        if version < 34:
+            from .qianfan import install_blue_links
+            install_blue_links(conn)
+        if version < 36:
+            from .qianfan import install_ordinary_candidates
+            install_ordinary_candidates(conn)
+            # Older runs either lacked both-list verification or discarded unmatched ordinary notes.
+            conn.execute("UPDATE qianfan_runs SET state='goods_only' WHERE state='complete'")
         conn.execute('PRAGMA application_id=1481134913')
         conn.execute(f'PRAGMA user_version={VERSION}')

@@ -53,15 +53,15 @@ def test_five_drafts_share_one_sixth_rotates_revisit_reprepare_restart_and_image
     assert jobs.batch(first)['session_id']==sessions[0]
     fresh=jobs.prepare(t,batches[0][0],settings(lib));runner.start(fresh['id'],'copy');wait(runner)
     assert jobs.batch(fresh['id'])['session_id']==sessions[0] and jobs.shared_session(fresh['id'])['count']==5
-    # First seed contains common policies; following rounds append only current inputs.
+    # First seed contains common policies; every copy round explicitly repeats current copy/topic rules.
     a=jobs.directory(first)/'rounds/0001-copy';b=jobs.directory(batches[1][1])/'rounds/0001-copy'
     assert json.loads((a/'launch.json').read_text(encoding='utf-8'))['shared_session']['include_rules']
     assert not json.loads((b/'launch.json').read_text(encoding='utf-8'))['shared_session']['include_rules']
-    assert '共用字段改写要求' in (a/'prompt.txt').read_text(encoding='utf-8')
-    assert '共用字段改写要求' not in (b/'prompt.txt').read_text(encoding='utf-8')
+    assert '共用字段改写要求' not in (a/'prompt.txt').read_text(encoding='utf-8')
     assert '不同 batch_id 是独立任务' in (b/'prompt.txt').read_text(encoding='utf-8')
-    assert '其他内容逐字保留' in (b/'prompt.txt').read_text(encoding='utf-8')
-    assert '其他内容逐字保留' in (jobs.directory(first)/'rounds/0003-copy'/'prompt.txt').read_text(encoding='utf-8')
+    assert '统一文案改写规则' in (b/'prompt.txt').read_text(encoding='utf-8')
+    assert '统一话题适配规则' in (b/'prompt.txt').read_text(encoding='utf-8')
+    assert '统一文案改写规则' in (jobs.directory(first)/'rounds/0003-copy'/'prompt.txt').read_text(encoding='utf-8')
     runner.shutdown();root=runtime.root;runtime.close()
     reopened=Runtime(root)
     try:
@@ -93,3 +93,21 @@ def test_profile_change_and_busy_round_cannot_silently_rebind_or_consume_a_slot(
     with pytest.raises(ValueError,match='共用改写要求已变化'):
         jobs.start_round(batch['id'],'copy',session_config={**config,'model':'other'})
     assert jobs.batch(batch['id'])['session_id']=='11111111-1111-4111-8111-111111111111'
+
+
+@pytest.mark.parametrize('rule', ['_PERSON', '_CAMERA', '_BACKGROUND', '_IMAGE_ROUND_FLOW'])
+def test_image_creative_rule_changes_session_profile(monkeypatch, rule):
+    from xhs_assistant import codex_runtime, content_policies
+    from xhs_assistant.codex_sessions import profile
+
+    config = dict(model='test', effort='low')
+    before = profile({'kind': 'copy'}, config)
+    assert before == profile({'kind': 'image', 'image_creative': {'person': 'new'}}, config)
+
+    if rule == '_IMAGE_ROUND_FLOW':
+        monkeypatch.setattr(codex_runtime, rule, codex_runtime._IMAGE_ROUND_FLOW + '规则更新')
+    else:
+        rules = getattr(content_policies, rule)
+        key = next(iter(rules))
+        monkeypatch.setattr(content_policies, rule, {**rules, key: rules[key] + '规则更新'})
+    assert profile({'kind': 'copy'}, config) != before

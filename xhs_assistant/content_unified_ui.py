@@ -46,7 +46,7 @@ def action(caption, callback, layout):
 
 class CodexSettings(QDialog):
     def __init__(self,panel):
-        super().__init__(panel);self.panel=panel;self.setWindowTitle('Codex 与改写要求');self.resize(700,600)
+        super().__init__(panel);self.panel=panel;self.setWindowTitle('Codex 设置');self.resize(620,340)
         box=QVBoxLayout(self);form=QFormLayout();box.addLayout(form)
         value=settings(panel.ui.host.service)
         self.cli=QLineEdit(value['codex']);row=QHBoxLayout();row.addWidget(self.cli,1)
@@ -57,11 +57,7 @@ class CodexSettings(QDialog):
         self.effort=QComboBox();self.effort.addItems(['low','medium','high','xhigh']);self.effort.setCurrentText(value['effort']);form.addRow('推理强度',self.effort)
         self.copy_time=QSpinBox();self.copy_time.setRange(30,600);self.copy_time.setValue(value['copy_timeout']);self.copy_time.setSuffix(' 秒');form.addRow('文案限时',self.copy_time)
         self.image_time=QSpinBox();self.image_time.setRange(60,1800);self.image_time.setValue(value['image_timeout']);self.image_time.setSuffix(' 秒');form.addRow('每张图片限时',self.image_time)
-        box.addWidget(text('使用本机 Codex 已有的 ChatGPT 登录。每轮完成后结束进程，审核期间不持续等待；失败或超时不自动重试。'))
-        self.preferences=panel.ui.copy.service.preferences(panel.ui.copy.track)
-        tabs=QTabWidget();box.addWidget(tabs,1);self.prompts={}
-        for field in FIELDS:
-            edit=QPlainTextEdit(self.preferences['prompts'][field]);tabs.addTab(edit,LABELS[field]+'要求');self.prompts[field]=edit
+        box.addWidget(text('使用本机 Codex 已有的 ChatGPT 登录。文案与话题已统一使用系统内建规则，所有赛道共用；每轮完成后结束进程，失败或超时不自动重试。'))
         self.error=text('');box.addWidget(self.error)
         buttons=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel);buttons.accepted.connect(self.save);buttons.rejected.connect(self.reject);box.addWidget(buttons)
 
@@ -74,9 +70,6 @@ class CodexSettings(QDialog):
             value=dict(codex=self.cli.text().strip(),model=self.model.currentText().strip(),effort=self.effort.currentText(),copy_timeout=self.copy_time.value(),image_timeout=self.image_time.value())
             validate_settings(value)
             self.panel.ui.host.service.db.set('codex_settings',json.dumps(value,ensure_ascii=False))
-            self.preferences['prompts']={f:e.toPlainText() for f,e in self.prompts.items()}
-            self.panel.ui.copy.service.save_preferences(self.panel.ui.copy.track,self.preferences)
-            self.panel.ui.copy.preferences=self.preferences
             self.accept()
         except Exception as exc:self.error.setText(str(exc))
 
@@ -263,35 +256,48 @@ class UnifiedPanel(QWidget):
         self.stage_scroll.setWidget(self.splitter);outer.addWidget(self.stage_scroll,1)
         left=QWidget();left.setMinimumWidth(420);self.splitter.addWidget(left)
         box=QVBoxLayout(left);box.setContentsMargins(0,0,8,0);box.setSpacing(8)
-        heading=QHBoxLayout();box.addLayout(heading)
+        heading=QGridLayout();heading.setHorizontalSpacing(10);box.addLayout(heading)
+        heading.setColumnStretch(0,1);heading.setColumnStretch(1,1)
+        candidate_header=QHBoxLayout();heading.addLayout(candidate_header,0,1)
         self.current_heading=text('原文');self.candidate_heading=text('Codex 候选 · 可编辑')
-        heading.addWidget(self.current_heading,1);heading.addWidget(self.candidate_heading,1)
+        heading.addWidget(self.current_heading,0,0)
+        candidate_header.addWidget(self.candidate_heading,1)
+        self.copy_feedback_toggle=action('修改文案',lambda:None,candidate_header)
+        self.copy_feedback_toggle.setCheckable(True)
         self.copy_versions_button=QPushButton('文案版本');self.copy_versions_button.clicked.connect(flow.copy_history)
         self.history=QComboBox();self.history.setMinimumContentsLength(10);self.history.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.history.setMaximumWidth(260);self.history.setAccessibleName('文案候选版本');self.history.currentIndexChanged.connect(self.choose_copy)
+        candidate_header.addWidget(self.copy_versions_button);candidate_header.addWidget(self.history)
         grid=QGridLayout();self.copy_grid=grid;grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(10);box.addLayout(grid,1)
         self.candidates={};self.scopes={};self.source_actions={}
         for row,field in enumerate(FIELDS):
             check=QCheckBox(LABELS[field]);check.setChecked(True);self.scopes[field]=check
             if field == 'topics':
-                grid.addWidget(check,row*2,0,1,2)
+                left_topic_row=QHBoxLayout()
+                left_topic_row.addWidget(check)
+                self.topic_count_label=text('');self.topic_count_label.setWordWrap(False)
+                left_topic_row.addWidget(self.topic_count_label)
+                left_topic_row.addStretch()
+                grid.addLayout(left_topic_row,row*2,0)
+                right_topic_row=QHBoxLayout()
+                self.candidate_topic_count_label=text('');self.candidate_topic_count_label.setWordWrap(False)
+                self.candidate_topic_count_label.hide()
+                right_topic_row.addWidget(self.candidate_topic_count_label)
+                right_topic_row.addStretch()
+                grid.addLayout(right_topic_row,row*2,1)
             else:
                 label_row=QHBoxLayout()
                 label_row.addWidget(check)
-                more_text=QPushButton('…')
-                more_text.setAccessibleName(LABELS[field]+'来源操作')
-                more_text.setToolTip(LABELS[field]+'来源操作')
-                source_menu=QMenu(more_text)
-                self.source_actions[field]=source_menu.addAction(
-                    '永久删除来源'+LABELS[field]+'…',lambda f=field:self.delete_source_text(f))
-                more_text.setMenu(source_menu)
-                label_row.addWidget(more_text)
+                source_button=QPushButton('查看来源')
+                source_button.setAccessibleName('查看'+LABELS[field]+'来源')
+                source_button.clicked.connect(lambda checked=False,f=field:self.locate_text_source(f))
+                self.source_actions[field]=source_button
+                label_row.addWidget(source_button)
                 label_row.addStretch()
                 grid.addLayout(label_row,row*2,0,1,2)
             check.toggled.connect(lambda value,f=field:self.ui.copy.fields[f].setChecked(value))
             current=self.ui.copy.editors[field]
             if field=='topics':
-                current.allow_add=True;current.inline_add=True;current.setReadOnly(current.isReadOnly())
                 candidate=TopicEditor(allow_add=True,inline_add=True)
             else:
                 candidate=QPlainTextEdit();candidate.setTabChangesFocus(True)
@@ -312,15 +318,11 @@ class UnifiedPanel(QWidget):
         a.valueChanged.connect(lambda:sync(a,b));b.valueChanged.connect(lambda:sync(b,a))
         hints=QHBoxLayout();hints.addWidget(self.ui.copy.title_count,1);hints.addWidget(self.ui.copy.save_status);box.addLayout(hints)
         self.splitter.addWidget(self.image_panel());self.splitter.setStretchFactor(0,7);self.splitter.setStretchFactor(1,3);self.splitter.setSizes([850,365])
-        copy_actions=QHBoxLayout();box.insertLayout(1,copy_actions)
-        self.copy_feedback_toggle=action('修改文案…',lambda:None,copy_actions)
-        self.copy_feedback_toggle.setCheckable(True);copy_actions.addStretch()
-        copy_actions.addWidget(self.copy_versions_button);copy_actions.addWidget(self.history)
         self.copy_feedback_panel=QWidget();feedback=QVBoxLayout(self.copy_feedback_panel);feedback.setContentsMargins(0,0,0,0)
         label=text('文案修改意见');feedback.addWidget(label)
         row=QHBoxLayout();feedback.addLayout(row)
         self.feedback=QLineEdit();self.feedback.setPlaceholderText('例如：更口语，保留原来的开头');label.setBuddy(self.feedback);row.addWidget(self.feedback,1)
-        self.rewrite=action('按反馈重写',self.rewrite_copy,row);box.insertWidget(2,self.copy_feedback_panel)
+        self.rewrite=action('按反馈重写',self.rewrite_copy,row);box.insertWidget(1,self.copy_feedback_panel)
         self.copy_feedback_panel.hide();self.copy_feedback_toggle.toggled.connect(self.toggle_copy_feedback)
         buttons=QHBoxLayout();outer.addLayout(buttons)
         self.approve_all_next=action('全通过并下一篇',self.approve_and_next,buttons)
@@ -356,6 +358,13 @@ class UnifiedPanel(QWidget):
     def current_busy(self):
         return ((self.runtime.running or bool(self.queue)) and self.key == self.single_draft
                 or self.bulk.holds(self.key))
+
+    @property
+    def production_locked(self):
+        if self.current_busy:
+            return True
+        item = self.bulk.state_for(self.key)
+        return bool(item and item.get('mode') == 'bundle' and item['state'] == 'waiting')
 
     single_draft = None
 
@@ -472,20 +481,24 @@ class UnifiedPanel(QWidget):
     def image_panel(self):
         from .production_ui import ImagePreview
         from .content_filmstrip import Filmstrip
-        right=QWidget();right.setMinimumWidth(255);box=QVBoxLayout(right);box.setContentsMargins(8,0,0,0);box.setSpacing(6)
+        right=QWidget();box=QVBoxLayout(right);box.setContentsMargins(8,0,0,0);box.setSpacing(6)
         self.image_heading=text('图片 · 默认成品，按住看原图');box.addWidget(self.image_heading)
         self.creative_controls=ImageCreativeControls()
         self.creative_controls.setVisible(not manual_notes.ENABLED)
         box.addWidget(self.creative_controls)
         self.photo=ImagePreview();self.photo.setMinimumHeight(140);box.addWidget(self.photo,1)
-        row=QHBoxLayout();box.addLayout(row)
-        action('放大对比',self.enlarge,row)
+        row=QHBoxLayout();row.setSpacing(10);box.addLayout(row)
+        enlarge=action('放大对比',self.enlarge,row);row.addStretch()
         self.random_images=action('随机图片',lambda:self.media_action('random'),row)
+        row.addStretch()
+        self.image_source_button=action('查看来源',self.locate_image_source,row)
+        self.image_source_button.setAccessibleName('查看原图来源')
+        self.image_source_button.setEnabled(False)
+        row.addStretch()
         more=QPushButton('图片管理');menu=QMenu(more);more.setMenu(menu);row.addWidget(more)
         self.image_more=more
-        self.image_source_action=menu.addAction('定位原图来源…',self.locate_image_source)
-        menu.aboutToShow.connect(self.update_image_source_action)
-        menu.addSeparator()
+        for control in (enlarge,self.random_images,self.image_source_button,self.image_more):
+            control.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
         for caption,callback in [('导入成品',self.ui.import_images),('替换单张',self.ui.replace_one),('恢复移除图片',lambda:self.ui.restore_dialog.exec()),('图片版本与恢复',lambda:self.ui.version_dialog.exec())]:menu.addAction(caption,callback)
         self.gallery=Filmstrip();self.gallery.setFixedHeight(146)
         self.gallery.can_reorder=lambda:bool(self.ui.detail) and self.ui.host.future is None and not self.current_busy and not self.ui.copy.fill_locked and not self.ui.processing.running
@@ -513,44 +526,17 @@ class UnifiedPanel(QWidget):
     def paint_later(self):
         if hasattr(self,'paint_timer'):self.paint_timer.start(0)
 
-    def delete_source_text(self, field):
+    def locate_text_source(self, field):
         copy=self.ui.copy
-        if not self.source_actions[field].isEnabled() or not copy.flush():
+        if not self.source_actions[field].isEnabled() or not self.ui.flush_copy():
             return
         source=copy.state['sources'].get(field)
-        if not source or not source[field].strip():
-            return
-        key,track,revision=copy.key,copy.track,copy.current['revision']
-        label=LABELS[field]
-        prompt=QMessageBox(QMessageBox.Warning,'永久删除来源'+label,
-            '将从同一篇对标笔记的当前及历史版本中删除这段原文，并清空当前任务的'+label+'。\n'
-            '其他任务及文案版本中的副本会保留。此操作无法撤销。',parent=self)
-        prompt.setTextFormat(Qt.PlainText)
-        original=source[field]
-        preview=original if len(original)<=240 else original[:240]+'…'
-        prompt.setInformativeText('资料库原文\n'+preview)
-        prompt.setDetailedText(original)
-        remove=prompt.addButton('永久删除并清空',QMessageBox.DestructiveRole)
-        cancel=prompt.addButton('取消',QMessageBox.RejectRole)
-        prompt.setDefaultButton(cancel)
-        prompt.setEscapeButton(cancel)
-        prompt.exec()
-        if prompt.clickedButton()!=remove:
-            return
-        try:
-            count=copy.service.delete_source_text(track,key,revision,field,source['id'],original)
-        except Exception as exc:
-            QMessageBox.warning(self,'未删除',str(exc))
-            return
-        copy.switch_task()
-        self.ui.host.reload_edited_note(source['note_id'],select=False)
-        self.ui.update_task_title(key,copy.current['title'])
-        self.flow.refresh()
-        copy.save_status.setText(f'已从资料库删除来源{label}（{count} 个版本），当前{label}已清空')
+        if source and source.get('note_id'):
+            self.ui.host.locate_note_source(source['note_id'], source['id'], field=field)
 
     def toggle_copy_feedback(self,expanded):
         self.copy_feedback_panel.setVisible(expanded)
-        self.copy_feedback_toggle.setText('收起文案修改' if expanded else '修改文案…')
+        self.copy_feedback_toggle.setText('收起修改' if expanded else '修改文案')
         if expanded:
             self.feedback.setFocus();QTimer.singleShot(0,self,self.reveal_copy_feedback)
         else:self.stage_scroll.verticalScrollBar().setValue(0)
@@ -620,17 +606,22 @@ class UnifiedPanel(QWidget):
         record=next((v for v in self.jobs.copies(self.batch['id']) if v['id']==self.candidate),None) if self.batch else None
         reviewing=bool(record and (record['adopted_revision'] is None or self.dirty))
         self.copy_mode='compare' if reviewing else ('final' if approved else 'original')
-        manual = bool(record and self.manual_candidate == self.candidate and approved and self.ui.copy.current
-                      and record['adopted_revision'] == self.ui.copy.current['revision'])
-        compare=self.copy_mode=='compare' or manual
+        compare=self.copy_mode=='compare'
         self.current_heading.setText('当前文案' if compare else ('最终文案 · 已确认' if approved else '原文 / 当前文案'))
-        self.candidate_heading.setText('手动编辑 · 已确认' if manual else 'Codex 候选 · 可编辑')
+        from .title_policy import title_hint
+        candidate_title = self.candidates['title'].toPlainText()
+        base_heading = 'Codex 候选 · 可编辑'
+        self.candidate_heading.setText(f'{base_heading} · {title_hint(candidate_title)}' if compare and candidate_title.strip() else base_heading)
         self.candidate_heading.setVisible(compare)
         for row,field in enumerate(FIELDS):
             current=self.ui.copy.editors[field]
-            self.copy_grid.removeWidget(current)
-            self.copy_grid.addWidget(current,row*2+1,0,1,1 if compare else 2)
+            columns = 1 if compare else 2
+            index = self.copy_grid.indexOf(current)
+            if self.copy_grid.getItemPosition(index)[3] != columns:
+                self.copy_grid.removeWidget(current)
+                self.copy_grid.addWidget(current,row*2+1,0,1,columns)
             self.candidates[field].setVisible(compare)
+        self.update_topic_counts(compare)
         copies=self.jobs.copies(self.batch['id']) if self.batch else []
         self.history.setVisible(bool(copies))
         self.copy_versions_button.setVisible(bool(copies or (self.ui.copy.current and self.ui.copy.current['revision']>1)))
@@ -639,35 +630,42 @@ class UnifiedPanel(QWidget):
             self.copy_feedback_toggle.setVisible(bool(self.candidate))
             if not self.candidate:self.copy_feedback_toggle.setChecked(False)
 
+    topic_bounds = (3, 5)
+
+    def update_topic_counts(self, compare):
+        if not hasattr(self, 'topic_count_label'):
+            return
+        if not self.ui.detail:
+            self.topic_count_label.setText('')
+            self.candidate_topic_count_label.hide()
+            return
+        low, high = self.topic_bounds
+        def apply(label, prefix, count):
+            status = ' · 偏少' if count < low else (' · 偏多' if count > high else '')
+            label.setText(f'{prefix} {count} 个{status}')
+            color = 'color: #b54708;' if status else 'color: #526174;'
+            if label.styleSheet() != color:
+                label.setStyleSheet(color)
+        apply(self.topic_count_label, '当前', len(self.ui.copy.editors['topics'].names))
+        self.candidate_topic_count_label.setVisible(compare)
+        if compare:
+            apply(self.candidate_topic_count_label, '候选', len(self.candidates['topics'].names))
+
     def candidate_changed(self):
         if self.loading or not self.candidate:return
         self.dirty=True;self.save_timer.start();self.paint();self.status()
 
-    manual_candidate = None
     prefer_latest_copy = False
-
-    def show_current_copy(self):
-        with QSignalBlocker(self.history):
-            self.history.setCurrentIndex(0)
-        self.candidate = None
-        self.candidate_revision = None
-        self.manual_candidate = None
-        self.prefer_latest_copy = False
 
     def flush(self):
         self.save_timer.stop()
         if not self.dirty:return True
         try:
             values={f:e.toPlainText() for f,e in self.candidates.items()}
-            copy = self.ui.copy
-            self.candidate_revision, confirmed = self.jobs.save_manual_copy(
-                self.candidate, self.candidate_revision, values, self.key, copy.current['revision'])
+            self.candidate_revision=self.jobs.save_copy(self.candidate,self.candidate_revision,values)
             self.dirty=False
-            if confirmed:
-                self.manual_candidate = self.candidate
-                copy.display_confirmed_candidate(confirmed)
-            else:
-                copy.save_status.setText('已保存 · 请补齐正文和有效标题')
+            if not self.ui.copy.dirty:
+                self.ui.copy.save_status.setText('已保存')
             self.flow.schedule_refresh();return True
         except Exception as exc:self.flow.message.setText('候选保存失败，编辑内容仍保留：'+str(exc));return False
 
@@ -689,7 +687,6 @@ class UnifiedPanel(QWidget):
         if key!=self.key or batch_id!=(self.batch['id'] if self.batch else None):
             if not self.flush():return
             self.key=key;self.batch=batch;self.candidate=None;self.candidate_revision=None;self.image_signature=None
-            self.manual_candidate = None
             self.prefer_latest_copy = False
             self.action_error='';self.queue_notice='';self.recovery_notice='';self.recovery_reason='';self.pending_image=None;self.recovery_signature=None
             self.feedback.clear();self.copy_feedback_toggle.setChecked(False);self.image_feedback_toggle.setChecked(False);self.loading=True
@@ -713,7 +710,13 @@ class UnifiedPanel(QWidget):
             suffix=(f" · 共用会话第 {shared['position']}" + (f"/{shared['limit']}" if shared['limit'] else '')+' 篇') if not shared['legacy'] else ''
             self.product_label.setText(detail['product']['name']+' · '+('会话 '+batch['session_id'][:8] if batch and batch['session_id'] else '新会话')+suffix)
             from .topics import Topics
-            self.candidates['topics'].set_suggestions([t['name'] for t in Topics(self.ui.host.service).list(self.ui.copy.track) if t['enabled']])
+            topic_service=Topics(self.ui.host.service)
+            track=detail['draft']['track_id']
+            prefs=self.ui.service.creation_preferences(track)
+            self.topic_bounds=Topics.bounds(prefs.get('topic_quantity',topic_service.quantity_range(track)))
+            suggestions=[t['name'] for t in topic_service.list(track) if t['enabled'] and (t['manual'] or t['source_count'])]
+            self.candidates['topics'].set_suggestions(suggestions)
+            self.ui.copy.editors['topics'].set_suggestions(suggestions)
         else:self.product_label.setText('选择笔记开始')
         copies=self.jobs.copies(batch_id) if batch else []
         signature=tuple((v['id'],v['revision']) for v in copies)
@@ -789,7 +792,6 @@ class UnifiedPanel(QWidget):
             return
         record=next((x for x in self.jobs.copies(self.batch['id']) if x['id']==selected),None) if self.batch else None
         self.candidate=selected;self.candidate_revision=record['revision'] if record else None
-        self.manual_candidate = None
         self.loading=True;values=json.loads(record['values_json']) if record else {}
         for f,e in self.candidates.items():e.setPlainText(values.get(f,''));e.setReadOnly(not record)
         self.loading=False;self.paint();self.status()
@@ -802,32 +804,25 @@ class UnifiedPanel(QWidget):
         return self.ui.host.service.note_image_source(
             draft['track_id'], draft['source_version_id'], slot['source_asset_id'])
 
-    def update_image_source_action(self):
+    def has_image_source(self):
         slot = self.selected_slot()
         if not slot or not self.ui.detail:
-            label, enabled = '定位原图来源…', False
-        elif slot['source_asset_id']:
-            source = self.current_note_image_source(slot)
-            label = '原图来源 · 资料库中未找到该图'
-            if source:
-                title = ' '.join(source['title'].split()) or '未命名笔记'
-                title = (title[:28] + '…' if len(title)>28 else title).replace('&','&&')
-                label = f'定位原图来源 · 「{title}」第 {source["position"]} 张…'
-            enabled = bool(source)
-        else:
-            label = '查看原图来源 · 本地导入…'
-            enabled = any(version['origin']=='外部成品导入' for version in slot['versions'])
-        self.image_source_action.setText(label)
-        self.image_source_action.setEnabled(enabled and self.ui.host.future is None)
+            return False
+        if not slot['source_asset_id']:
+            return any(version['origin']=='外部成品导入' for version in slot['versions'])
+        source = self.ui.detail.get('source')
+        return bool(source and slot['source_asset_id'] in json.loads(source['images']))
 
     def locate_image_source(self):
         slot = self.selected_slot()
-        if not slot or not self.ui.detail or self.ui.host.future is not None:
+        if not slot or not self.ui.detail or self.ui.host.future is not None or not self.ui.flush_copy():
             return
         if slot['source_asset_id']:
             source = self.current_note_image_source(slot)
             if source:
-                self.ui.host.locate_note_image(source['note_id'],source['id'],slot['source_asset_id'])
+                self.ui.host.locate_note_source(source['note_id'],source['id'],asset=slot['source_asset_id'])
+            else:
+                self.flow.message.setText('这张来源图已从资料库移除。')
             return
         try:
             path, origin = self.ui.service.original_image(slot)
@@ -885,7 +880,7 @@ class UnifiedPanel(QWidget):
     def execute(self,work):
         try:
             if not self.ui.detail:raise ValueError('请先选择笔记。')
-            if self.current_busy or self.ui.host.future is not None or self.ui.copy.fill_locked or self.ui.processing.running:raise ValueError('当前任务正在处理，请等待或停止。')
+            if self.production_locked or self.ui.host.future is not None or self.ui.copy.fill_locked or self.ui.processing.running:raise ValueError('当前任务正在处理，请等待或停止。')
             if not self.ui.flush_copy():return
             self.action_error='';self.queue_notice='';self.recovery_notice=''
             work();self.ui.refresh_review_states(follow_current=False);self.flow.refresh()
@@ -1108,7 +1103,7 @@ class UnifiedPanel(QWidget):
         self.execute(start)
 
     def can_approve_all(self, stage):
-        return (not self.current_busy and stage['review_images'] and not stage['marked']
+        return (not self.production_locked and stage['review_images'] and not stage['marked']
                 and stage['copy_valid']
                 and not (stage['copy'] and stage['images']))
 
@@ -1213,7 +1208,7 @@ class UnifiedPanel(QWidget):
 
     def status(self):
         if not hasattr(self,'stop_button'):return
-        busy=self.current_busy;available=bool(self.ui.detail) and self.ui.host.future is None and not self.ui.copy.fill_locked and not self.ui.processing.running
+        busy=self.production_locked;available=bool(self.ui.detail) and self.ui.host.future is None and not self.ui.copy.fill_locked and not self.ui.processing.running
         bulk_item = self.bulk.state_for(self.key) if self.ui.detail else None
         live = self.bulk.active_progress(self.key) if self.ui.detail else None
         single_round = self.runtime.record if self.key == self.single_draft else None
@@ -1231,9 +1226,10 @@ class UnifiedPanel(QWidget):
         copy=self.ui.copy
         for field,command in self.source_actions.items():
             source=copy.state['sources'].get(field) if copy.state else None
-            command.setEnabled(bool(available and not busy and copy.future is None
-                                    and copy.key==self.key and source and source[field].strip()))
+            command.setEnabled(bool(self.ui.host.future is None and copy.key==self.key
+                                    and source and source.get('note_id')))
         for control in (self.generate,self.confirm_generate,self.confirm_edited,self.adopt_images_button,self.settings_button,self.references,self.more,self.redo_button,self.versions,self.redo,self.image_feedback,self.random_images,self.image_more,self.ui.resample_button,self.creative_controls):control.setEnabled(available and not busy)
+        self.image_source_button.setEnabled(available and not busy and self.has_image_source())
         stage=self.workflow_state()
         rapid = self.can_approve_all(stage)
         self.approve_all_next.setVisible(rapid or waiting_for_bundle)
@@ -1242,8 +1238,7 @@ class UnifiedPanel(QWidget):
         self.generate.setVisible(bool(self.ui.detail) and not busy)
         self.generate.setText('重新生成文案' if self.candidate or stage['previous_copy_confirmation'] else '生成文案')
         confirm_current = (bool(self.ui.detail) and not busy and not stage['copy']
-                           and (stage['previous_copy_confirmation'] or stage['has_copy_candidates']
-                                or copy.dirty or (copy.current and copy.current['revision'] > 1)))
+                           and (stage['previous_copy_confirmation'] or stage['has_copy_candidates']))
         self.confirm_edited.setVisible(bool(confirm_current))
         self.confirm_edited.setEnabled(bool(confirm_current and available and stage['current_copy_valid']))
         self.confirm_edited.setToolTip('确认当前编辑区的文案' if stage['current_copy_valid']
@@ -1326,8 +1321,8 @@ class UnifiedPanel(QWidget):
         self.recover_image.setText('去处理该篇' if other else '重试恢复')
         self.recover_image.setVisible(blocked)
         self.ignore_image.setVisible(bool(self.pending_image) and not other)
-        self.ignore_image.setEnabled(available and not busy)
-        self.recover_image.setEnabled(available and not busy)
+        self.ignore_image.setEnabled(available and not self.current_busy)
+        self.recover_image.setEnabled(available and not self.current_busy)
         for edit in self.candidates.values():edit.setReadOnly(not copy_editable or not self.candidate)
         if other:
             self.status_label.setText(bulk_item['error'])
@@ -1522,7 +1517,7 @@ class ContentWorkspace(LegacyFlow):
     def update_local_stage_controls(self):
         ui = self.ui
         if self.index == 2:
-            ready = bool(ui.detail) and ui.host.future is None and not ui.copy.fill_locked and not self.panel.current_busy
+            ready = bool(ui.detail) and ui.host.future is None and not ui.copy.fill_locked and not self.panel.production_locked
             clean = self.state.get('clean')
             busy = ui.processing.engine_busy and not clean
             self.primary.setEnabled(bool(ready and not ui.processing.running
@@ -1536,7 +1531,7 @@ class ContentWorkspace(LegacyFlow):
         else:
             self.primary.setToolTip('')
             if self.index == LIVE_STAGE:
-                available = bool(ui.detail) and not self.live_running and ui.host.future is None and not self.panel.current_busy
+                available = bool(ui.detail) and not self.live_running and ui.host.future is None and not self.panel.production_locked
                 local = self.local_queue.state_for(ui.detail['draft']['id']) if ui.detail else None
                 self.live_address.setEnabled(available and not (local and local['state'] in RUNNING))
                 self.live_export.setEnabled(available and not self.local_queue.running)

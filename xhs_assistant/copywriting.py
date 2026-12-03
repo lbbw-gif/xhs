@@ -7,7 +7,6 @@ from .library import encode, now, rows
 
 FIELDS = ('title', 'body', 'topics')
 LABELS = {'title': '标题', 'body': '正文', 'topics': '话题'}
-DEFAULT_PROMPT = '只修改与目标商品不同的特征，其余措辞、标点、表情和场景尽量保留。不得补造未提供的材质、尺寸、价格、功效等事实。'
 
 
 def valid_copy(values):
@@ -78,15 +77,19 @@ class Copywriting:
         snapshot(c, key, reason)
         return revision
 
-    def save(self, track, key, revision, values, *, confirm_manual=False):
+    def save(self, track, key, revision, values, *, keep_confirmed=False):
         def write(c):
             c.execute('BEGIN IMMEDIATE')
             row = self.require(c, track, key)
             if row['revision'] != revision: raise ValueError('草稿已变化，未覆盖。请保留编辑内容并重新核对。')
+            was_confirmed = False
+            if keep_confirmed:
+                from .content_audits import status
+                was_confirmed = status(c, key)['copy']
             # A user edit followed by undo still counts as reviewing the text.
             # Keep that first edit in normal revision history, including backups.
             revision_after = self.update(c, key, row, values, '手动编辑', force=not copy_was_edited(c, key))
-            if confirm_manual and valid_copy({**row, **values}):
+            if was_confirmed and valid_copy({**row, **values}):
                 from .content_audits import confirm_copy
                 confirm_copy(c, key, revision_after)
             return revision_after
@@ -125,25 +128,28 @@ class Copywriting:
 
     def preferences(self, track):
         found = self.library.query('SELECT value FROM copy_preferences WHERE track_id=?', (track,))
-        from .content_policies import TOPIC_POLICY
-        defaults = {'mode': 'whole', 'fields': list(FIELDS), 'prompts': {f: TOPIC_POLICY if f=='topics' else DEFAULT_PROMPT for f in FIELDS}}
-        return json.loads(found[0]['value']) if found else defaults
+        stored = json.loads(found[0]['value']) if found else {}
+        fields = [f for f in stored.get('fields', FIELDS) if f in FIELDS]
+        return {'mode': stored.get('mode', 'whole'), 'fields': fields if 'fields' in stored else list(FIELDS)}
 
     def save_preferences(self, track, value):
         self.library.require_track(track)
+        cleaned = {'mode': value.get('mode', 'whole'), 'fields': [f for f in value.get('fields', FIELDS) if f in FIELDS]}
         self.db.submit(lambda c: c.execute('INSERT INTO copy_preferences VALUES (?,?) ON CONFLICT(track_id) DO UPDATE SET value=excluded.value',
-                                          (track, encode(value)))).result()
+                                          (track, encode(cleaned)))).result()
 
     def random_preview(self, track, fields, previous=None):
         if not fields or len(set(fields)) != len(fields) or any(f not in FIELDS for f in fields):
             raise ValueError('请先勾选要随机的标题、正文或话题。')
         from .field_sampling import allowed, tokens
+        from .material_sampling import recent_note_ids, _merge_recent
+        from .sampling import prefer_unused
         versions = self.library.sampling_references(track)
         eligible = [v for v in versions if all((allowed(v,f) and v[f].strip()) if len(fields)==1
                     else (not allowed(v,f) or v[f].strip()) for f in fields)]
         if not eligible: raise ValueError('当前赛道没有包含所选内容的参考笔记，现有文案保持不变。')
-        alternatives = [v for v in eligible if v['id'] != previous]
-        chosen = random.choice(alternatives or eligible)
+        recent = recent_note_ids(self.library, track)
+        chosen = prefer_unused(eligible, previous, _merge_recent(recent, [f for f in fields if f != 'topics']))[0]
         return {'values': {f: chosen[f] if allowed(chosen,f) else '' for f in fields},
                 'sources': {f: chosen['id'] if allowed(chosen,f) else None for f in fields},
                 'same_source_version':chosen['id'], 'sampling_tokens':tokens({f:chosen for f in fields}),
@@ -190,11 +196,13 @@ class Copywriting:
 
     def independent_preview(self, track, fields, previous=None, quantity=None, old_topics=''):
         from .sampling import choose_sources
+        from .material_sampling import recent_note_ids
         from .topics import Topics, clean_body, parse_topics
         if not fields or len(set(fields))!=len(fields) or any(f not in FIELDS for f in fields):
             raise ValueError('请先勾选要随机的标题、正文或话题。')
         versions=self.library.sampling_references(track)
-        chosen=choose_sources(versions,[f for f in fields if f!='topics'],previous)
+        recent=recent_note_ids(self.library,track)
+        chosen=choose_sources(versions,[f for f in fields if f!='topics'],previous,recent=recent)
         values={f:clean_body(r[f]) if f=='body' else r[f] for f,r in chosen.items()}
         sources={f:r['id'] for f,r in chosen.items()}
         if 'topics' in fields:
