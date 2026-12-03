@@ -346,8 +346,14 @@ def test_production_steps_use_real_services_and_isolate_notes(tmp_path,monkeypat
         ui.copy.editors['title'].setPlainText('再次修改');APP.processEvents()
         assert not flow.state['copy'] and not flow.state['review']
         assert flow.mobile_dispatch.isHidden()
+        assert ui.copy.flush()
+        flow.refresh()
+        assert flow.state['copy'] and not flow.state['review']
         def choose_history(dialog):
-            from PySide6.QtWidgets import QPushButton
+            from PySide6.QtWidgets import QComboBox, QPushButton
+            versions = dialog.findChild(QComboBox)
+            assert versions.count() > 1
+            versions.setCurrentIndex(1)
             next(b for b in dialog.findChildren(QPushButton) if b.text()=='恢复此版本').click()
             return QDialog.Accepted
         monkeypatch.setattr(QDialog,'exec',choose_history)

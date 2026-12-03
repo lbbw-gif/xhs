@@ -458,6 +458,7 @@ class UnifiedPanel(QWidget):
     def select_new_copy(self,batch_id):
         if self.batch and self.batch['id']==batch_id and not self.dirty:
             self.candidate=None;self.candidate_revision=None;self.copy_signature=None
+            self.prefer_latest_copy = True
 
     def show_bulk(self):
         return self.flow.pipeline_bar.show_details()
@@ -619,8 +620,11 @@ class UnifiedPanel(QWidget):
         record=next((v for v in self.jobs.copies(self.batch['id']) if v['id']==self.candidate),None) if self.batch else None
         reviewing=bool(record and (record['adopted_revision'] is None or self.dirty))
         self.copy_mode='compare' if reviewing else ('final' if approved else 'original')
-        compare=self.copy_mode=='compare'
+        manual = bool(record and self.manual_candidate == self.candidate and approved and self.ui.copy.current
+                      and record['adopted_revision'] == self.ui.copy.current['revision'])
+        compare=self.copy_mode=='compare' or manual
         self.current_heading.setText('当前文案' if compare else ('最终文案 · 已确认' if approved else '原文 / 当前文案'))
+        self.candidate_heading.setText('手动编辑 · 已确认' if manual else 'Codex 候选 · 可编辑')
         self.candidate_heading.setVisible(compare)
         for row,field in enumerate(FIELDS):
             current=self.ui.copy.editors[field]
@@ -639,13 +643,32 @@ class UnifiedPanel(QWidget):
         if self.loading or not self.candidate:return
         self.dirty=True;self.save_timer.start();self.paint();self.status()
 
+    manual_candidate = None
+    prefer_latest_copy = False
+
+    def show_current_copy(self):
+        with QSignalBlocker(self.history):
+            self.history.setCurrentIndex(0)
+        self.candidate = None
+        self.candidate_revision = None
+        self.manual_candidate = None
+        self.prefer_latest_copy = False
+
     def flush(self):
         self.save_timer.stop()
         if not self.dirty:return True
         try:
             values={f:e.toPlainText() for f,e in self.candidates.items()}
-            self.candidate_revision=self.jobs.save_copy(self.candidate,self.candidate_revision,values)
-            self.dirty=False;self.flow.schedule_refresh();return True
+            copy = self.ui.copy
+            self.candidate_revision, confirmed = self.jobs.save_manual_copy(
+                self.candidate, self.candidate_revision, values, self.key, copy.current['revision'])
+            self.dirty=False
+            if confirmed:
+                self.manual_candidate = self.candidate
+                copy.display_confirmed_candidate(confirmed)
+            else:
+                copy.save_status.setText('已保存 · 请补齐正文和有效标题')
+            self.flow.schedule_refresh();return True
         except Exception as exc:self.flow.message.setText('候选保存失败，编辑内容仍保留：'+str(exc));return False
 
     def switch_library(self):
@@ -666,6 +689,8 @@ class UnifiedPanel(QWidget):
         if key!=self.key or batch_id!=(self.batch['id'] if self.batch else None):
             if not self.flush():return
             self.key=key;self.batch=batch;self.candidate=None;self.candidate_revision=None;self.image_signature=None
+            self.manual_candidate = None
+            self.prefer_latest_copy = False
             self.action_error='';self.queue_notice='';self.recovery_notice='';self.recovery_reason='';self.pending_image=None;self.recovery_signature=None
             self.feedback.clear();self.copy_feedback_toggle.setChecked(False);self.image_feedback_toggle.setChecked(False);self.loading=True
             for f,c in self.scopes.items():
@@ -694,13 +719,17 @@ class UnifiedPanel(QWidget):
         signature=tuple((v['id'],v['revision']) for v in copies)
         if signature!=getattr(self,'copy_signature',None) or self.history.property('draft')!=key:
             previous=self.candidate
+            from .content_audits import status
+            approved = bool(key and copies and self.ui.host.service.db.submit(lambda c: status(c, key)['copy']).result())
+            default = copies[0]['id'] if copies and (self.prefer_latest_copy or not approved) else None
+            self.prefer_latest_copy = False
             with QSignalBlocker(self.history):
                 self.history.clear();self.history.addItem('选择文案候选',None)
                 for i,v in enumerate(copies, 1):
                     self.history.addItem(f"候选 {len(copies)-i+1} · {v['created'][5:10]}",v['id'])
                     self.history.setItemData(i, v['created'][:19], Qt.ToolTipRole)
                 self.history.setProperty('draft',key)
-                self.history.setCurrentIndex(max(0,self.history.findData(previous or (copies[0]['id'] if copies else None))))
+                self.history.setCurrentIndex(max(0,self.history.findData(previous or default)))
             self.copy_signature=signature
             if self.history.currentData()!=self.candidate:self.choose_copy()
         slots=[s for s in detail['slots'] if s['active']] if detail else []
@@ -760,6 +789,7 @@ class UnifiedPanel(QWidget):
             return
         record=next((x for x in self.jobs.copies(self.batch['id']) if x['id']==selected),None) if self.batch else None
         self.candidate=selected;self.candidate_revision=record['revision'] if record else None
+        self.manual_candidate = None
         self.loading=True;values=json.loads(record['values_json']) if record else {}
         for f,e in self.candidates.items():e.setPlainText(values.get(f,''));e.setReadOnly(not record)
         self.loading=False;self.paint();self.status()
@@ -956,7 +986,7 @@ class UnifiedPanel(QWidget):
             marked = sum(slot[0] for slot in slots)
             ready = bool(slots and all(adopted or image for _, adopted, image in slots))
             current = c.execute('SELECT title,body FROM copy_drafts WHERE draft_id=?', (key,)).fetchone()
-            if candidate:
+            if candidate and not audit['copy']:
                 values = json.loads(candidate[0])
                 current = values['title'], values['body']
             valid = current and current[0].strip() and current[1].strip() and count_title(current[0]) <= 20
@@ -1185,6 +1215,16 @@ class UnifiedPanel(QWidget):
         if not hasattr(self,'stop_button'):return
         busy=self.current_busy;available=bool(self.ui.detail) and self.ui.host.future is None and not self.ui.copy.fill_locked and not self.ui.processing.running
         bulk_item = self.bulk.state_for(self.key) if self.ui.detail else None
+        live = self.bulk.active_progress(self.key) if self.ui.detail else None
+        single_round = self.runtime.record if self.key == self.single_draft else None
+        image_in_progress = (
+            (live and live['kind'] == 'image')
+            or (bulk_item and bulk_item['state'] in ('queued', 'running')
+                and any(request['kind'] == 'image' for request in bulk_item['rounds'][:bulk_item['done']]))
+            or (single_round and single_round['kind'] == 'image')
+            or (self.key == self.single_draft and not single_round and self.queue)
+        )
+        copy_editable = available and (not busy or bool(image_in_progress))
         bundle = bulk_item if bulk_item and bulk_item.get('mode') == 'bundle' else None
         waiting_for_bundle = bool(bundle and bundle['state'] in ('queued', 'running', 'waiting'))
         self.bulk_button.setText('批量二创 · 待继续' if self.bulk.pending and not (self.bulk.enabled or self.bulk.running) else '批量二创')
@@ -1245,11 +1285,11 @@ class UnifiedPanel(QWidget):
                 control.setObjectName(name)
                 control.style().unpolish(control)
                 control.style().polish(control)
-        self.copy_versions_button.setEnabled(available and not busy)
-        self.history.setEnabled(available and not busy)
+        self.copy_versions_button.setEnabled(copy_editable)
+        self.history.setEnabled(copy_editable)
         self.rewrite.setEnabled(available and not busy and bool(self.candidate))
-        self.copy_feedback_toggle.setEnabled(available and not busy and bool(self.candidate))
-        self.feedback.setEnabled(available and not busy and bool(self.candidate))
+        self.copy_feedback_toggle.setEnabled(copy_editable and bool(self.candidate))
+        self.feedback.setEnabled(copy_editable and bool(self.candidate))
         slot=self.selected_slot()
         images = self.jobs.images(self.batch['id']) if self.batch else []
         generated_slots = {image['slot_id'] for image in images}
@@ -1288,8 +1328,7 @@ class UnifiedPanel(QWidget):
         self.ignore_image.setVisible(bool(self.pending_image) and not other)
         self.ignore_image.setEnabled(available and not busy)
         self.recover_image.setEnabled(available and not busy)
-        for edit in self.candidates.values():edit.setReadOnly(busy or not self.candidate)
-        live = self.bulk.active_progress(self.key) if self.ui.detail else None
+        for edit in self.candidates.values():edit.setReadOnly(not copy_editable or not self.candidate)
         if other:
             self.status_label.setText(bulk_item['error'])
         elif self.pending_image:

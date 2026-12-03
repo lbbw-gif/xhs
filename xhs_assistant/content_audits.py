@@ -108,3 +108,9 @@ def confirm(c, key, kind):
             raise ValueError('请先采用或导入全部图片成品，再审核确认图片。')
         snapshot = json.dumps(dict(product=product(c, key), images=images), ensure_ascii=False)
         c.execute('UPDATE content_audits SET image_snapshot=? WHERE draft_id=?', (snapshot, key))
+
+
+def confirm_copy(c, key, revision):
+    confirm(c, key, 'copy')
+    c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)', (key,))
+    c.execute('UPDATE content_confirmations SET copy_revision=? WHERE draft_id=?', (revision, key))

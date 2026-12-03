@@ -46,6 +46,8 @@ if mode.startswith('reconnect'):
 if mode=='reconnect_turn_failed':print(json.dumps(dict(type='turn.failed',error=dict(message='terminal failure'))),flush=True)
 if mode=='reconnect_unknown_error':print(json.dumps(dict(type='error',message='unexpected terminal failure')),flush=True)
 if mode=='hang':time.sleep(30)
+if mode=='hold_image' and request['kind']=='image':
+    while not (root/'continue-image').exists():time.sleep(.02)
 if mode=='exit':sys.exit(4)
 if mode=='model_error':
     error=dict(type='error',status=400,error=dict(type='invalid_request_error',message="The 'gpt-6.1-luna' model is not supported when using Codex with a ChatGPT account.",code='model_not_found'))
@@ -363,8 +365,11 @@ def test_combined_ui_real_buttons_and_both_approval_gates(tmp_path):
         assert flow.state['copy'] and flow.state['images'],flow.message.text()
         assert flow.primary.isEnabled()
         flow.primary.click();APP.processEvents();assert flow.index==2
-        flow.switch(0);ui.copy.editors['title'].setPlainText('再次手动修改');ui.copy.flush();flow.refresh()
-        assert not flow.state['copy'];flow.switch(2);assert flow.index==0
+        flow.switch(0);ui.copy.editors['title'].setPlainText('字'*21);ui.copy.flush();flow.refresh()
+        assert not flow.state['copy'] and flow.state['images']
+        ui.copy.editors['title'].setPlainText('再次手动修改');ui.copy.flush();flow.refresh()
+        assert flow.state['copy'] and flow.state['images']
+        flow.switch(2);assert flow.index==2
         panel.enlarge # Viewer is available, no browser or AI launched.
         w.grab().save(str(tmp_path/'formal-combined.png'))
     finally:w.close();h.close_service()
@@ -382,6 +387,66 @@ def test_main_image_action_errors_remain_visible(tmp_path,monkeypatch):
         assert 'synthetic image save failure' in ui.saved.text() and ui.saved.isVisible()
         assert ui.saved.parentWidget() is flow.footer
     finally:w.close();h.close_service()
+
+
+def test_candidate_editor_saves_while_batch_generates_images(tmp_path):
+    from PySide6.QtGui import QTextCursor
+    from PySide6.QtTest import QTest
+    from xhs_assistant.app import MainWindow
+
+    window = MainWindow(Runtime(tmp_path/'ui'))
+    host = window.library
+    ui = host.production
+    panel = ui.content_flow.panel
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            APP.processEvents()
+            if condition():
+                return
+            time.sleep(.01)
+        pytest.fail(panel.status_label.text())
+
+    try:
+        track, _, product, _ = seed(host, tmp_path)
+        draft, = ui.service.create_plan(ui.service.preview(track, product, 'boost', None, 1))
+        ui.reload(draft)
+        settle(host)
+        host.navigate('任务编排')
+        window.show()
+        APP.processEvents()
+        panel.runtime.override, panel.runtime.generated_root = fake(tmp_path, 'hold_image')
+        panel.bulk.submit([panel.current_record()], 'bundle', ['title', 'body', 'topics'])
+        wait_for(lambda: (panel.bulk.active_progress(draft) or {}).get('kind') == 'image' and panel.candidate)
+
+        editor = panel.candidates['body']
+        assert editor.isVisible() and not editor.isReadOnly()
+        assert not panel.rewrite.isEnabled()
+        assert not panel.approve_all_next.isEnabled()
+        editor.moveCursor(QTextCursor.End)
+        QTest.keyClicks(editor, ' saved while rendering')
+        edited = editor.toPlainText()
+        assert edited.endswith(' saved while rendering')
+        wait_for(lambda: not panel.dirty)
+        batch_id, candidate = panel.batch['id'], panel.candidate
+        saved = next(item for item in panel.jobs.copies(batch_id) if item['id'] == candidate)
+        assert json.loads(saved['values_json'])['body'] == edited
+        assert ContentProgress(host.service).state(track, draft)['copy']
+        assert Copywriting(host.service).get(track, draft)['current']['body'] == edited
+        assert editor.isVisible()
+        assert (panel.bulk.active_progress(draft) or {}).get('kind') == 'image'
+
+        panel.runtime.generated_root.mkdir(exist_ok=True)
+        (panel.runtime.generated_root/'continue-image').touch()
+        wait_for(lambda: not panel.bulk.pending)
+        assert panel.bulk.state_for(draft)['state'] == 'succeeded'
+        assert panel.jobs.images(batch_id)
+        assert panel.candidates['body'].toPlainText() == edited
+        assert not ContentProgress(host.service).state(track, draft)['images']
+    finally:
+        window.close()
+        host.close_service()
 
 
 def test_adopt_copy_allowed_after_source_delete_and_resample(sample):

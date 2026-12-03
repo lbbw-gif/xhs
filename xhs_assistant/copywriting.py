@@ -10,6 +10,11 @@ LABELS = {'title': '标题', 'body': '正文', 'topics': '话题'}
 DEFAULT_PROMPT = '只修改与目标商品不同的特征，其余措辞、标点、表情和场景尽量保留。不得补造未提供的材质、尺寸、价格、功效等事实。'
 
 
+def valid_copy(values):
+    from .title_policy import count_title
+    return bool(values['title'].strip() and values['body'].strip() and count_title(values['title']) <= 20)
+
+
 def copy_was_edited(c, key):
     return bool(c.execute("SELECT 1 FROM copy_history WHERE draft_id=? AND (reason='手动编辑' OR reason LIKE '采用 AI 结果 %' OR reason LIKE '采用 Codex 结果 %') LIMIT 1", (key,)).fetchone())
 
@@ -73,13 +78,18 @@ class Copywriting:
         snapshot(c, key, reason)
         return revision
 
-    def save(self, track, key, revision, values):
+    def save(self, track, key, revision, values, *, confirm_manual=False):
         def write(c):
+            c.execute('BEGIN IMMEDIATE')
             row = self.require(c, track, key)
             if row['revision'] != revision: raise ValueError('草稿已变化，未覆盖。请保留编辑内容并重新核对。')
             # A user edit followed by undo still counts as reviewing the text.
             # Keep that first edit in normal revision history, including backups.
-            return self.update(c, key, row, values, '手动编辑', force=not copy_was_edited(c, key))
+            revision_after = self.update(c, key, row, values, '手动编辑', force=not copy_was_edited(c, key))
+            if confirm_manual and valid_copy({**row, **values}):
+                from .content_audits import confirm_copy
+                confirm_copy(c, key, revision_after)
+            return revision_after
         return self.db.submit(write).result()
 
     def delete_source_text(self, track, key, revision, field, version, original):

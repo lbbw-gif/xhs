@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QPlainTextEdit, QComboBox, QCheckBox,
     QDialogButtonBox, QMessageBox, QSplitter, QWidget, QGridLayout)
 
-from .copywriting import Copywriting, FIELDS, LABELS
+from .copywriting import Copywriting, FIELDS, LABELS, valid_copy
 from .library_ui import Gallery, button
 from .production import Production
 from .copy_diff import paint_pair, LEGEND
@@ -178,15 +178,34 @@ class CopyWorkbench(QDialog):
         self.save_status.setText('正在保存…')
         self.save_button.hide()
         try:
-            revision = self.service.save(self.track, self.key, self.current['revision'], self.values())
-            self.current.update(self.values()); self.current['revision'] = revision; self.dirty = False
-            self.save_status.setText('已保存')
+            values = self.values()
+            revision = self.service.save(self.track, self.key, self.current['revision'], values, confirm_manual=True)
+            self.current.update(values); self.current['revision'] = revision; self.dirty = False
+            confirmed = valid_copy(values)
+            self.save_status.setText('已保存并确认文案' if confirmed else '已保存 · 请补齐正文和有效标题')
+            if flow and hasattr(flow, 'panel') and confirmed:
+                flow.panel.show_current_copy()
+                flow.schedule_refresh()
             if self.embedded and hasattr(self.owner, 'update_task_title'): self.owner.update_task_title(self.key, self.current['title'])
             return True
         except Exception as exc:
             from .operation_log import OperationLog
             OperationLog(self.library.db).record('文案保存','保存失败',str(exc),self.key, '错误')
             self.save_status.setText('保存失败，编辑内容仍保留：'+str(exc)); self.save_button.show(); return False
+
+    def display_confirmed_candidate(self, current):
+        self.current.update(current)
+        if not self.dirty:
+            self.loading = True
+            try:
+                for field, editor in self.editors.items():
+                    editor.setPlainText(current[field])
+            finally:
+                self.loading = False
+            self.update_title_count()
+            self.save_status.setText('已保存并确认文案')
+        if self.embedded and hasattr(self.owner, 'update_task_title'):
+            self.owner.update_task_title(self.key, current['title'])
 
     def switch_task(self, *args, loaded=None):
         key = self.tasks.currentData()

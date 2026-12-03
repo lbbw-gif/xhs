@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from .library import rows, encode, now, sha
 from .production import Production
-from .copywriting import Copywriting, FIELDS
+from .copywriting import Copywriting, FIELDS, valid_copy
 from .importers import ImageInput
 
 
@@ -533,18 +533,43 @@ class CodexJobs:
             self.db.submit(save).result()
 
     def save_copy(self, candidate_id, revision, values):
+        candidate_revision, _ = self._save_copy(candidate_id, revision, values)
+        return candidate_revision
+
+    def save_manual_copy(self, candidate_id, revision, values, draft, current_revision):
+        return self._save_copy(candidate_id, revision, values, manual=(draft, current_revision))
+
+    def _save_copy(self, candidate_id, revision, values, *, manual=None):
         if set(values)!=set(FIELDS) or any(not isinstance(v,str) for v in values.values()):
             raise ValueError('候选文案格式无效。')
         def save(c):
-            found=c.execute('SELECT revision,adopted_revision,batch_id FROM codex_copy_candidates WHERE id=?',(candidate_id,)).fetchone()
+            c.execute('BEGIN IMMEDIATE')
+            found=c.execute('''SELECT a.revision,a.adopted_revision,a.batch_id,b.draft_id,b.track_id,b.active
+                FROM codex_copy_candidates a JOIN codex_batches b ON b.id=a.batch_id WHERE a.id=?''',
+                (candidate_id,)).fetchone()
             if not found or found[0] != revision:
                 raise ValueError('候选已变化，请重新查看。')
-            if found[1] is not None:
+            _, adopted_revision, batch, draft, track, active = found
+            if manual and (draft != manual[0] or not active):
+                raise ValueError('当前任务包已变化，请重新查看。')
+            if manual and valid_copy(values):
+                from .content_audits import confirm_copy
+                current = Copywriting.require(c, track, draft)
+                if current['revision'] != manual[1]:
+                    raise ValueError('当前文案已变化，请重新核对。')
+                confirmed = Copywriting.update(c, draft, current, values, '采用 Codex 结果 '+candidate_id)
+                c.execute('''UPDATE codex_copy_candidates
+                    SET values_json=?,revision=revision+1,adopted_revision=? WHERE id=?''',
+                    (encode(values), confirmed, candidate_id))
+                confirm_copy(c, draft, confirmed)
+                c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?', (confirmed, batch))
+                return revision+1, {**current, **values, 'revision': confirmed}
+            if adopted_revision is not None:
                 c.execute('''UPDATE content_audits SET copy_revision=NULL WHERE copy_revision=?
-                    AND draft_id=(SELECT draft_id FROM codex_batches WHERE id=?)''',(found[1],found[2]))
+                    AND draft_id=?''', (adopted_revision, draft))
             c.execute('UPDATE codex_copy_candidates SET values_json=?,revision=revision+1,adopted_revision=NULL WHERE id=?',(encode(values),candidate_id))
-        self.db.submit(save).result()
-        return revision+1
+            return revision+1, None
+        return self.db.submit(save).result()
 
     def adopt_copy(self, key, candidate_id=None):
         with self.library.lock:
@@ -558,7 +583,6 @@ class CodexJobs:
 
     def _copy_adoption(self, key, candidate_id):
         from . import content_audits
-        from .title_policy import count_title
 
         batch = self.batch(key)
         _, current = self.compatible(batch)
@@ -567,7 +591,7 @@ class CodexJobs:
         if candidate_id and selected is None:
             raise ValueError('文案候选不属于此任务包。')
         values = json.loads(selected['values_json']) if selected else {f:current[f] for f in FIELDS}
-        if not values['title'].strip() or not values['body'].strip() or count_title(values['title']) > 20:
+        if not valid_copy(values):
             raise ValueError('请填写正文与20字以内标题，再审核文案。')
         def save(c):
             self.guard(c,batch,idle=True,copy_revision=current['revision'])
@@ -617,9 +641,7 @@ class CodexJobs:
                 c.execute('UPDATE codex_copy_candidates SET adopted_revision=? WHERE id=?',(revision,candidate_id))
             else:
                 revision = actual['revision']
-            content_audits.confirm(c,batch['draft_id'],'copy')
-            c.execute('INSERT OR IGNORE INTO content_confirmations(draft_id) VALUES (?)',(batch['draft_id'],))
-            c.execute('UPDATE content_confirmations SET copy_revision=? WHERE draft_id=?',(revision,batch['draft_id']))
+            content_audits.confirm_copy(c, batch['draft_id'], revision)
             c.execute('UPDATE codex_batches SET copy_revision=? WHERE id=?',(revision,key))
         return save
 
